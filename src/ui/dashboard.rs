@@ -3,17 +3,23 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table},
+    widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table},
 };
 
+use crate::view_model::dashboard::{
+    ECOSYSTEM_HEADER_ROWS, detail_content_size, detail_dates, eco_row_lines, ecosystem_body_rows,
+    heatmap_max_weeks_back, language_rows, opens_month, panel_item_count, weekly_activity,
+    weeks_back_to,
+};
 use std::collections::HashMap;
 
 use chrono::NaiveDate;
 
+use super::charts::{BLOCK_RAMP, SPARK_CHARS, hourly_bar_row};
 use super::theme;
-use super::{calc_scroll, cost_style_marked, cost_total_style, format_cost};
+use super::{calc_scroll, cost_style_marked, cost_total_style, format_cost, short_month};
 use crate::aggregator::CostCalculator;
-use crate::{AppState, DashPanel};
+use crate::{AppState, DashPanel, StripTarget};
 
 /// Border + title styles for a dashboard panel, keyed off focus. Single source
 /// for the seven panels' focused-color rule; the ◈/◇ marker stays per-panel
@@ -127,92 +133,64 @@ pub(super) fn cost_caption_spans(gap_count: usize, long: bool) -> Vec<Span<'stat
     ]
 }
 
+/// Narrowest widths at which each panel's columns still show whole: the
+/// heatmap's thirteen weeks, the hour axis, the Costs figure columns, and a
+/// ranked list with room for a name.
+const HEATMAP_MIN_W: u16 = 32;
+const HOURLY_MIN_W: u16 = 26;
+const COSTS_MIN_W: u16 = 36;
+const LIST_MIN_W: u16 = 28;
+/// Stacked heights: the heatmap's week rows, and enough rows for a list to
+/// read as a ranking.
+const HEAT_H: u16 = 10;
+const LIST_H: u16 = 14;
+
+type RowSplit = fn(Rect) -> Option<std::rc::Rc<[Rect]>>;
+
+fn heat_row(r: Rect) -> Option<std::rc::Rc<[Rect]>> {
+    super::responsive::side_by_side(
+        r,
+        &[Constraint::Min(40), Constraint::Length(30)],
+        &[HEATMAP_MIN_W, HOURLY_MIN_W],
+    )
+}
+
+fn list_row(r: Rect) -> Option<std::rc::Rc<[Rect]>> {
+    super::responsive::side_by_side(
+        r,
+        &[Constraint::Percentage(50), Constraint::Percentage(50)],
+        &[COSTS_MIN_W, LIST_MIN_W],
+    )
+}
+
+fn small_row(r: Rect) -> Option<std::rc::Rc<[Rect]>> {
+    super::responsive::side_by_side(
+        r,
+        &[
+            Constraint::Percentage(33),
+            Constraint::Percentage(34),
+            Constraint::Percentage(33),
+        ],
+        &[LIST_MIN_W; 3],
+    )
+}
+
+/// The panel rows top to bottom, each with the height it takes when stacked.
+const DASH_ROWS: [(RowSplit, &[DashPanel], u16); 3] = [
+    (heat_row, &[DashPanel::Activity, DashPanel::Hourly], HEAT_H),
+    (list_row, &[DashPanel::Costs, DashPanel::Projects], LIST_H),
+    (
+        small_row,
+        &[
+            DashPanel::Models,
+            DashPanel::Ecosystem,
+            DashPanel::Languages,
+        ],
+        LIST_H,
+    ),
+];
+
 pub(super) fn draw_dashboard(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let chunks = Layout::vertical([
-        Constraint::Length(4),  // Stats cards (with border)
-        Constraint::Length(10), // Heatmap + Hourly pattern (fixed to match week rows)
-        Constraint::Fill(1),    // Bottom section (scales with terminal)
-        Constraint::Length(1),  // Help
-    ])
-    .split(area);
-
-    draw_stats_cards(frame, chunks[0], state);
-
-    let heatmap_row =
-        Layout::horizontal([Constraint::Min(40), Constraint::Length(30)]).split(chunks[1]);
-
-    draw_heatmap(
-        frame,
-        heatmap_row[0],
-        state,
-        state.dashboard_panel == DashPanel::Activity,
-        state.dashboard_scroll[DashPanel::Activity],
-    );
-    draw_hourly_pattern(
-        frame,
-        heatmap_row[1],
-        state,
-        state.dashboard_panel == DashPanel::Hourly,
-    );
-
-    let bottom_rows = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).split(chunks[2]);
-
-    let top_row = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(bottom_rows[0]);
-
-    let bottom_row = Layout::horizontal([
-        Constraint::Percentage(33),
-        Constraint::Percentage(34),
-        Constraint::Percentage(33),
-    ])
-    .split(bottom_rows[1]);
-
-    // Store panel areas for click detection
-    state.layout.dashboard_panel_areas = vec![
-        (DashPanel::Costs, top_row[0]),
-        (DashPanel::Projects, top_row[1]),
-        (DashPanel::Models, bottom_row[0]),
-        (DashPanel::Ecosystem, bottom_row[1]),
-        (DashPanel::Languages, bottom_row[2]),
-        (DashPanel::Activity, heatmap_row[0]),
-        (DashPanel::Hourly, heatmap_row[1]),
-    ];
-
-    draw_recent_costs(
-        frame,
-        top_row[0],
-        state,
-        state.dashboard_panel == DashPanel::Costs,
-        state.dashboard_scroll[DashPanel::Costs],
-    );
-    draw_top_projects(
-        frame,
-        top_row[1],
-        state,
-        state.dashboard_panel == DashPanel::Projects,
-        state.dashboard_scroll[DashPanel::Projects],
-    );
-    draw_model_tokens(
-        frame,
-        bottom_row[0],
-        state,
-        state.dashboard_panel == DashPanel::Models,
-        state.dashboard_scroll[DashPanel::Models],
-    );
-    draw_tool_usage(
-        frame,
-        bottom_row[1],
-        state,
-        state.dashboard_panel == DashPanel::Ecosystem,
-    );
-    draw_languages(
-        frame,
-        bottom_row[2],
-        state,
-        state.dashboard_panel == DashPanel::Languages,
-        state.dashboard_scroll[DashPanel::Languages],
-    );
-
     // Footer: route through `help_bar` — keys/format live in one place.
     // Adding a global keybind still means listing it in each tab's bar,
     // but spacing/styling are centralised so sites can't drift.
@@ -231,7 +209,146 @@ pub(super) fn draw_dashboard(frame: &mut Frame, area: Rect, state: &mut AppState
         pairs.push(("s", "sort"));
     }
     pairs.extend([("/", "search"), ("m", "pins")]);
-    super::draw_tab_help_bar(frame, state, chunks[3], &pairs);
+    let help_h = super::tab_help_height(state, area.width, &pairs);
+    let chunks = Layout::vertical([Constraint::Fill(1), Constraint::Length(help_h)]).split(area);
+    let body = chunks[0];
+
+    let panels = if DASH_ROWS.iter().all(|(split, _, _)| split(body).is_some()) {
+        let rows = Layout::vertical([
+            Constraint::Length(4),  // Stats cards (with border)
+            Constraint::Length(10), // Heatmap + Hourly pattern (fixed to match week rows)
+            Constraint::Fill(1),    // Bottom section (scales with terminal)
+        ])
+        .split(body);
+        draw_stats_cards(frame, rows[0], state);
+        let halves = Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).split(rows[2]);
+        DASH_ROWS
+            .iter()
+            .zip([rows[1], halves[0], halves[1]])
+            .flat_map(|((split, kinds, _), rect)| {
+                let parts = split(rect).expect("the body-wide check held");
+                kinds
+                    .iter()
+                    .copied()
+                    .zip(parts.iter().copied())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    } else {
+        stacked_panels(frame, body, state)
+    };
+
+    for &(panel, rect) in &panels {
+        draw_panel(frame, rect, state, panel);
+    }
+    // Store panel areas for click detection
+    state.layout.dashboard_panel_areas = panels;
+
+    super::draw_tab_help_bar(frame, state, chunks[1], &pairs);
+}
+
+/// One stacked slot: the Overview cards, a row that still fits side by side,
+/// or a single panel of a row that did not.
+enum Slot {
+    Overview,
+    Row(usize),
+    Panel(DashPanel),
+}
+
+/// Lays the dashboard out one slot under another and draws the Overview if it
+/// is on screen; returns the panels that are, with their areas.
+fn stacked_panels(frame: &mut Frame, body: Rect, state: &mut AppState) -> Vec<(DashPanel, Rect)> {
+    let mut slots = vec![(Slot::Overview, overview_height(body.width))];
+    for (i, (split, kinds, h)) in DASH_ROWS.iter().enumerate() {
+        if split(body).is_some() {
+            slots.push((Slot::Row(i), *h));
+        } else {
+            slots.extend(kinds.iter().map(|&p| (Slot::Panel(p), *h)));
+        }
+    }
+    fn kinds_of(slot: &Slot) -> &[DashPanel] {
+        match slot {
+            Slot::Overview => &[],
+            Slot::Row(i) => DASH_ROWS[*i].1,
+            Slot::Panel(p) => std::slice::from_ref(p),
+        }
+    }
+    let parts: Vec<_> = slots
+        .iter()
+        .map(|(slot, height)| super::responsive::Part {
+            height: *height,
+            panels: kinds_of(slot)
+                .iter()
+                .map(|&p| super::responsive::Named {
+                    full: panel_name(p, false),
+                    short: panel_name(p, true),
+                    target: StripTarget::Dashboard(p),
+                })
+                .collect(),
+        })
+        .collect();
+    let last = slots.len() - 1;
+    let (rects, hits) = super::responsive::stack_panels(
+        frame,
+        body,
+        &parts,
+        StripTarget::Dashboard(state.dashboard_panel),
+        last,
+        &mut state.stack_start.dashboard,
+    );
+    state.layout.stack_strip = hits;
+
+    let mut panels = Vec::new();
+    for ((slot, _), rect) in slots.into_iter().zip(rects) {
+        let Some(rect) = rect else { continue };
+        match slot {
+            Slot::Overview => draw_stats_cards(frame, rect, state),
+            Slot::Row(i) => {
+                let (split, kinds, _) = DASH_ROWS[i];
+                let parts = split(rect).expect("the body-wide check held");
+                panels.extend(kinds.iter().copied().zip(parts.iter().copied()));
+            }
+            Slot::Panel(p) => panels.push((p, rect)),
+        }
+    }
+    panels
+}
+
+/// A panel's name on the stacked strip, or its short form when the full
+/// names do not fit the width.
+fn panel_name(panel: DashPanel, short: bool) -> &'static str {
+    match (panel, short) {
+        (DashPanel::Activity, false) => "Activity",
+        (DashPanel::Activity, true) => "Act",
+        (DashPanel::Hourly, false) => "Hourly",
+        (DashPanel::Hourly, true) => "Hour",
+        (DashPanel::Costs, false) => "Costs",
+        (DashPanel::Costs, true) => "Cost",
+        (DashPanel::Projects, false) => "Projects",
+        (DashPanel::Projects, true) => "Proj",
+        (DashPanel::Models, false) => "Models",
+        (DashPanel::Models, true) => "Model",
+        (DashPanel::Ecosystem, false) => "Ecosystem",
+        (DashPanel::Ecosystem, true) => "Eco",
+        (DashPanel::Languages, false) => "Languages",
+        (DashPanel::Languages, true) => "Lang",
+    }
+}
+
+fn draw_panel(frame: &mut Frame, rect: Rect, state: &mut AppState, panel: DashPanel) {
+    let selected = state.dashboard_panel == panel;
+    let scroll = state.dashboard_scroll[panel];
+    match panel {
+        DashPanel::Costs => draw_recent_costs(frame, rect, state, selected, scroll),
+        DashPanel::Projects => draw_top_projects(frame, rect, state, selected, scroll),
+        DashPanel::Models => draw_model_tokens(frame, rect, state, selected, scroll),
+        DashPanel::Ecosystem => draw_tool_usage(frame, rect, state, selected),
+        DashPanel::Languages => draw_languages(frame, rect, state, selected, scroll),
+        DashPanel::Activity => {
+            draw_heatmap(frame, rect, state, selected, state.activity_weeks_back);
+        }
+        DashPanel::Hourly => draw_hourly_pattern(frame, rect, state, selected),
+    }
 }
 
 /// Shown in place of the Overview cards when nothing was found. Two lines:
@@ -250,6 +367,25 @@ pub(super) fn empty_dashboard_lines() -> Vec<Line<'static>> {
     ]
 }
 
+const TOTAL_TOKENS_LABEL: &str = "total tokens";
+const CARD_MARGIN: usize = 2;
+/// The longest label a card must show whole.
+const CARD_LABEL_W: usize = "active days".len();
+
+/// Four cards too narrow for their labels go two by two.
+fn cards_wrap(inner_width: u16) -> bool {
+    usize::from(inner_width / 4) < CARD_LABEL_W + CARD_MARGIN
+}
+
+/// The Overview's height: two rows of cards when they wrap.
+fn overview_height(width: u16) -> u16 {
+    if cards_wrap(width.saturating_sub(2)) {
+        6
+    } else {
+        4
+    }
+}
+
 fn draw_stats_cards(frame: &mut Frame, area: Rect, state: &AppState) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -261,13 +397,32 @@ fn draw_stats_cards(frame: &mut Frame, area: Rect, state: &AppState) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let chunks = Layout::horizontal([
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-    ])
-    .split(inner);
+    // Every card is one value over one label, with a cell of air each side so
+    // neighbours never touch. The total-tokens card gives way first.
+    let card_count: u16 = if usize::from(inner.width / 5) >= TOTAL_TOKENS_LABEL.len() + CARD_MARGIN
+    {
+        5
+    } else {
+        4
+    };
+    let chunks: Vec<Rect> = if cards_wrap(inner.width) {
+        Layout::vertical([Constraint::Length(2); 2])
+            .split(inner)
+            .iter()
+            .flat_map(|row| {
+                Layout::horizontal([Constraint::Ratio(1, 2); 2])
+                    .split(*row)
+                    .to_vec()
+            })
+            .collect()
+    } else {
+        Layout::horizontal(vec![
+            Constraint::Ratio(1, u32::from(card_count));
+            usize::from(card_count)
+        ])
+        .split(inner)
+        .to_vec()
+    };
 
     let session_count = state.stats.total_sessions_count;
 
@@ -312,18 +467,32 @@ fn draw_stats_cards(frame: &mut Frame, area: Rect, state: &AppState) {
     ])
     .block(Block::default().borders(Borders::NONE));
 
-    let tokens_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            crate::format_number(state.stats.total_tokens.work_tokens()),
-            Style::default()
-                .fg(theme::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
-        Line::from(Span::styled("tokens", Style::default().fg(theme::LABEL)))
+    // Work (input + output) leads, since cache reads would bury it; the
+    // cache-inclusive total sits beside it so totals elsewhere can be matched.
+    let card_width = chunks[0].width as usize;
+    let tokens = &state.stats.total_tokens;
+    let value_card = |value: String, color, label: &'static str| {
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                value,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ))
             .alignment(Alignment::Center),
-    ])
-    .block(Block::default().borders(Borders::NONE));
+            Line::from(Span::styled(label, Style::default().fg(theme::LABEL)))
+                .alignment(Alignment::Center),
+        ])
+        .block(Block::default().borders(Borders::NONE))
+    };
+    let tokens_card = value_card(
+        crate::format_number(tokens.work_tokens()),
+        theme::PRIMARY,
+        "work tokens",
+    );
+    let total_tokens_card = value_card(
+        crate::format_number(tokens.all_tokens()),
+        theme::META,
+        TOTAL_TOKENS_LABEL,
+    );
 
     // If any model lacks pricing, flag the cost figure with `*` and a warning caption so
     // users are not misled by a silently under-counted total. Pricing entries live in
@@ -335,9 +504,8 @@ fn draw_stats_cards(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         format!("{}*", super::format_cost(state.total_cost, 2))
     };
-    let card_width = (inner.width / 4) as usize;
     let mut caption_spans = cost_caption_spans(pricing_gap_count, true);
-    if super::spans_width(&caption_spans) > card_width {
+    if super::spans_width(&caption_spans) + CARD_MARGIN > card_width {
         caption_spans = cost_caption_spans(pricing_gap_count, false);
     }
     let caption = Line::from(caption_spans).alignment(Alignment::Center);
@@ -354,7 +522,10 @@ fn draw_stats_cards(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(sessions_card, chunks[0]);
     frame.render_widget(days_card, chunks[1]);
     frame.render_widget(tokens_card, chunks[2]);
-    frame.render_widget(cost_card, chunks[3]);
+    if card_count == 5 {
+        frame.render_widget(total_tokens_card, chunks[3]);
+    }
+    frame.render_widget(cost_card, chunks[usize::from(card_count) - 1]);
 }
 
 fn draw_heatmap(frame: &mut Frame, area: Rect, state: &AppState, selected: bool, scroll: usize) {
@@ -374,14 +545,7 @@ fn draw_heatmap(frame: &mut Frame, area: Rect, state: &AppState, selected: bool,
         })
         .collect();
 
-    let oldest_date = daily_work.keys().min().copied();
-    let max_scroll_weeks = if let Some(oldest) = oldest_date {
-        let days_from_oldest = (today - oldest).num_days().max(0) as usize;
-        days_from_oldest / 7
-    } else {
-        0
-    };
-    let scroll = scroll.min(max_scroll_weeks);
+    let scroll = scroll.min(heatmap_max_weeks_back(state, today));
 
     let scroll_weeks = scroll as i64;
     let today_weekday = today.weekday().num_days_from_sunday() as i64;
@@ -461,6 +625,11 @@ fn draw_heatmap(frame: &mut Frame, area: Rect, state: &AppState, selected: bool,
             } else {
                 raw_gap.max(1)
             };
+            // A label running past the last week is cut at the frame; the
+            // trailing label below right-aligns it instead.
+            if used_chars + gap + label.len() > weeks * 2 {
+                break;
+            }
             if gap > 0 {
                 month_row.push(Span::raw(" ".repeat(gap)));
                 used_chars += gap;
@@ -562,7 +731,10 @@ fn draw_heatmap(frame: &mut Frame, area: Rect, state: &AppState, selected: bool,
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style)
-        .title(Span::styled(title, title_style))
+        .title(super::fit_title(
+            Span::styled(title, title_style),
+            area.width,
+        ))
         .title_bottom(date_label);
     if available_width >= date_w + LEGEND_W {
         block = block.title_bottom(intensity_legend);
@@ -589,32 +761,6 @@ pub(crate) fn hourly_average(
     hourly_total
         .into_iter()
         .map(|(h, t)| (h, t / num_days))
-        .collect()
-}
-
-/// Row `row` (0 = bottom) of a 24-column vertical bar chart `height` rows
-/// tall. The top cell of each bar takes an eighth-block so heights between
-/// rows still read.
-pub(crate) fn hourly_bar_row(
-    hourly: &std::collections::HashMap<u8, u64>,
-    max: u64,
-    row: usize,
-    height: usize,
-) -> String {
-    let step = 1.0 / height as f64;
-    let threshold = (row as f64 + 0.5) * step;
-    (0..24u8)
-        .map(|hour| {
-            let ratio = hourly.get(&hour).copied().unwrap_or(0) as f64 / max.max(1) as f64;
-            if ratio >= threshold {
-                BLOCK_RAMP[BLOCK_RAMP.len() - 1]
-            } else if ratio >= threshold - step && ratio > 0.0 {
-                let sub_level = ((ratio - (threshold - step)) * height as f64 * 8.0) as usize;
-                BLOCK_RAMP[sub_level.min(BLOCK_RAMP.len() - 1)]
-            } else {
-                ' '
-            }
-        })
         .collect()
 }
 
@@ -665,13 +811,29 @@ fn draw_hourly_pattern(frame: &mut Frame, area: Rect, state: &AppState, selected
             format!(" {prefix} Hourly avg "),
             title_style,
         )]))
-        .title_bottom(Line::from(Span::styled(
-            peak_title,
-            Style::default().fg(theme::LABEL),
-        )));
+        .title_bottom(super::fit_title(
+            Span::styled(peak_title, Style::default().fg(theme::LABEL)),
+            area.width,
+        ));
 
     let paragraph = Paragraph::new(lines).centered().block(block);
     frame.render_widget(paragraph, area);
+}
+
+/// A figure cell: right-aligned so a column's numbers end on one edge and
+/// read by magnitude down the column.
+fn figure_cell(text: String, style: Style) -> Cell<'static> {
+    Cell::from(Line::styled(text, style).right_aligned())
+}
+
+/// The block of a compact table panel: one column of room inside each border,
+/// so neither the rank nor the right-aligned last column meets the frame.
+fn figure_panel_block(title: Span<'static>, border_style: Style, width: u16) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style)
+        .padding(Padding::horizontal(1))
+        .title(super::fit_title(title, width))
 }
 
 fn draw_top_projects(
@@ -692,12 +854,12 @@ fn draw_top_projects(
     let (visible_height, _, scroll) = calc_scroll(area.height, projects.len(), scroll, 2);
 
     // Name column = width minus the fixed columns (rank 4, tokens 6, pct 4),
-    // 3 inter-column gaps and 2 borders. Ellipsis-truncate so a long project
+    // 3 inter-column gaps, 2 borders and their padding. Ellipsis-truncate so a long project
     // name shrinks to `…` at narrow widths instead of a raw cut at the border
     // (matches the sibling Models panel).
     let name_w = (area.width as usize)
-        .saturating_sub(4 + 6 + 4 + 3 + 2)
-        .max(4);
+        .saturating_sub(4 + 6 + 4 + 3 + 2 + 2)
+        .max(1);
     let rows: Vec<Row> = projects
         .iter()
         .enumerate()
@@ -713,8 +875,8 @@ fn draw_top_projects(
                 // Default fg, as every compact panel's name column, so the
                 // panels read as one set; role colors belong to the popups.
                 Cell::from(super::truncate_with_ellipsis(&dir_name, name_w)),
-                Cell::from(tokens_str).style(Style::default().fg(theme::TOKENS)),
-                Cell::from(pct_str).style(Style::default().fg(theme::META)),
+                figure_cell(tokens_str, Style::default().fg(theme::TOKENS)),
+                figure_cell(pct_str, Style::default().fg(theme::META)),
             ])
         })
         .collect();
@@ -736,17 +898,17 @@ fn draw_top_projects(
         rows,
         [
             Constraint::Length(4),
-            Constraint::Min(8),
+            // The name gives way first: a figure cut short reads as a smaller one.
+            Constraint::Min(1),
             Constraint::Length(6),
             Constraint::Length(4),
         ],
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(Span::styled(title, title_style)),
-    );
+    .block(figure_panel_block(
+        Span::styled(title, title_style),
+        border_style,
+        area.width,
+    ));
 
     frame.render_widget(table, area);
 }
@@ -758,50 +920,36 @@ fn draw_model_tokens(
     selected: bool,
     scroll: usize,
 ) {
-    let mut models: Vec<_> = state
-        .aggregated_model_tokens
-        .iter()
-        .map(|(name, ts)| {
-            let work_tokens = ts.input_tokens + ts.output_tokens;
-            let cost = state
-                .model_costs
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(0.0, |(_, c)| *c);
-            (name.clone(), work_tokens, cost)
-        })
-        .collect();
-    // Sort goes through `state.sort_models` so the panel and the detail
-    // popup share one comparator. Alphabetical tiebreaker keeps tied rows
-    // stable across frames (HashMap iteration is randomized).
-    state.sort_models(&mut models);
+    let models = crate::view_model::dashboard::model_rows(state);
 
     let total_tokens: u64 = models.iter().map(|(_, t, _)| *t).sum();
 
     let (visible_height, _, scroll) = calc_scroll(area.height, models.len(), scroll, 2);
 
     // Name column gets whatever Min(8) leaves after the fixed columns
-    // (rank 3, tokens 6, pct 4) + 3 inter-column gaps + 2 borders.
+    // (rank 3, tokens 6, pct 4) + 3 inter-column gaps + 2 borders + padding.
     // pct is `NN%` — matches the Languages / Projects panels for visual
     // consistency across the Dashboard grid.
     let name_w = (area.width as usize)
-        .saturating_sub(3 + 6 + 4 + 3 + 2)
-        .max(4);
+        .saturating_sub(3 + 6 + 4 + 3 + 2 + 2)
+        .max(1);
     let rows: Vec<Row> = models
         .iter()
         .enumerate()
         .skip(scroll)
         .take(visible_height)
-        .map(|(i, (name, tokens, _cost))| {
+        .map(|(i, (name, tokens, _))| {
             let rank = format!("{}.", i + 1);
             let pct = crate::text::format_pct(*tokens, total_tokens);
             Row::new(vec![
                 Cell::from(rank).style(Style::default().fg(theme::LABEL)),
                 // Default fg, matching the other compact panels' names.
                 Cell::from(super::truncate_with_ellipsis(name, name_w)),
-                Cell::from(crate::format_number(*tokens))
-                    .style(Style::default().fg(theme::PRIMARY)),
-                Cell::from(pct).style(Style::default().fg(theme::META)),
+                figure_cell(
+                    crate::format_number(*tokens),
+                    Style::default().fg(theme::PRIMARY),
+                ),
+                figure_cell(pct, Style::default().fg(theme::META)),
             ])
         })
         .collect();
@@ -821,17 +969,17 @@ fn draw_model_tokens(
         rows,
         [
             Constraint::Length(3),
-            Constraint::Min(8),
+            // The name gives way first: a figure cut short reads as a smaller one.
+            Constraint::Min(1),
             Constraint::Length(6),
             Constraint::Length(4),
         ],
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(Span::styled(title, title_style)),
-    );
+    .block(figure_panel_block(
+        Span::styled(title, title_style),
+        border_style,
+        area.width,
+    ));
 
     frame.render_widget(table, area);
 }
@@ -1006,7 +1154,7 @@ fn draw_tool_usage(frame: &mut Frame, area: Rect, state: &mut AppState, selected
     }
     if stale_mcp_count > 0 {
         alerts.push((
-            format!("! {stale_mcp_count} stale MCP servers (≥30d)"),
+            format!("! {stale_mcp_count} stale MCP servers (unused ≥30d)"),
             theme::WARNING,
         ));
     }
@@ -1193,143 +1341,13 @@ fn draw_tool_usage(frame: &mut Frame, area: Rect, state: &mut AppState, selected
         Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
-            .title(Span::styled(title, title_style)),
+            .title(super::fit_title(
+                Span::styled(title, title_style),
+                area.width,
+            )),
     );
 
     frame.render_widget(paragraph, area);
-}
-
-/// Computes total line count of the Tools detail popup body (excluding headers).
-/// Used for scroll bounds to match actual rendered lines in `draw_dashboard_detail_popup`'s Ecosystem panel.
-pub(crate) fn tool_usage_line_count(state: &AppState) -> usize {
-    use crate::aggregator::{ToolCategory, classify_tool};
-    use std::collections::HashSet;
-    let tools: Vec<(&String, &usize)> = state.stats.tool_usage.iter().collect();
-    // Index order matches the tab order: 0=Tools, 1=Skills, 2=Commands, 3=Subagents.
-    // Each tab counts the rendered ROW count (not raw tool key count) so the
-    // scroll bar stops at the actual end of content. Configured-but-unused
-    // entries from `configured_resources` add zero-call rows.
-    let mut has_builtin = false;
-    let mut builtin_calls = 0usize;
-    let mut mcp_calls = 0usize;
-    let mut mcp_servers: HashSet<String> = HashSet::new();
-    let mut skill_keys: HashSet<String> = HashSet::new();
-    let mut command_keys: HashSet<String> = HashSet::new();
-    let mut agent_keys: HashSet<String> = HashSet::new();
-    for t in &tools {
-        match classify_tool(t.0) {
-            ToolCategory::BuiltIn => {
-                has_builtin = true;
-                builtin_calls += t.1;
-            }
-            ToolCategory::Mcp { server } => {
-                mcp_servers.insert(server);
-                mcp_calls += t.1;
-            }
-            ToolCategory::Skill { .. } => {
-                skill_keys.insert((*t.0).clone());
-            }
-            ToolCategory::Agent { .. } => {
-                agent_keys.insert((*t.0).clone());
-            }
-            ToolCategory::Command { .. } => {
-                command_keys.insert((*t.0).clone());
-            }
-        }
-    }
-    for status in &state.mcp_status {
-        if status.configured {
-            mcp_servers.insert(status.name.clone());
-        }
-    }
-    for n in &state.configured_resources.skills {
-        skill_keys.insert(format!("skill:{n}"));
-    }
-    for n in &state.configured_resources.commands {
-        command_keys.insert(format!("command:{n}"));
-    }
-    for n in &state.configured_resources.agents {
-        agent_keys.insert(format!("agent:{n}"));
-    }
-    let counts = [
-        usize::from(has_builtin) + mcp_servers.len(),
-        skill_keys.len(),
-        command_keys.len(),
-        agent_keys.len(),
-    ];
-    let mut active = state.tools_detail_section.min(counts.len() - 1);
-    if counts[active] == 0 {
-        active = counts.iter().position(|&c| c > 0).unwrap_or(0);
-    }
-    if counts[active] == 0 {
-        return 0;
-    }
-    // Tools tab body has up to two extra header rows beyond the group rows:
-    // the stale legend (when any MCP server is underutilized) and any
-    // expanded server's tool sub-rows. Without counting these, j-scroll and
-    // the scrollbar's `N/M` indicator stop short of the real end.
-    let extra = if active == 0 {
-        let stale_at = state.stale_reference();
-        let any_stale = state
-            .mcp_status
-            .iter()
-            .any(|s| s.is_underutilized(stale_at, 30));
-        // Each expanded server contributes (tool_count) sub-rows. Built-in
-        // counts as a server-like group with `mcp_tool_count("Built-in")`
-        // tools (i.e. all built-in keys) when expanded.
-        let expanded_rows: usize = state
-            .mcp_expanded_servers
-            .iter()
-            .map(|name| crate::mcp_tool_count(state, name))
-            .sum();
-        // The Built-in vs MCP ratio line renders only when both subgroups
-        // have nonzero calls. Counted here so the scrollbar reaches every
-        // body line.
-        let has_ratio = crate::handlers::mcp_popup::tools_ratio_shown(state);
-        // The "── MCP servers ──" divider renders once, at the Built-in → first
-        // MCP-server transition. Without it the scrollbar total is one short and
-        // the last server row clips below the fold at max scroll.
-        let has_mcp_divider = has_builtin && !mcp_servers.is_empty();
-        usize::from(any_stale)
-            + usize::from(has_ratio)
-            + usize::from(has_mcp_divider)
-            + expanded_rows
-    } else {
-        0
-    };
-    // Tools tab pins 1 header line ("groups · calls") in the body slice, so
-    // its scrollable item count is `1 + groups + extra`. The other tabs pin
-    // their `N uniq · M calls` line as a fixed header (not part of the body
-    // slice) — return just the row count so pagination matches what the
-    // user actually scrolls through.
-    if active == 0 {
-        1 + counts[active] + extra
-    } else {
-        counts[active]
-    }
-}
-
-/// The Languages rows, ranked: known languages, then each unknown extension
-/// in place of a catch-all "Other" (rule: architecture.categorization). One
-/// builder for the panel and the popup, so both share rows, rank and the
-/// total a share is taken of. `bool` = an unknown extension.
-fn language_rows(state: &AppState) -> Vec<(String, usize, bool)> {
-    let mut entries: Vec<(String, usize, bool)> = state
-        .stats
-        .language_usage
-        .iter()
-        .filter(|(name, _)| !name.is_empty() && name.as_str() != "Other")
-        .map(|(name, count)| (name.clone(), *count, false))
-        .collect();
-    // An unknown extension reads as itself, dot first, in the panel and its
-    // detail alike, so it can't pass for a language name.
-    for (ext, count) in &state.stats.extension_usage {
-        if crate::aggregator::language::for_extension(ext) == "Other" {
-            entries.push((format!(".{ext}"), *count, true));
-        }
-    }
-    state.sort_languages(&mut entries);
-    entries
 }
 
 fn draw_languages(frame: &mut Frame, area: Rect, state: &AppState, selected: bool, scroll: usize) {
@@ -1338,10 +1356,10 @@ fn draw_languages(frame: &mut Frame, area: Rect, state: &AppState, selected: boo
     let (visible_height, _, scroll) = calc_scroll(area.height, entries.len(), scroll, 2);
 
     // Same Min(8) name column as Models; trailing fixed columns are
-    // rank 4, count 5, pct 4, plus 3 inter-column gaps and 2 borders.
+    // rank 4, count 5, pct 4, plus 3 inter-column gaps, 2 borders, padding.
     let name_w = (area.width as usize)
-        .saturating_sub(4 + 6 + 4 + 3 + 2)
-        .max(4);
+        .saturating_sub(4 + 6 + 4 + 3 + 2 + 2)
+        .max(1);
     let rows: Vec<Row> = entries
         .iter()
         .enumerate()
@@ -1362,9 +1380,11 @@ fn draw_languages(frame: &mut Frame, area: Rect, state: &AppState, selected: boo
                 Cell::from(super::truncate_with_ellipsis(name, name_w)).style(name_style),
                 // K/M formatting: a raw 6-digit count would be cut by the
                 // fixed cell width and read as a smaller number.
-                Cell::from(crate::format_number(*count as u64))
-                    .style(Style::default().fg(theme::PRIMARY)),
-                Cell::from(pct_str).style(Style::default().fg(theme::META)),
+                figure_cell(
+                    crate::format_number(*count as u64),
+                    Style::default().fg(theme::PRIMARY),
+                ),
+                figure_cell(pct_str, Style::default().fg(theme::META)),
             ])
         })
         .collect();
@@ -1384,17 +1404,17 @@ fn draw_languages(frame: &mut Frame, area: Rect, state: &AppState, selected: boo
         rows,
         [
             Constraint::Length(4),
-            Constraint::Min(8),
+            // The name gives way first: a figure cut short reads as a smaller one.
+            Constraint::Min(1),
             Constraint::Length(5),
             Constraint::Length(4),
         ],
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(Span::styled(title, title_style)),
-    );
+    .block(figure_panel_block(
+        Span::styled(title, title_style),
+        border_style,
+        area.width,
+    ));
 
     frame.render_widget(table, area);
 }
@@ -1421,7 +1441,6 @@ fn draw_recent_costs(
         .skip(scroll)
         .take(visible_height)
         .map(|(i, (date, cost))| {
-            let date_str = date.format("%m-%d (%a)").to_string();
             let cost_display = cost.max(0.0);
             let unpriced = super::any_unpriced(&state.daily_groups, |g, _| g.date == *date);
             let cost_str = super::format_cost_marked(cost_display, unpriced, cost_precision);
@@ -1432,9 +1451,16 @@ fn draw_recent_costs(
                 .map_or(0, crate::aggregator::DailyGroup::work_tokens);
             Row::new(vec![
                 Cell::from(format!("{}.", i + 1)).style(Style::default().fg(theme::LABEL)),
-                Cell::from(date_str),
-                Cell::from(crate::format_number(tokens)).style(Style::default().fg(theme::TOKENS)),
-                Cell::from(cost_str).style(cost_style_marked(*cost, unpriced)),
+                Cell::from(Line::from(Vec::from(super::dated_spans(
+                    *date,
+                    "%m-%d",
+                    Style::default(),
+                )))),
+                figure_cell(
+                    crate::format_number(tokens),
+                    Style::default().fg(theme::TOKENS),
+                ),
+                figure_cell(cost_str, cost_style_marked(*cost, unpriced)),
             ])
         })
         .collect();
@@ -1459,129 +1485,71 @@ fn draw_recent_costs(
             Constraint::Length(8),
         ],
     )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(border_style)
-            .title(Span::styled(title, title_style)),
-    );
+    .block(figure_panel_block(
+        Span::styled(title, title_style),
+        border_style,
+        area.width,
+    ));
 
     frame.render_widget(table, area);
 }
 
-/// Rows the Ecosystem popup pins above its scrolled body: Total, the tab
-/// bar, a separator and the per-tab summary.
-pub(crate) const ECOSYSTEM_HEADER_ROWS: usize = 4;
-/// Number of leading rows that `activity_header_lines` adds above the
-/// scrollable daily/weekly breakdown. Used to shrink the body's
-/// `take(visible_height)` and the scroll-clamp `items_per_screen` so the
-/// fixed header always stays visible while the body still tracks position.
-pub(crate) const ACTIVITY_HEADER_ROWS: usize = 5;
+/// Ecosystem section names on a tab bar too narrow for the full ones.
+const NARROW_TAB_LABELS: [&str; 4] = ["Tools", "Skills", "Cmds", "Agents"];
+/// Bar width of a two-line Ecosystem row.
+const ECO_NARROW_BAR: usize = 6;
+/// Where the second line of a two-line Ecosystem row starts.
+const ECO_TAIL_INDENT: &str = "        ";
 
-/// Block characters used by every header sparkline so trend rows across
-/// popups share the same visual vocabulary. Index 0 (`·`) is the dedicated
-/// "no activity" glyph — visually distinct from the `▁..█` non-zero ramp so
-/// zero days never get mistaken for the lowest non-zero bucket.
-pub(crate) const SPARK_CHARS: [char; 9] = ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-/// The non-zero ramp alone, lowest to full, for bars and graphs whose zero
-/// cell is a blank.
-pub(crate) const BLOCK_RAMP: &[char] = SPARK_CHARS.split_at(1).1;
+/// The Projects detail's column header above its rows.
+const PROJECTS_HEADER_ROWS: usize = 1;
+/// The Projects detail's figure columns, left to right.
+const PROJECT_LABELS: [&str; 5] = ["work", "total", "ses", "cost", "days"];
+/// A project's `YYYY-MM-DD..YYYY-MM-DD` active span.
+const SPAN_W: usize = 22;
+/// Name width a narrow Projects row keeps beside its bar.
+const PROJECT_NAME_MIN_W: usize = 14;
 
-/// Render a trailing-N-day sparkline of `value_for_date(d)` ending at `today`.
-/// The bucket is normalised against the window's max so visual scale is
-/// independent of the absolute magnitude. Days with zero value render as `SPARK_CHARS[0]`.
-pub(crate) fn render_spark_line<F>(
-    today: chrono::NaiveDate,
-    days: usize,
-    mut value_for: F,
-) -> String
-where
-    F: FnMut(chrono::NaiveDate) -> f64,
-{
-    let values: Vec<f64> = (0..days)
-        .rev()
-        .map(|offset| {
-            let date = today - chrono::Duration::days(offset as i64);
-            value_for(date).max(0.0)
-        })
-        .collect();
-    let max = values.iter().copied().fold(0.0f64, f64::max).max(1e-9);
-    values
-        .iter()
-        .map(|v| {
-            if *v <= 0.0 {
-                SPARK_CHARS[0]
-            } else {
-                let ratio = v / max;
-                let idx = ((ratio * (SPARK_CHARS.len() - 1) as f64).round() as usize)
-                    .clamp(1, SPARK_CHARS.len() - 1);
-                SPARK_CHARS[idx]
-            }
-        })
-        .collect()
-}
+/// Rank, `YYYY-MM-DD (Ddd)` and the space before a day row's bar.
+const DAY_LEAD_W: usize = 7 + "YYYY-MM-DD (Ddd)".len() + 1;
 
-/// Mirror of `ACTIVITY_HEADER_ROWS` for the Costs detail popup. Header carries
-/// this-month spend / forecast / MoM delta + top-model composition, then a separator.
-pub(crate) const COSTS_HEADER_ROWS: usize = 5;
+/// Right-aligned column widths shared by a detail table's header and rows, so
+/// a heading always sits over its figures.
+const COST_COL: usize = 10;
+const TOKEN_COL: usize = 8;
+const SES_COL: usize = 6;
+const DAYS_COL: usize = 6;
 
-/// Dates the Costs / Daily-Activity detail bodies render, newest-first. Default
-/// is the active-day set (`daily_costs`, already newest-first). With
-/// `show_empty_days`, every calendar day from the oldest active date through
-/// `today` fills in so idle gaps show (absent days render zero). Scroll-count
-/// helpers and both body builders walk THIS, staying in sync by construction.
-pub(crate) fn detail_dates(state: &AppState, today: chrono::NaiveDate) -> Vec<chrono::NaiveDate> {
-    let active: Vec<chrono::NaiveDate> = state.daily_costs.iter().map(|(d, _)| *d).collect();
-    if !state.show_empty_days {
-        return active;
+/// Appends a Top-list entry whole, or ends the line with `…` when it would
+/// run past `width`: half an entry would show a name without its figure.
+fn push_entry_if_fits(
+    line: &mut Vec<Span<'static>>,
+    entry: [Span<'static>; 4],
+    width: usize,
+) -> bool {
+    if super::spans_width(line) + super::spans_width(&entry) <= width {
+        line.extend(entry);
+        return true;
     }
-    let Some(oldest) = active.iter().min().copied() else {
-        return active;
-    };
-    // Newest active date may post-date `today` only under clock skew; clamp the
-    // upper bound so the fill always reaches the present.
-    let end = active.iter().max().copied().unwrap_or(today).max(today);
-    let mut dates = Vec::new();
-    let mut d = end;
-    while d >= oldest {
-        dates.push(d);
-        d -= chrono::Duration::days(1);
-    }
-    dates
-}
-
-/// Month-boundary divider count over a newest-first date sequence: one divider
-/// on each month change after the first. Walk transitions rather than assuming
-/// `distinct months - 1` to stay correct under any ordering.
-fn month_divider_count(dates: &[chrono::NaiveDate]) -> usize {
-    use chrono::Datelike;
-    let mut prev: Option<(i32, u32)> = None;
-    let mut n = 0;
-    for date in dates {
-        let key = (date.year(), date.month());
-        if prev.is_some_and(|p| p != key) {
-            n += 1;
-        }
-        prev = Some(key);
-    }
-    n
-}
-
-/// Scrollable body line count for both the Costs and Daily-Activity popups:
-/// one row per rendered day plus the month-divider rows between them. The popup
-/// scroll clamp, the `N-M/Total` footer, and the j/G key bounds MUST use this
-/// (not the bare day count) — otherwise the divider rows push the oldest days
-/// below the visible fold and the footer claims rows that never render.
-pub(crate) fn active_days_body_line_count(state: &AppState, today: chrono::NaiveDate) -> usize {
-    let dates = detail_dates(state, today);
-    dates.len() + month_divider_count(&dates)
+    line.push(Span::styled(" …", Style::default().fg(theme::LABEL)));
+    false
 }
 
 /// Daily Costs header — MTD + forecast + MoM + top model contributors.
 /// `today` is injected (not pulled from `Local::now()`) so the math is
 /// testable; the production call site passes `Local::now().date_naive()`.
-pub(crate) fn costs_header_lines(state: &AppState, today: chrono::NaiveDate) -> Vec<Line<'static>> {
+pub(crate) fn costs_header_lines(
+    state: &AppState,
+    today: chrono::NaiveDate,
+    width: usize,
+) -> Vec<Line<'static>> {
     use chrono::{Datelike, NaiveDate};
+
+    // Month-to-date, forecast and last month need the view to hold them:
+    // a filter that cuts them short would read as a quiet month.
+    if !state.view_covers_month_to_date(today) {
+        return Vec::new();
+    }
 
     let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
     let prev_month_end = month_start - chrono::Duration::days(1);
@@ -1616,7 +1584,7 @@ pub(crate) fn costs_header_lines(state: &AppState, today: chrono::NaiveDate) -> 
     // compare it against `forecast` directly. A pre-computed percentage of
     // (forecast / prev - 1) reads like an actual month-over-month delta but
     // is forecast-projected, which misleads readers about completed activity.
-    let delta_text = if prev_month_cost > 0.0 {
+    let delta_text = if prev_month_cost > 0.0 && state.view_covers(prev_month_start, today) {
         format!("→ prev {}", super::format_cost(prev_month_cost, 0))
     } else {
         String::from("→ prev —")
@@ -1688,21 +1656,22 @@ pub(crate) fn costs_header_lines(state: &AppState, today: chrono::NaiveDate) -> 
     if mtd_cost > 0.0 && !model_costs.is_empty() {
         for (i, (name, cost)) in model_costs.iter().take(3).enumerate() {
             let pct_str = crate::text::format_pct_f64(*cost, mtd_cost);
-            if i > 0 {
-                model_line.push(Span::styled(" · ", Style::default().fg(theme::LABEL)));
-            }
-            model_line.push(Span::styled(
-                name.clone(),
-                Style::default().fg(super::model_color(name)),
-            ));
             let unpriced = model_unpriced_mtd.contains(name);
-            model_line.push(Span::styled(
-                format!(
-                    " {} {pct_str}",
-                    super::format_cost_marked(*cost, unpriced, 0)
+            let entry = [
+                Span::styled(
+                    if i > 0 { " · " } else { "" },
+                    Style::default().fg(theme::LABEL),
                 ),
-                cost_total_style(unpriced),
-            ));
+                Span::styled(name.clone(), Style::default().fg(super::model_color(name))),
+                Span::styled(
+                    format!(" {}", super::format_cost_marked(*cost, unpriced, 0)),
+                    cost_total_style(unpriced),
+                ),
+                Span::styled(format!(" {pct_str}"), Style::default().fg(theme::META)),
+            ];
+            if !push_entry_if_fits(&mut model_line, entry, width) {
+                break;
+            }
         }
     } else {
         model_line.push(Span::styled(
@@ -1742,19 +1711,25 @@ pub(crate) fn costs_header_lines(state: &AppState, today: chrono::NaiveDate) -> 
     if mtd_cost > 0.0 && !project_costs.is_empty() {
         for (i, (name, cost)) in project_costs.iter().take(3).enumerate() {
             let pct_str = crate::text::format_pct_f64(*cost, mtd_cost);
-            if i > 0 {
-                project_line.push(Span::styled(" · ", Style::default().fg(theme::LABEL)));
-            }
-            let label = state.project_label(name);
-            project_line.push(Span::styled(label, Style::default().fg(theme::PROJECT)));
             let unpriced = project_unpriced_mtd.contains(name);
-            project_line.push(Span::styled(
-                format!(
-                    " {} {pct_str}",
-                    super::format_cost_marked(*cost, unpriced, 0)
+            let entry = [
+                Span::styled(
+                    if i > 0 { " · " } else { "" },
+                    Style::default().fg(theme::LABEL),
                 ),
-                cost_total_style(unpriced),
-            ));
+                Span::styled(
+                    state.project_label(name),
+                    Style::default().fg(theme::PROJECT),
+                ),
+                Span::styled(
+                    format!(" {}", super::format_cost_marked(*cost, unpriced, 0)),
+                    cost_total_style(unpriced),
+                ),
+                Span::styled(format!(" {pct_str}"), Style::default().fg(theme::META)),
+            ];
+            if !push_entry_if_fits(&mut project_line, entry, width) {
+                break;
+            }
         }
     } else {
         project_line.push(Span::styled(
@@ -1763,24 +1738,11 @@ pub(crate) fn costs_header_lines(state: &AppState, today: chrono::NaiveDate) -> 
         ));
     }
 
-    // Daily $/day sparkline over the trailing 30 days.
-    let cost_by_date: std::collections::HashMap<NaiveDate, f64> =
-        state.daily_costs.iter().copied().collect();
-    let spark = render_spark_line(today, 30, |d| cost_by_date.get(&d).copied().unwrap_or(0.0));
-    let trend_line = vec![
-        Span::styled("  Daily $   ", Style::default().fg(theme::LABEL)),
-        Span::styled(spark, Style::default().fg(theme::PRIMARY)),
-        Span::styled("  past 30 days", Style::default().fg(theme::LABEL)),
-    ];
-
+    // No day-by-day trend here: the rows below already bar every day's cost.
     vec![
         Line::from(summary),
         Line::from(model_line),
         Line::from(project_line),
-        Line::from(trend_line),
-        // Single blank acts as the section break; the previous truncated
-        // `────` separator was visually noisy and ate a row for no gain.
-        Line::from(""),
     ]
 }
 
@@ -1793,10 +1755,7 @@ pub(crate) fn activity_header_lines(
 ) -> Vec<Line<'static>> {
     use chrono::{Datelike, NaiveDate};
 
-    fn week_start(d: NaiveDate) -> NaiveDate {
-        let dow = d.weekday().num_days_from_monday();
-        d - chrono::Duration::days(dow as i64)
-    }
+    use crate::aggregator::buckets::week_start;
 
     let this_week_start = week_start(today);
     let prev_week_start = this_week_start - chrono::Duration::days(7);
@@ -1907,47 +1866,6 @@ pub(crate) fn activity_header_lines(
         ));
     }
 
-    // Daily token sparkline over the trailing 30 days. Builds a date→tokens
-    // lookup once so the sparkline closure stays O(window) rather than
-    // O(window × daily_groups).
-    let mut daily_tokens: std::collections::HashMap<NaiveDate, u64> =
-        std::collections::HashMap::new();
-    for group in &state.daily_groups {
-        let tokens: u64 = group.work_tokens();
-        daily_tokens.insert(group.date, tokens);
-    }
-    // Follows the list below it: a daily sparkline under a `Weekly Activity`
-    // title reads as the same period the list is showing when it is not.
-    const TREND_WEEKS: usize = 12;
-    let trend_line = if state.activity_view_weekly {
-        // One cell per week: `render_spark_line` walks back one day per cell, so
-        // each of those dates stands in for that many weeks back.
-        let spark = render_spark_line(today, TREND_WEEKS, |d| {
-            let weeks_back = (today - d).num_days();
-            let ws = week_start(today) - chrono::Duration::weeks(weeks_back);
-            (0..7)
-                .filter_map(|i| daily_tokens.get(&(ws + chrono::Duration::days(i))))
-                .sum::<u64>() as f64
-        });
-        vec![
-            Span::styled("  Weekly tokens ", Style::default().fg(theme::LABEL)),
-            Span::styled(spark, Style::default().fg(theme::PRIMARY)),
-            Span::styled(
-                format!("  past {TREND_WEEKS} weeks"),
-                Style::default().fg(theme::LABEL),
-            ),
-        ]
-    } else {
-        let spark = render_spark_line(today, 30, |d| {
-            daily_tokens.get(&d).copied().unwrap_or(0) as f64
-        });
-        vec![
-            Span::styled("  Daily tokens ", Style::default().fg(theme::LABEL)),
-            Span::styled(spark, Style::default().fg(theme::PRIMARY)),
-            Span::styled("  past 30 days", Style::default().fg(theme::LABEL)),
-        ]
-    };
-
     // Top contributors this week: highest project by tokens and highest
     // tool by call count. Skips the row entirely when the current week has
     // no activity so empty weeks don't claim header real estate.
@@ -1989,113 +1907,196 @@ pub(crate) fn activity_header_lines(
         ));
     }
 
+    // No trend line: the rows below already bar every day or week.
     vec![
         Line::from(summary),
         Line::from(dow_line),
         Line::from(top_line),
-        Line::from(trend_line),
-        // Single blank between header and the daily/weekly breakdown — see
-        // `costs_header_lines` for the same reasoning.
-        Line::from(""),
     ]
 }
 
-pub(crate) struct WeeklyBucket {
-    pub label: String,
-    pub start_label: String,
-    pub end_label: String,
-    pub tokens: u64,
-    pub cost: f64,
-    pub unpriced: bool,
-    pub active_days: usize,
-}
-
-/// ISO-week aggregation over `state.daily_groups`. Output is newest-week-first
-/// to match the surrounding popup conventions (Daily Activity also lists
-/// today at the top). Cost is summed from `daily_costs` so it stays in sync
-/// with the Costs panel.
-pub(crate) fn weekly_activity(state: &AppState) -> Vec<WeeklyBucket> {
-    use chrono::{Datelike, NaiveDate};
-
-    fn week_start(d: NaiveDate) -> NaiveDate {
-        let dow = d.weekday().num_days_from_monday();
-        d - chrono::Duration::days(dow as i64)
-    }
-
-    let cost_by_date: HashMap<NaiveDate, f64> = state.daily_costs.iter().copied().collect();
-
-    let mut buckets: HashMap<NaiveDate, WeeklyBucket> = HashMap::new();
-    for group in &state.daily_groups {
-        let start = week_start(group.date);
-        let iso = group.date.iso_week();
-        let tokens: u64 = group.work_tokens();
-        let cost = cost_by_date.get(&group.date).copied().unwrap_or(0.0);
-        let entry = buckets.entry(start).or_insert_with(|| {
-            let end = start + chrono::Duration::days(6);
-            WeeklyBucket {
-                label: format!("{}-W{:02}", iso.year(), iso.week()),
-                start_label: start.format("%m-%d").to_string(),
-                end_label: end.format("%m-%d").to_string(),
-                tokens: 0,
-                cost: 0.0,
-                unpriced: false,
-                active_days: 0,
-            }
-        });
-        entry.tokens += tokens;
-        entry.cost += cost;
-        entry.unpriced |= group
-            .sessions
-            .iter()
-            .any(|s| s.has_unpriced_model(CostCalculator::global()));
-        entry.active_days += 1;
-    }
-
-    let mut out: Vec<WeeklyBucket> = buckets.into_values().collect();
-    // Newest week first — match Daily Activity's reverse-chronological order.
-    out.sort_by_key(|w| {
-        let parts: Vec<&str> = w.label.split("-W").collect();
-        let year: i32 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let week: u32 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        std::cmp::Reverse((year, week))
-    });
-    out
-}
-
-/// Append a month-summary divider line for the popup body. Same layout for
-/// the Daily Costs and Daily Activity detail popups: `── YY-MM  Nd  $cost
-/// tokens  avg $X/day ──...`. Width-aware trailing fill.
-fn push_month_divider_line(
-    lines: &mut Vec<Line<'static>>,
+/// A month-summary divider row for the popup body. Same layout for the Daily
+/// Costs and Daily Activity detail popups: `── YY-MM  Nd  $cost  tokens  avg
+/// $X/day ──...`, the trailing fill sized to the width; a label too wide for
+/// one line breaks between its items instead of dropping a figure.
+fn month_divider_row(
     year: i32,
     month: u32,
     days: usize,
     cost: f64,
-    tokens: u64,
+    (work, total): (u64, u64),
     content_width: usize,
-) {
+) -> Vec<Line<'static>> {
     let avg_per_day = if days > 0 { cost / days as f64 } else { 0.0 };
     // Route $ through format_cost (sig-figs) so the divider matches every
     // other compact cost surface (lint #39's intent). `/active day` names the
     // divisor: Insights divides the same-looking `$/day` by calendar days, so
     // an unqualified label here would read as the other figure.
-    let label = format!(
-        "{:02}-{:02}  {}d  {}  {}  avg {}/active day",
-        year % 100,
-        month,
-        days,
+    let items = [
+        format!("{:02}-{:02}", year % 100, month),
+        format!("{days}d"),
         format_cost(cost, 0),
-        crate::format_number(tokens),
-        format_cost(avg_per_day, 0),
-    );
-    let label_w = unicode_width::UnicodeWidthStr::width(label.as_str());
-    let trail = "─".repeat(content_width.saturating_sub(2 + 3 + 1 + label_w + 1));
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled("── ", Style::default().fg(theme::SEPARATOR)),
-        Span::styled(label, Style::default().fg(theme::TIME)),
-        Span::styled(format!(" {trail}"), Style::default().fg(theme::SEPARATOR)),
-    ]));
+        format!(
+            "{} work · {} total",
+            crate::format_number(work),
+            crate::format_number(total)
+        ),
+        format!("avg {}/active day", format_cost(avg_per_day, 0)),
+    ];
+    let width = |l: &str| unicode_width::UnicodeWidthStr::width(l);
+    let rule = |text: &'static str| Span::styled(text, Style::default().fg(theme::SEPARATOR));
+    let label = |text: String| Span::styled(text, Style::default().fg(theme::TIME));
+    let one_line = items.join("  ");
+    let label_w = width(&one_line);
+    if 2 + 3 + label_w + 2 <= content_width {
+        let trail = "─".repeat(content_width.saturating_sub(2 + 3 + 1 + label_w + 1));
+        return vec![Line::from(vec![
+            Span::raw("  "),
+            rule("── "),
+            label(one_line),
+            Span::styled(format!(" {trail}"), Style::default().fg(theme::SEPARATOR)),
+        ])];
+    }
+    // Too wide for one line: whole items per line, so no figure is split.
+    let room = content_width.saturating_sub(5);
+    let mut rows: Vec<String> = Vec::new();
+    for item in items {
+        match rows.last_mut() {
+            Some(row) if width(row) + 2 + width(&item) <= room => {
+                row.push_str("  ");
+                row.push_str(&item);
+            }
+            _ => rows.push(item),
+        }
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let lead = if i == 0 {
+                rule("── ")
+            } else {
+                Span::raw("   ")
+            };
+            Line::from(vec![Span::raw("  "), lead, label(row)])
+        })
+        .collect()
+}
+
+/// How a detail table row lays out its right-aligned figure columns: beside
+/// the lead and bar while the row fits with the bar no shorter than
+/// `MIN_FIGURE_BAR`, else on lines of their own under a lead line, each gap
+/// one space narrower before a column moves down a line.
+struct FigureColumns {
+    widths: Vec<usize>,
+    /// Column ranges per figure line; empty while a row fits on one line.
+    wraps: Vec<std::ops::Range<usize>>,
+    bar: usize,
+}
+
+impl FigureColumns {
+    fn new(lead: usize, bar: usize, widths: &[usize], room: usize) -> Self {
+        let sum: usize = widths.iter().sum();
+        let beside = room.saturating_sub(lead + sum);
+        if beside >= bar.min(MIN_FIGURE_BAR) {
+            return Self {
+                widths: widths.to_vec(),
+                wraps: Vec::new(),
+                bar: bar.min(beside),
+            };
+        }
+        let widths: Vec<usize> = if sum > room {
+            widths.iter().map(|w| w.saturating_sub(1)).collect()
+        } else {
+            widths.to_vec()
+        };
+        let mut wraps = Vec::new();
+        let (mut start, mut used) = (0, 0);
+        for (i, w) in widths.iter().enumerate() {
+            if i > start && used + w > room {
+                wraps.push(start..i);
+                (start, used) = (i, 0);
+            }
+            used += w;
+        }
+        wraps.push(start..widths.len());
+        Self {
+            widths,
+            wraps,
+            bar: bar.min(room.saturating_sub(lead)),
+        }
+    }
+
+    /// The cells, each right-aligned in its column: appended to `lead` while a
+    /// row fits, else `lead` alone, then one right-aligned line per wrap.
+    fn lines(
+        &self,
+        mut lead: Vec<Span<'static>>,
+        cells: Vec<(String, Style)>,
+        room: usize,
+    ) -> Vec<Line<'static>> {
+        let cell = |i: usize, (text, style): &(String, Style)| {
+            Span::styled(format!("{text:>w$}", w = self.widths[i]), *style)
+        };
+        if self.wraps.is_empty() {
+            lead.extend(cells.iter().enumerate().map(|(i, c)| cell(i, c)));
+            return vec![Line::from(lead)];
+        }
+        let mut out = vec![Line::from(lead)];
+        for range in &self.wraps {
+            let used: usize = self.widths[range.clone()].iter().sum();
+            let mut spans = vec![Span::raw(" ".repeat(room.saturating_sub(used)))];
+            spans.extend(range.clone().map(|i| cell(i, &cells[i])));
+            out.push(Line::from(spans));
+        }
+        out
+    }
+
+    /// The column header: over the figures beside `lead` blank columns, or
+    /// one line per wrap.
+    fn heading(&self, lead: usize, labels: &[&str], room: usize) -> Vec<Line<'static>> {
+        let style = Style::default().fg(theme::LABEL);
+        let cells = labels.iter().map(|l| (l.to_string(), style)).collect();
+        let mut lines = self.lines(vec![Span::raw(" ".repeat(lead))], cells, room);
+        if !self.wraps.is_empty() {
+            lines.remove(0);
+        }
+        lines
+    }
+}
+
+/// The shortest bar a detail row keeps beside its figures.
+const MIN_FIGURE_BAR: usize = 4;
+
+/// The rows a scrolled detail body shows from `start`, which is pulled back so
+/// the last page stays full, when rows span one line or more.
+struct Page {
+    start: usize,
+    /// Whole rows that fit the body.
+    shown: usize,
+    more: bool,
+}
+
+fn page(rows: &[Vec<Line>], start: usize, body: usize) -> Page {
+    let mut fill = 0usize;
+    let mut last_start = rows.len();
+    while last_start > 0 && fill + rows[last_start - 1].len() <= body {
+        last_start -= 1;
+        fill += rows[last_start].len();
+    }
+    let start = start.min(last_start);
+    let mut fill = 0usize;
+    let shown = rows[start..]
+        .iter()
+        .take_while(|r| {
+            fill += r.len();
+            fill <= body
+        })
+        .count();
+    Page {
+        start,
+        shown,
+        more: start + shown < rows.len(),
+    }
 }
 
 /// What every detail-panel builder is drawn with; each takes the fields it
@@ -2111,7 +2112,7 @@ struct PanelCtx {
 
 /// Width-aware ellipsis truncation shared by the detail-popup panel
 /// builders below. Pure; counts display columns, not bytes.
-fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
+fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>, Page) {
     let PanelCtx {
         today,
         content_width,
@@ -2121,14 +2122,19 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
     } = ctx;
     use chrono::Datelike;
     let title = " Daily Costs ".to_string();
-    let mut lines: Vec<Line> = costs_header_lines(state, today);
-    let body_height = visible_height.saturating_sub(COSTS_HEADER_ROWS);
+    let mut lines = super::wrap_hanging(
+        costs_header_lines(state, today, content_width),
+        content_width,
+    );
+    let lead = DAY_LEAD_W;
+    let cols = FigureColumns::new(lead, 12, &[COST_COL, TOKEN_COL, TOKEN_COL], content_width);
+    let bar_width = cols.bar;
+    lines.extend(cols.heading(lead + bar_width, &["cost", "work", "total"], content_width));
     let max_cost = state
         .daily_costs
         .iter()
         .map(|(_, c)| *c)
         .fold(0.0f64, f64::max);
-    let bar_width = 12usize;
 
     // Per-month aggregates so each divider can carry the month's
     // active-day count, total cost, total tokens and average cost
@@ -2144,15 +2150,22 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
         entry.0 += cost;
         entry.1 += 1;
     }
-    let mut monthly_tok: std::collections::HashMap<(i32, u32), u64> =
+    // (work, total) per month and per day: the cost follows the total.
+    let mut monthly_tok: std::collections::HashMap<(i32, u32), (u64, u64)> =
         std::collections::HashMap::new();
-    let mut day_tok: std::collections::HashMap<NaiveDate, u64> = std::collections::HashMap::new();
+    let mut day_tok: std::collections::HashMap<NaiveDate, (u64, u64)> =
+        std::collections::HashMap::new();
     for group in &state.daily_groups {
-        let tokens: u64 = group.work_tokens();
-        *monthly_tok
-            .entry((group.date.year(), group.date.month()))
-            .or_insert(0) += tokens;
-        *day_tok.entry(group.date).or_insert(0) += tokens;
+        let (work, total) = (group.work_tokens(), group.billable_tokens());
+        for slot in [
+            monthly_tok
+                .entry((group.date.year(), group.date.month()))
+                .or_default(),
+            day_tok.entry(group.date).or_default(),
+        ] {
+            slot.0 += work;
+            slot.1 += total;
+        }
     }
     let cw = content_width;
     // Build the whole body (day rows + month dividers) and slice by LINE, not by
@@ -2161,7 +2174,7 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
     let cost_by_date: std::collections::HashMap<NaiveDate, f64> =
         state.daily_costs.iter().copied().collect();
     let dates = detail_dates(state, today);
-    let mut body: Vec<Line> = Vec::new();
+    let mut body: Vec<Vec<Line>> = Vec::new();
     let mut prev_month: Option<(i32, u32)> = None;
     for (i, date) in dates.iter().enumerate() {
         // Filled idle days (absent from the active set) recede to FAINT so they
@@ -2169,12 +2182,10 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
         let is_empty = !cost_by_date.contains_key(date);
         let cost = cost_by_date.get(date).copied().unwrap_or(0.0);
         let key = (date.year(), date.month());
-        if let Some(pm) = prev_month
-            && pm != key
-        {
-            let (c, d) = monthly_cost.get(&pm).copied().unwrap_or((0.0, 0));
-            let t = monthly_tok.get(&pm).copied().unwrap_or(0);
-            push_month_divider_line(&mut body, pm.0, pm.1, d, c, t, cw);
+        if opens_month(prev_month, key) {
+            let (c, d) = monthly_cost.get(&key).copied().unwrap_or((0.0, 0));
+            let t = monthly_tok.get(&key).copied().unwrap_or_default();
+            body.push(month_divider_row(key.0, key.1, d, c, t, cw));
         }
         prev_month = Some(key);
 
@@ -2189,7 +2200,7 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
             theme::primary_with_intensity(intensity)
         };
 
-        let tokens = day_tok.get(date).copied().unwrap_or(0);
+        let (work, total) = day_tok.get(date).copied().unwrap_or_default();
 
         let rank_color = if is_empty { theme::FAINT } else { theme::LABEL };
         let date_color = if is_empty { theme::FAINT } else { theme::TIME };
@@ -2201,26 +2212,38 @@ fn detail_panel_costs(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<
             cost_style_marked(cost, unpriced)
         };
 
-        body.push(Line::from(vec![
-            Span::styled(format!("  {:>3}. ", i + 1), Style::default().fg(rank_color)),
-            Span::styled(
-                format!("{} ({})", date, date.format("%a")),
-                Style::default().fg(date_color),
-            ),
+        let mut spans = vec![Span::styled(
+            format!("  {:>3}. ", i + 1),
+            Style::default().fg(rank_color),
+        )];
+        spans.extend(super::dated_spans(
+            *date,
+            "%Y-%m-%d",
+            Style::default().fg(date_color),
+        ));
+        spans.extend([
             Span::raw(" "),
             Span::styled(bar, Style::default().fg(bar_color)),
-            Span::styled(
-                format!(" {}", super::format_cost_marked(cost_display, unpriced, 2)),
+        ]);
+        let token_style = Style::default().fg(if is_empty {
+            theme::FAINT
+        } else {
+            theme::TOKENS
+        });
+        let cells = vec![
+            (
+                super::format_cost_marked(cost_display, unpriced, 2),
                 cost_span_style,
             ),
-            Span::styled(
-                format!(" ({})", crate::format_number(tokens)),
-                Style::default().fg(rank_color),
-            ),
-        ]));
+            (crate::format_number(work), token_style),
+            (crate::format_number(total), token_style),
+        ];
+        body.push(cols.lines(spans, cells, cw));
     }
-    lines.extend(body.into_iter().skip(scroll).take(body_height));
-    (title, lines)
+    let page = page(&body, scroll, visible_height.saturating_sub(lines.len()));
+    state.dashboard_scroll[DashPanel::Costs] = page.start;
+    lines.extend(body.into_iter().skip(page.start).flatten());
+    (title, lines, page)
 }
 
 fn detail_panel_projects(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
@@ -2251,8 +2274,26 @@ fn detail_panel_projects(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Li
         .max()
         .unwrap_or(1)
         .max(1);
-    let bar_width = 12usize;
-    let name_width = content_width.saturating_sub(8);
+    // The figures share a line with the bar and the date span while the
+    // whole row fits; otherwise the bar joins the name and the span drops
+    // below the figures.
+    let cols = FigureColumns::new(
+        7 + 2 + SPAN_W,
+        12,
+        &[TOKEN_COL, TOKEN_COL, SES_COL, COST_COL, DAYS_COL],
+        content_width,
+    );
+    let wrapped = !cols.wraps.is_empty();
+    let bar_width = if wrapped {
+        12.min(content_width.saturating_sub(7 + PROJECT_NAME_MIN_W + 1))
+    } else {
+        cols.bar
+    };
+    let name_width = if wrapped {
+        content_width.saturating_sub(7 + 1 + bar_width)
+    } else {
+        content_width.saturating_sub(8)
+    };
     let spark_width = content_width.saturating_sub(10);
 
     let today = chrono::Local::now().date_naive();
@@ -2322,7 +2363,18 @@ fn detail_panel_projects(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Li
         project_active_days.insert(name.clone(), daily.len());
     }
 
-    let items_visible = visible_height / 3;
+    let heading = if wrapped {
+        cols.heading(0, &PROJECT_LABELS, content_width)
+    } else {
+        let mut heading = cols.heading(7 + bar_width, &PROJECT_LABELS, content_width);
+        if let Some(line) = heading.first_mut() {
+            line.spans
+                .push(Span::styled("  span", Style::default().fg(theme::LABEL)));
+        }
+        heading
+    };
+    let row_h = if wrapped { 3 + cols.wraps.len() } else { 3 };
+    let items_visible = visible_height.saturating_sub(heading.len()) / row_h;
     // Edge-triggered viewport: scroll only when cursor leaves view.
     let prev_viewport = state.dashboard_viewport[DashPanel::Projects];
     let viewport = if cursor < prev_viewport {
@@ -2339,6 +2391,7 @@ fn detail_panel_projects(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Li
     let body_y0 = popup_area.y + 1;
     let inner_x = popup_area.x + 1;
     let row_width = popup_area.width.saturating_sub(2);
+    lines.extend(heading);
     for (i, (name, stats)) in projects
         .iter()
         .enumerate()
@@ -2375,32 +2428,49 @@ fn detail_panel_projects(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Li
             Style::default().fg(theme::PROJECT)
         };
         let row_start = lines.len();
-        lines.push(Line::from(vec![
+        let mut name_line = vec![
             Span::styled(marker, Style::default().fg(theme::PRIMARY)),
             Span::styled(format!("{:>3}. ", i + 1), Style::default().fg(theme::LABEL)),
-            Span::styled(display_name, name_style),
-        ]));
-        lines.push(Line::from(vec![
-            Span::raw("       "),
-            Span::styled(bar, Style::default().fg(bar_color)),
-            Span::styled(
-                format!(" {}", crate::format_number(stats.work_tokens)),
+        ];
+        let cells = vec![
+            (
+                crate::format_number(stats.work_tokens),
                 Style::default().fg(theme::TOKENS),
             ),
-            Span::styled(
-                format!("  {} ses", stats.sessions),
-                Style::default().fg(theme::META),
+            (
+                crate::format_number(stats.tokens),
+                Style::default().fg(theme::TOKENS),
             ),
-            Span::styled(
-                format!("  {}", super::format_cost_marked(cost, unpriced, 0)),
+            (stats.sessions.to_string(), Style::default().fg(theme::META)),
+            (
+                super::format_cost_marked(cost, unpriced, 0),
                 cost_total_style(unpriced),
             ),
-            Span::styled(
-                format!("  {active_days}d"),
-                Style::default().fg(theme::META),
-            ),
-            Span::styled(format!("  {date_range}"), Style::default().fg(theme::TIME)),
-        ]));
+            (format!("{active_days}d"), Style::default().fg(theme::META)),
+        ];
+        let span = Span::styled(format!("  {date_range}"), Style::default().fg(theme::TIME));
+        let bar = Span::styled(bar, Style::default().fg(bar_color));
+        if wrapped {
+            name_line.extend([
+                Span::styled(format!("{display_name:<name_width$} "), name_style),
+                bar,
+            ]);
+            lines.push(Line::from(name_line));
+            lines.extend(
+                cols.lines(Vec::new(), cells, content_width)
+                    .into_iter()
+                    .skip(1),
+            );
+            lines.push(Line::from(vec![Span::raw("     "), span]));
+        } else {
+            name_line.push(Span::styled(display_name, name_style));
+            lines.push(Line::from(name_line));
+            let mut figures = cols.lines(vec![Span::raw("       "), bar], cells, content_width);
+            if let Some(line) = figures.first_mut() {
+                line.spans.push(span);
+            }
+            lines.extend(figures);
+        }
         if let Some(values) = all_resampled.get(name.as_str())
             && values.iter().any(|&v| v > 0)
         {
@@ -2493,7 +2563,7 @@ fn model_month_lines(
         let Some(i) = slot(group.date) else { continue };
         for session in &group.sessions {
             for (model, ts) in &session.day_tokens_by_model {
-                let work = ts.input_tokens + ts.output_tokens;
+                let work = ts.work_tokens();
                 let name = crate::aggregator::normalize_model_name(model);
                 per_model.entry(name).or_insert_with(|| vec![0; months])[i] += work;
                 month_total[i] += work;
@@ -2540,7 +2610,7 @@ fn model_month_lines(
         let month = first_month
             .checked_add_months(chrono::Months::new(k as u32))
             .unwrap_or(first_month);
-        let label = super::insights::short_month(&month.format("%Y-%m").to_string());
+        let label = short_month(&month.format("%Y-%m").to_string());
         axis.replace_range(k * col_w..k * col_w + label.len(), &label);
     }
     let mut lines = vec![Line::from(vec![
@@ -2585,7 +2655,7 @@ fn model_month_lines(
     lines
 }
 
-fn detail_panel_models(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
+fn detail_panel_models(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>, Page) {
     let PanelCtx {
         content_width,
         visible_height,
@@ -2615,7 +2685,7 @@ fn detail_panel_models(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line
                     *first = group.date;
                 }
                 let daily = model_daily_tokens.entry(normalized).or_default();
-                let work = ts.input_tokens + ts.output_tokens;
+                let work = ts.work_tokens();
                 if let Some(entry) = daily.last_mut().filter(|e| e.0 == group.date) {
                     entry.1 += work;
                 } else {
@@ -2625,68 +2695,35 @@ fn detail_panel_models(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line
         }
     }
     let today = chrono::Local::now().date_naive();
-    let mut models: Vec<(String, u64, (crate::aggregator::TokenStats, f64))> = state
-        .aggregated_model_tokens
-        .iter()
-        .map(|(name, ts)| {
-            let work_tokens = ts.input_tokens + ts.output_tokens;
-            let cost = state
-                .model_costs
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(0.0, |(_, c)| *c);
-            (name.clone(), work_tokens, (ts.clone(), cost))
-        })
-        .collect();
-    // Sort via shared helper so cursor index lines up with the
-    // panel and the popup never disagree on order.
-    state.sort_models(&mut models);
+    let models = crate::view_model::dashboard::model_rows(state);
 
     let total_tokens: u64 = models.iter().map(|(_, t, _)| *t).sum();
     let total_cost: f64 = models.iter().map(|(_, _, (_, c))| *c).sum();
     let sessions = model_session_counts(state);
-    let layout = models_layout(visible_height);
-    if layout.grid {
-        lines.extend(model_month_lines(state, today, content_width));
-    }
-
-    // The table scrolls under the grid; the view moves only when the cursor
-    // leaves it, and the cursor row's figures sit fixed below the table.
-    let rows = layout.rows;
-    let cursor = state.dashboard_scroll[DashPanel::Models].min(models.len().saturating_sub(1));
-    let offset = super::follow_row(state.models_detail_offset, cursor, 1, rows, false);
-    state.models_detail_offset = offset;
-
-    let cols = model_columns(content_width);
-    lines.push(model_table_header(&cols));
-    let first_row_line = lines.len();
-    for (i, (model, work, (ts, cost))) in models.iter().enumerate().skip(offset).take(rows) {
-        let row = ModelRow {
+    type Entry = (String, u64, (crate::aggregator::TokenStats, f64));
+    fn model_row<'a>(
+        (model, work, (ts, cost)): &'a Entry,
+        state: &AppState,
+        sessions: &HashMap<String, usize>,
+        last_used: &HashMap<String, NaiveDate>,
+    ) -> ModelRow<'a> {
+        ModelRow {
             name: model,
             work: *work,
             tokens: ts,
             cost: *cost,
             unknown: state.models_without_pricing.contains(model),
             sessions: sessions.get(model).copied().unwrap_or(0),
-            last_used: model_last_used.get(model).copied(),
-        };
-        lines.push(model_table_line(
-            &row,
-            &cols,
-            total_tokens,
-            total_cost,
-            i == cursor,
-        ));
+            last_used: last_used.get(model).copied(),
+        }
     }
-    let shown = lines.len() - first_row_line;
-    let row_lines: Vec<(usize, usize)> = (0..shown).map(|i| (first_row_line + i, 1)).collect();
-    super::record_cursor_rows(state, ctx.popup_area, &row_lines, 0);
-    for area in &mut state.layout.cursor_row_areas {
-        area.0 += offset;
-    }
-    lines.resize(first_row_line + rows, Line::from(""));
+    let cols = model_columns(content_width);
+    let cursor = state.dashboard_scroll[DashPanel::Models].min(models.len().saturating_sub(1));
 
-    if let Some((model, _, (ts, _))) = models.get(cursor).filter(|_| layout.detail > 0) {
+    // The cursor row's figures, with the columns the table has no room for.
+    let mut detail = Vec::new();
+    if let Some(entry) = models.get(cursor) {
+        let (model, _, (ts, _)) = entry;
         // Room for the `daily` label and the date range after the bars.
         let spark_width = content_width.saturating_sub(8 + 24 + 4);
         let first = state.daily_groups.last().map_or(today, |g| g.date);
@@ -2700,19 +2737,77 @@ fn detail_panel_models(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line
             _ => String::new(),
         };
         let unknown = state.models_without_pricing.contains(model);
-        let mut detail =
-            model_detail_lines(state, model, ts, unknown, &spark, range, content_width);
-        if layout.detail < MODEL_DETAIL_LINES {
+        detail = model_detail_lines(state, model, ts, unknown, &spark, range, content_width);
+        let row = model_row(entry, state, &sessions, &model_last_used);
+        let hidden: Vec<Span> = ModelCol::ALL
+            .iter()
+            .filter(|c| !cols.contains(c))
+            .flat_map(|c| {
+                [
+                    Span::styled(
+                        format!("  {} ", c.header()),
+                        Style::default().fg(theme::LABEL),
+                    ),
+                    Span::styled(
+                        model_cell(&row, *c, total_tokens, total_cost),
+                        Style::default().fg(theme::VALUE),
+                    ),
+                ]
+            })
+            .collect();
+        if !hidden.is_empty() {
+            detail.insert(2, Line::from(hidden));
+        }
+        detail = detail
+            .into_iter()
+            .flat_map(|l| super::wrap_line(l, content_width, 2))
+            .collect();
+    }
+    let layout = models_layout(visible_height, detail.len());
+    if layout.grid {
+        lines.extend(model_month_lines(state, today, content_width));
+    }
+
+    // The table scrolls under the grid; the view moves only when the cursor
+    // leaves it, and the cursor row's figures sit right below the table.
+    let rows = layout.rows;
+    let offset = crate::view_model::follow_row(state.models_detail_offset, cursor, 1, rows, false);
+    state.models_detail_offset = offset;
+
+    lines.push(model_table_header(&cols));
+    let first_row_line = lines.len();
+    for (i, entry) in models.iter().enumerate().skip(offset).take(rows) {
+        lines.push(model_table_line(
+            &model_row(entry, state, &sessions, &model_last_used),
+            &cols,
+            total_tokens,
+            total_cost,
+            i == cursor,
+        ));
+    }
+    let shown = lines.len() - first_row_line;
+    let row_lines: Vec<(usize, usize)> = (0..shown).map(|i| (first_row_line + i, 1)).collect();
+    super::record_cursor_rows(state, ctx.popup_area, &row_lines, 0);
+    for area in &mut state.layout.cursor_row_areas {
+        area.0 += offset;
+    }
+    lines.resize(first_row_line + rows.min(models.len()), Line::from(""));
+
+    if layout.detail > 0 {
+        if layout.detail < detail.len() {
             detail.remove(0);
         }
         detail.truncate(layout.detail);
         lines.extend(detail);
     }
-    (title, lines)
+    let page = Page {
+        start: offset,
+        shown,
+        more: offset + rows < models.len(),
+    };
+    (title, lines, page)
 }
 
-/// Lines the cursor model's figures take below the table at full height.
-const MODEL_DETAIL_LINES: usize = 5;
 /// Table rows the Models detail keeps before giving up the grid above it.
 const MODEL_MIN_ROWS: usize = 5;
 
@@ -2721,17 +2816,17 @@ const MODEL_MIN_ROWS: usize = 5;
 struct ModelsLayout {
     grid: bool,
     /// Detail lines kept: all, then without the spacer, then without the
-    /// trend; fewer drops the detail whole.
+    /// last; fewer than three drops the detail whole.
     detail: usize,
     rows: usize,
 }
 
-fn models_layout(visible_height: usize) -> ModelsLayout {
+fn models_layout(visible_height: usize, detail_lines: usize) -> ModelsLayout {
     let header = 1;
-    let grid = visible_height >= MODELS_HEADER_ROWS + header + MODEL_MIN_ROWS + MODEL_DETAIL_LINES;
+    let grid = visible_height >= MODELS_HEADER_ROWS + header + MODEL_MIN_ROWS + detail_lines;
     let room = visible_height
         .saturating_sub(if grid { MODELS_HEADER_ROWS } else { 0 } + header + MODEL_MIN_ROWS);
-    let detail = room.min(MODEL_DETAIL_LINES);
+    let detail = room.min(detail_lines);
     let detail = if detail >= 3 { detail } else { 0 };
     let rows = visible_height
         .saturating_sub(if grid { MODELS_HEADER_ROWS } else { 0 } + header + detail)
@@ -2755,6 +2850,7 @@ struct ModelRow<'a> {
 enum ModelCol {
     Tokens,
     TokenShare,
+    Total,
     Cost,
     CostShare,
     CacheHit,
@@ -2764,9 +2860,10 @@ enum ModelCol {
 }
 
 impl ModelCol {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Tokens,
         Self::TokenShare,
+        Self::Total,
         Self::Cost,
         Self::CostShare,
         Self::CacheHit,
@@ -2777,8 +2874,10 @@ impl ModelCol {
 
     fn header(self) -> &'static str {
         match self {
-            Self::Tokens => "tokens",
-            Self::TokenShare => "tok%",
+            Self::Tokens => "work",
+            Self::TokenShare => "work%",
+            // Cache included: what a model's cost follows, beside it.
+            Self::Total => "total",
             Self::Cost => "cost",
             Self::CostShare => "cost%",
             Self::CacheHit => "cache hit",
@@ -2790,8 +2889,8 @@ impl ModelCol {
 
     fn width(self) -> usize {
         match self {
-            Self::Tokens | Self::CostShare => 7,
-            Self::TokenShare => 5,
+            Self::Tokens | Self::CostShare | Self::Total => 7,
+            Self::TokenShare => 6,
             Self::Cost | Self::Sessions | Self::CostPerSession => 9,
             Self::CacheHit => 10,
             Self::LastUsed => 12,
@@ -2820,6 +2919,34 @@ fn model_table_header(cols: &[ModelCol]) -> Line<'static> {
     Line::from(Span::styled(text, Style::default().fg(theme::LABEL)))
 }
 
+/// One model's figure in column `c`.
+fn model_cell(row: &ModelRow, c: ModelCol, total_tokens: u64, total_cost: f64) -> String {
+    let ts = row.tokens;
+    let hit = ts.cache_hit_pct();
+    // A share with nothing under it reads as a dash, not as zero.
+    let empty = match c {
+        ModelCol::CacheHit => hit.is_none(),
+        ModelCol::Sessions | ModelCol::CostPerSession => row.sessions == 0,
+        _ => false,
+    };
+    match c {
+        _ if empty => "—".to_string(),
+        ModelCol::Tokens => crate::format_number(row.work),
+        ModelCol::TokenShare => crate::text::format_pct(row.work, total_tokens),
+        ModelCol::Total => crate::format_number(ts.all_tokens()),
+        ModelCol::Cost => super::format_cost_marked(row.cost, row.unknown, 0),
+        ModelCol::CostShare => crate::text::format_pct_f64(row.cost, total_cost),
+        ModelCol::CacheHit => format!("{:.1}%", hit.unwrap_or(0.0)),
+        ModelCol::Sessions => row.sessions.to_string(),
+        ModelCol::CostPerSession => {
+            super::format_cost_marked(row.cost / row.sessions as f64, row.unknown, 2)
+        }
+        ModelCol::LastUsed => row
+            .last_used
+            .map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string()),
+    }
+}
+
 fn model_table_line(
     row: &ModelRow,
     cols: &[ModelCol],
@@ -2827,31 +2954,7 @@ fn model_table_line(
     total_cost: f64,
     selected: bool,
 ) -> Line<'static> {
-    let ts = row.tokens;
-    let hit = ts.cache_hit_pct();
-    // A share with nothing under it reads as a dash, not as zero.
-    let empty = |c: ModelCol| match c {
-        ModelCol::CacheHit => hit.is_none(),
-        ModelCol::Sessions | ModelCol::CostPerSession => row.sessions == 0,
-        _ => false,
-    };
-    let cell = |c: ModelCol| -> String {
-        match c {
-            _ if empty(c) => "—".to_string(),
-            ModelCol::Tokens => crate::format_number(row.work),
-            ModelCol::TokenShare => crate::text::format_pct(row.work, total_tokens),
-            ModelCol::Cost => super::format_cost_marked(row.cost, row.unknown, 0),
-            ModelCol::CostShare => crate::text::format_pct_f64(row.cost, total_cost),
-            ModelCol::CacheHit => format!("{:.1}%", hit.unwrap_or(0.0)),
-            ModelCol::Sessions => row.sessions.to_string(),
-            ModelCol::CostPerSession => {
-                super::format_cost_marked(row.cost / row.sessions as f64, row.unknown, 2)
-            }
-            ModelCol::LastUsed => row
-                .last_used
-                .map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string()),
-        }
-    };
+    let cell = |c: ModelCol| model_cell(row, c, total_tokens, total_cost);
     let bg = if selected {
         Style::default().bg(theme::SELECTED_BG)
     } else {
@@ -2871,7 +2974,7 @@ fn model_table_line(
     ];
     for c in cols {
         let color = match c {
-            ModelCol::Tokens => theme::TOKENS,
+            ModelCol::Tokens | ModelCol::Total => theme::TOKENS,
             ModelCol::Cost | ModelCol::CostPerSession if row.unknown => theme::WARNING,
             ModelCol::Cost | ModelCol::CostPerSession => theme::VALUE,
             ModelCol::LastUsed => theme::TIME,
@@ -2897,13 +3000,14 @@ fn model_detail_lines(
     width: usize,
 ) -> Vec<Line<'static>> {
     let calculator = CostCalculator::global();
-    let head = format!("─ {model} ");
+    // Indented like the month dividers, so the rule keeps a margin each side.
+    let head = format!("  ─ {model} ");
     let mut lines = vec![
         Line::from(""),
         Line::from(vec![
             Span::styled(head.clone(), Style::default().fg(theme::PRIMARY)),
             Span::styled(
-                "─".repeat(width.saturating_sub(head.chars().count() + 2)),
+                "─".repeat(width.saturating_sub(head.chars().count())),
                 Style::default().fg(theme::BORDER),
             ),
         ]),
@@ -3017,6 +3121,22 @@ fn model_session_counts(state: &AppState) -> HashMap<String, usize> {
     seen.into_iter().map(|(m, s)| (m, s.len())).collect()
 }
 
+/// An Ecosystem row: `head` and `tail` on one line, or the tail on a second
+/// line under the name.
+fn eco_row(
+    head: Vec<Span<'static>>,
+    tail: Vec<Span<'static>>,
+    two_line: bool,
+) -> Vec<Line<'static>> {
+    if two_line {
+        let mut second = vec![Span::raw(ECO_TAIL_INDENT)];
+        second.extend(tail);
+        vec![Line::from(head), Line::from(second)]
+    } else {
+        vec![Line::from([head, tail].concat())]
+    }
+}
+
 fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
     let PanelCtx {
         content_width,
@@ -3032,49 +3152,29 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
         state.dashboard_ecosystem_sort.magnitude_label("calls")
     );
     let mut lines: Vec<Line> = Vec::new();
-    let tools: Vec<_> = state.stats.tool_usage.iter().collect();
-
-    let (mut builtin, mut skill, mut agent, mut mcp, mut command): (
-        Vec<&(&String, &usize)>,
-        Vec<&(&String, &usize)>,
-        Vec<&(&String, &usize)>,
-        Vec<&(&String, &usize)>,
-        Vec<&(&String, &usize)>,
-    ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for t in &tools {
-        match classify_tool(t.0) {
-            ToolCategory::BuiltIn => builtin.push(t),
-            ToolCategory::Skill { .. } => skill.push(t),
-            ToolCategory::Agent { .. } => agent.push(t),
-            ToolCategory::Mcp { .. } => mcp.push(t),
-            ToolCategory::Command { .. } => command.push(t),
-        }
-    }
-    // `s` toggles recency vs call-count ranking across the whole popup.
-    // Recency keys on `tool_last_used` (most-recent first), falling back to
-    // call count then name; the magnitude mode is the original call-count
-    // sort. Stable name tiebreak — see draw_tool_usage comment for rationale.
+    let mut sections = crate::view_model::dashboard::tool_sections(&state.stats.tool_usage);
+    // `s` ranks by recency (`tool_last_used`, most recent first), then count.
     let by_recency = state.dashboard_ecosystem_sort == crate::state::RankSort::Recency;
-    let last_used = &state.tool_last_used;
-    let sort_section = |v: &mut Vec<&(&String, &usize)>| {
-        v.sort_by(|a, b| {
-            if by_recency {
+    if by_recency {
+        let last_used = &state.tool_last_used;
+        for v in sections.sections_mut() {
+            v.sort_by(|a, b| {
                 last_used
                     .get(a.0)
                     .cmp(&last_used.get(b.0))
                     .reverse()
                     .then_with(|| b.1.cmp(a.1))
                     .then_with(|| a.0.cmp(b.0))
-            } else {
-                b.1.cmp(a.1).then_with(|| a.0.cmp(b.0))
-            }
-        });
-    };
-    sort_section(&mut builtin);
-    sort_section(&mut skill);
-    sort_section(&mut agent);
-    sort_section(&mut mcp);
-    sort_section(&mut command);
+            });
+        }
+    }
+    let crate::view_model::dashboard::ToolSections {
+        builtin,
+        skill,
+        agent,
+        mcp,
+        command,
+    } = sections;
 
     let builtin_total: usize = builtin.iter().map(|(_, c)| **c).sum();
     let skill_total: usize = skill.iter().map(|(_, c)| **c).sum();
@@ -3093,12 +3193,18 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
         Style::default().fg(theme::TOKENS),
     )]));
 
-    let bar_width = 12usize;
-    // Trailing columns: bar (12) + count + pct + ses + ` · Nd ago` (~12).
-    let name_width = content_width.saturating_sub(52);
+    let two_line = eco_row_lines(content_width) == 2;
+    let bar_width = if two_line { ECO_NARROW_BAR } else { 12 };
+    // Trailing columns: bar + count + pct, then (on one line) ses and
+    // ` · Nd ago` (~12).
+    let name_width = if two_line {
+        content_width.saturating_sub(7 + 1 + bar_width + 9)
+    } else {
+        content_width.saturating_sub(52)
+    };
 
     struct Section<'a> {
-        items: Vec<&'a (&'a String, &'a usize)>,
+        items: Vec<(&'a String, &'a usize)>,
         total: usize,
         color: Color,
         /// (R_base, G_base, B_base, R_amp, G_amp, B_amp): each channel = base + amp * intensity.
@@ -3194,18 +3300,32 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
     let tab_bar_y = popup_area.y + 1 + lines.len() as u16;
     let mut cursor_x = popup_area.x + 1 + 2; // inner content x (+leading "  ")
 
+    // Count only: a percentage would compare Built-in and Skills calls,
+    // whose semantics differ (dispatcher vs primitive). A bar too wide for
+    // the popup drops the counts, which the section summary repeats, and
+    // takes the short names.
+    let tab_label = |i: usize, compact: bool| {
+        if compact {
+            NARROW_TAB_LABELS[i].to_string()
+        } else {
+            format!(
+                "{} {}",
+                short_labels[i],
+                crate::format_number(short_totals[i] as u64),
+            )
+        }
+    };
+    let bar_w = |compact: bool| -> usize {
+        (0..sections.len())
+            .map(|i| unicode_width::UnicodeWidthStr::width(tab_label(i, compact).as_str()) + 2)
+            .sum::<usize>()
+            + 2 * (sections.len() - 1)
+    };
+    let compact_tabs = bar_w(false) > content_width;
     for (i, sec) in sections.iter().enumerate() {
         let is_active = i == active;
         let empty = !tab_has_rows(i);
-        // Absolute count only — a cross-category percentage here would
-        // misleadingly suggest Built-in and Skills can be compared on the same
-        // axis when their call-count semantics are very different (dispatcher vs
-        // primitive). Keep call count for scale, drop %.
-        let label_core = format!(
-            "{} {}",
-            short_labels[i],
-            crate::format_number(short_totals[i] as u64),
-        );
+        let label_core = tab_label(i, compact_tabs);
 
         let tab_width: u16;
         if is_active {
@@ -3269,7 +3389,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
     } else if active == 0 {
         // Tools tab: unified list of tool groups. "Built-in" is a
         // synthetic group containing all built-in tools and is rendered
-        // with the same expandable layout as MCP servers (▶/▼ toggle).
+        // with the same expandable layout as MCP servers (▸/▾ toggle).
         struct GroupAgg<'a> {
             calls: usize,
             last_used: Option<chrono::DateTime<chrono::Utc>>,
@@ -3354,7 +3474,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                 bi.tools.push((*k, **c));
             }
             rows.push((
-                crate::handlers::mcp_popup::BUILTIN_GROUP_NAME.to_string(),
+                crate::view_model::dashboard::BUILTIN_GROUP_NAME.to_string(),
                 bi,
             ));
         }
@@ -3396,31 +3516,53 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
             ),
             Style::default().fg(theme::META),
         )]));
-        if crate::handlers::mcp_popup::tools_ratio_shown(state) {
+        if crate::view_model::dashboard::tools_ratio_shown(state) {
             // Route through format_pct so a genuinely-small non-zero share
             // gets the sub-one-percent indicator instead of rounding down to
             // an indistinguishable zero (lint #37's intent).
             let bi_pct = crate::text::format_pct(builtin_total as u64, total_calls as u64);
             let mcp_pct = crate::text::format_pct(mcp_total as u64, total_calls as u64);
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    format!(
-                        "Built-in {} ({bi_pct})",
-                        crate::format_number(builtin_total as u64),
+            // One line however narrow: the MCP cursor counts it as one, so a
+            // tight popup drops the parentheses instead of wrapping.
+            let ratio = |parens: bool| {
+                let share = |pct: &str| {
+                    if parens {
+                        format!("({pct})")
+                    } else {
+                        pct.to_string()
+                    }
+                };
+                vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!(
+                            "Built-in {} {}",
+                            crate::format_number(builtin_total as u64),
+                            share(&bi_pct),
+                        ),
+                        Style::default().fg(theme::CAT_BUILTIN),
                     ),
-                    Style::default().fg(theme::CAT_BUILTIN),
-                ),
-                Span::styled(" · ", Style::default().fg(theme::LABEL)),
-                Span::styled(
-                    format!("MCP {} ({mcp_pct})", crate::format_number(mcp_total as u64),),
-                    Style::default().fg(theme::CAT_MCP),
-                ),
-            ]));
+                    Span::styled(" · ", Style::default().fg(theme::LABEL)),
+                    Span::styled(
+                        format!(
+                            "MCP {} {}",
+                            crate::format_number(mcp_total as u64),
+                            share(&mcp_pct),
+                        ),
+                        Style::default().fg(theme::CAT_MCP),
+                    ),
+                ]
+            };
+            let full = ratio(true);
+            lines.push(Line::from(if super::spans_width(&full) > content_width {
+                ratio(false)
+            } else {
+                full
+            }));
         }
         if stale_count > 0 {
             lines.push(Line::from(vec![Span::styled(
-                format!("  ⚠ {stale_count} stale (≥30d)"),
+                format!("  ⚠ {stale_count} stale (unused ≥30d)"),
                 Style::default().fg(theme::LABEL),
             )]));
         }
@@ -3445,7 +3587,12 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
         let now = chrono::Utc::now();
         // Name width is narrower here because the row carries more trailing
         // columns than other tabs (expand arrow + rank + tools + ses + last).
-        let group_name_width = content_width.saturating_sub(62);
+        let group_name_width = if two_line {
+            content_width.saturating_sub(7 + 1 + bar_width + 10)
+        } else {
+            content_width.saturating_sub(62)
+        };
+        let row_h = eco_row_lines(content_width);
         let inner_x = popup_area.x + 1;
         let base_y = popup_area.y + 1;
         let selected_idx = state.mcp_selected_server.min(rows.len().saturating_sub(1));
@@ -3539,7 +3686,9 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                     .any(|m| m.name == *group && m.is_underutilized(stale_at, 30));
             let expanded = state.mcp_expanded_servers.contains(group);
             let is_selected = i == selected_idx;
-            let arrow = if expanded { "▼" } else { "▶" };
+            // The fold caret the conversation view uses, so `▶` keeps meaning
+            // the cursor row alone.
+            let arrow = if expanded { "▾" } else { "▸" };
             // The body is sliced to `lines[header_rows..].skip(scroll)` after
             // this loop, so a row at full vec index `lines.len()` renders
             // `scroll` rows above its unscrolled position. Record the click
@@ -3548,9 +3697,10 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
             let body_pos = lines.len().saturating_sub(header_rows);
             if body_pos >= scroll && body_pos < scroll + visible_body {
                 let server_row_y = base_y + header_rows as u16 + (body_pos - scroll) as u16;
+                let h = row_h.min(scroll + visible_body - body_pos) as u16;
                 state.layout.mcp_server_row_areas.push((
                     i,
-                    Rect::new(inner_x, server_row_y, popup_area.width.saturating_sub(2), 1),
+                    Rect::new(inner_x, server_row_y, popup_area.width.saturating_sub(2), h),
                 ));
             }
             let name_style = if is_selected {
@@ -3564,7 +3714,8 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                 Style::default().fg(row_color)
             };
             let tool_count = agg.tools.len();
-            lines.push(Line::from(vec![
+            let tools_label = if tool_count == 1 { "tool" } else { "tools" };
+            let head = vec![
                 Span::styled(
                     format!(" {arrow} "),
                     Style::default().fg(if expanded { row_color } else { theme::LABEL }),
@@ -3578,13 +3729,14 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                     Style::default().fg(theme::VALUE),
                 ),
                 Span::styled(format!(" {pct_str:>3}"), Style::default().fg(theme::META)),
-                Span::styled(
-                    format!(
-                        " · {tool_count} tool{}",
-                        if tool_count == 1 { "" } else { "s" }
-                    ),
-                    Style::default().fg(theme::META),
-                ),
+            ];
+            let tools = if two_line {
+                format!("{tool_count} {tools_label}")
+            } else {
+                format!(" · {tool_count:>2} {tools_label:<5}")
+            };
+            let tail = vec![
+                Span::styled(tools, Style::default().fg(theme::META)),
                 Span::styled(
                     format!(" · {sessions:>3} ses"),
                     Style::default().fg(theme::META),
@@ -3601,7 +3753,8 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                     if is_stale { " ⚠" } else { "" },
                     Style::default().fg(theme::WARNING),
                 ),
-            ]));
+            ];
+            lines.extend(eco_row(head, tail, two_line));
 
             if expanded && !agg.tools.is_empty() {
                 let mut tools_sorted = agg.tools.clone();
@@ -3634,7 +3787,11 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                         .get(*full_key)
                         .copied()
                         .unwrap_or(0);
-                    let tool_name_width = content_width.saturating_sub(40);
+                    let tool_name_width = if two_line {
+                        content_width.saturating_sub(11 + 10)
+                    } else {
+                        content_width.saturating_sub(40)
+                    };
                     let t_name = super::truncate_with_ellipsis(&short, tool_name_width);
                     let tool_selected = selected_tool_idx == Some(ti);
                     let t_name_style = if tool_selected {
@@ -3645,25 +3802,43 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                     } else {
                         Style::default().fg(row_color)
                     };
-                    lines.push(Line::from(vec![
+                    let lead = [
                         Span::raw("       "),
                         Span::styled(
                             format!("{:>2}. ", ti + 1),
                             Style::default().fg(theme::LABEL),
                         ),
                         Span::styled(format!("{t_name:<tool_name_width$}"), t_name_style),
-                        Span::raw(" "),
-                        Span::styled(t_bar, Style::default().fg(bar_color)),
+                    ];
+                    let figures = [
                         Span::styled(
                             format!(" {:>5}", crate::format_number(*tcalls as u64)),
                             Style::default().fg(theme::VALUE),
                         ),
                         Span::styled(format!(" {t_pct:>3}"), Style::default().fg(theme::META)),
-                        Span::styled(
+                    ];
+                    let t_bar = Span::styled(t_bar, Style::default().fg(bar_color));
+                    if two_line {
+                        // The tool's bar moves below, so the name keeps room.
+                        lines.push(Line::from([lead.to_vec(), figures.to_vec()].concat()));
+                        lines.push(Line::from(vec![
+                            Span::raw("           "),
+                            t_bar,
+                            Span::styled(
+                                format!(" · {t_ses} ses"),
+                                Style::default().fg(theme::META),
+                            ),
+                        ]));
+                    } else {
+                        let mut spans = lead.to_vec();
+                        spans.extend([Span::raw(" "), t_bar]);
+                        spans.extend(figures);
+                        spans.push(Span::styled(
                             format!(" · {t_ses:>3} ses"),
                             Style::default().fg(theme::META),
-                        ),
-                    ]));
+                        ));
+                        lines.push(Line::from(spans));
+                    }
                 }
             }
         }
@@ -3730,7 +3905,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                 Some(d) => format!("{d}d ago"),
                 None => "never".to_string(),
             };
-            lines.push(Line::from(vec![
+            let head = vec![
                 Span::styled(
                     format!("  {:>3}. ", row_idx + 1),
                     Style::default().fg(theme::LABEL),
@@ -3743,12 +3918,20 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                 Span::styled(bar, Style::default().fg(bar_color)),
                 Span::styled(format!(" {count:>4}"), Style::default().fg(theme::VALUE)),
                 Span::styled(format!(" {pct:>3}"), Style::default().fg(theme::META)),
-                Span::styled(format!(" · {ses:>3} ses"), Style::default().fg(theme::META)),
+            ];
+            let ses = if two_line {
+                format!("{ses} ses")
+            } else {
+                format!(" · {ses:>3} ses")
+            };
+            let tail = vec![
+                Span::styled(ses, Style::default().fg(theme::META)),
                 Span::styled(
                     format!(" · {last_used_str}"),
                     Style::default().fg(theme::TIME),
                 ),
-            ]));
+            ];
+            lines.extend(eco_row(head, tail, two_line));
             row_idx += 1;
         }
         // Configured-but-unused rows.
@@ -3756,7 +3939,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
         for key in &unused_keys {
             let display_raw = (sec.format_name)(key);
             let display_name = super::truncate_with_ellipsis(&display_raw, name_width);
-            lines.push(Line::from(vec![
+            let head = vec![
                 Span::styled(
                     format!("  {:>3}. ", row_idx + 1),
                     Style::default().fg(theme::LABEL),
@@ -3769,9 +3952,13 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
                 Span::styled(bar_empty.clone(), Style::default().fg(theme::SEPARATOR)),
                 Span::styled("    0", Style::default().fg(theme::SUBDUED)),
                 Span::styled("  0%", Style::default().fg(theme::SUBDUED)),
-                Span::styled("   ·   0 ses", Style::default().fg(theme::SUBDUED)),
+            ];
+            let ses = if two_line { "0 ses" } else { "   ·   0 ses" };
+            let tail = vec![
+                Span::styled(ses, Style::default().fg(theme::SUBDUED)),
                 Span::styled(" · never", Style::default().fg(theme::SUBDUED)),
-            ]));
+            ];
+            lines.extend(eco_row(head, tail, two_line));
             row_idx += 1;
         }
     }
@@ -3789,7 +3976,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
         let body: Vec<Line> = lines[body_start..body_end]
             .iter()
             .skip(scroll)
-            .take(visible_height.saturating_sub(headers))
+            .take(ecosystem_body_rows(visible_height))
             .cloned()
             .collect();
         let mut new_lines = lines[..headers].to_vec();
@@ -3800,6 +3987,9 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
     (title, lines)
 }
 
+/// Name width a Languages row keeps on a narrow popup.
+const LANGUAGE_NAME_MIN_W: usize = 10;
+
 fn detail_panel_languages(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
     let PanelCtx {
         content_width,
@@ -3809,19 +3999,18 @@ fn detail_panel_languages(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
     } = ctx;
     let sort_label = state.dashboard_languages_sort.label();
     let title = format!(" Languages  · {sort_label} (s) ");
-    let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            "  File types touched by tool calls (Read, Edit, Write, etc.)",
-            Style::default().fg(theme::LABEL),
-        )),
-        Line::from(""),
-    ];
+    let caption = Line::from(Span::styled(
+        "  File types touched by tool calls (Read, Edit, Write, etc.)",
+        Style::default().fg(theme::LABEL),
+    ));
+    let mut lines = super::wrap_line(caption, content_width, 2);
+    lines.push(Line::from(""));
 
     let mut ext_by_lang: std::collections::HashMap<&str, Vec<(&String, &usize)>> =
         std::collections::HashMap::new();
     let mut other_exts: Vec<(&String, &usize)> = Vec::new();
     for (ext, count) in &state.stats.extension_usage {
-        let lang = crate::aggregator::language::for_extension(ext);
+        let lang = crate::language::for_extension(ext);
         if lang == "Other" {
             other_exts.push((ext, count));
         } else {
@@ -3839,8 +4028,9 @@ fn detail_panel_languages(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
     // Bar scaling uses the global max count, independent of row order so the
     // bars look identical whether sorted by recency or tokens.
     let max_count = entries.iter().map(|(_, c, _)| *c).max().unwrap_or(1).max(1);
-    let bar_width = 15usize;
-    let name_width = content_width.saturating_sub(40);
+    // A name keeps room to read before the bar gives up its width.
+    let name_width = content_width.saturating_sub(40).max(LANGUAGE_NAME_MIN_W);
+    let bar_width = 15usize.min(content_width.saturating_sub(7 + name_width + 1 + 12));
 
     // Every item's lines first: an item spans one line or several (its
     // extension breakdown wraps), so the last page is found by line count.
@@ -3966,26 +4156,30 @@ fn detail_panel_languages(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
 fn detail_panel_activity_weekly(
     state: &mut AppState,
     ctx: PanelCtx,
-) -> (String, Vec<Line<'static>>) {
+) -> (String, Vec<Line<'static>>, Page) {
     let PanelCtx {
         today,
+        content_width,
         visible_height,
         scroll,
         ..
     } = ctx;
     let title = " Weekly Activity ".to_string();
-    let mut lines: Vec<Line> = activity_header_lines(state, today);
-    let body_height = visible_height.saturating_sub(ACTIVITY_HEADER_ROWS);
+    let mut lines = super::wrap_hanging(activity_header_lines(state, today), content_width);
     let weekly = weekly_activity(state);
     let max_tokens = weekly.iter().map(|w| w.tokens).max().unwrap_or(1);
-    let bar_width = 15usize;
-    for (i, w) in weekly.iter().enumerate().skip(scroll).take(body_height) {
+    let lead = 7 + "YYYY-Www (MM-DD–MM-DD)".chars().count() + 1;
+    let cols = FigureColumns::new(lead, 15, &[TOKEN_COL, COST_COL, DAYS_COL], content_width);
+    let bar_width = cols.bar;
+    lines.extend(cols.heading(lead + bar_width, &["work", "cost", "days"], content_width));
+    let mut body: Vec<Vec<Line>> = Vec::with_capacity(weekly.len());
+    for (i, w) in weekly.iter().enumerate() {
         let ratio = w.tokens as f64 / max_tokens as f64;
         let filled = (ratio * bar_width as f64).round() as usize;
         let intensity = theme::bar_intensity(ratio);
         let bar_color = theme::ramp_color(theme::RAMP_TEAL, intensity);
         let bar = crate::text::hbar(filled, bar_width);
-        lines.push(Line::from(vec![
+        let lead = vec![
             Span::styled(
                 format!("  {:>3}. ", i + 1),
                 Style::default().fg(theme::LABEL),
@@ -3996,27 +4190,34 @@ fn detail_panel_activity_weekly(
             ),
             Span::raw(" "),
             Span::styled(bar, Style::default().fg(bar_color)),
-            Span::styled(
-                format!(" {:>9}", crate::format_number(w.tokens)),
+        ];
+        let cells = vec![
+            (
+                crate::format_number(w.tokens),
                 Style::default().fg(theme::PRIMARY),
             ),
-            Span::styled(
-                format!(" {:>6}", super::format_cost_marked(w.cost, w.unpriced, 0)),
+            (
+                super::format_cost_marked(w.cost, w.unpriced, 0),
                 cost_total_style(w.unpriced),
             ),
-            Span::styled(
-                format!(" {}d", w.active_days),
+            (
+                format!("{}d", w.active_days),
                 Style::default().fg(theme::META),
             ),
-        ]));
+        ];
+        body.push(cols.lines(lead, cells, content_width));
     }
-    (title, lines)
+    let row_dates: Vec<Option<NaiveDate>> = weekly.iter().map(|w| Some(w.start)).collect();
+    let height = visible_height.saturating_sub(lines.len());
+    let page = activity_page(state, &body, &row_dates, (today, scroll, height));
+    lines.extend(body.into_iter().skip(page.start).flatten());
+    (title, lines, page)
 }
 
 fn detail_panel_activity_daily(
     state: &mut AppState,
     ctx: PanelCtx,
-) -> (String, Vec<Line<'static>>) {
+) -> (String, Vec<Line<'static>>, Page) {
     let PanelCtx {
         today,
         content_width,
@@ -4026,8 +4227,7 @@ fn detail_panel_activity_daily(
     } = ctx;
     use chrono::Datelike;
     let title = " Daily Activity ".to_string();
-    let mut lines: Vec<Line> = activity_header_lines(state, today);
-    let body_height = visible_height.saturating_sub(ACTIVITY_HEADER_ROWS);
+    let mut lines = super::wrap_hanging(activity_header_lines(state, today), content_width);
     // Skip zero-billable-token days so the row count matches the
     // Overview headline (`active_days`) and the Costs panel ratio.
     // The same `daily_costs` set defines "active" everywhere.
@@ -4059,19 +4259,23 @@ fn detail_panel_activity_daily(
         })
         .collect();
     let max_tokens = daily.iter().map(|(_, w, ..)| *w).max().unwrap_or(1);
-    let bar_width = 15usize;
+    let cols = FigureColumns::new(DAY_LEAD_W, 15, &[TOKEN_COL; 5], content_width);
+    let bar_width = cols.bar;
+    lines.extend(cols.heading(
+        DAY_LEAD_W + bar_width,
+        &["work", "in", "out", "cw", "cr"],
+        content_width,
+    ));
 
-    // Per-month totals (active days, work tokens, cost) so each
-    // divider row can summarise the month that just finished
-    // scrolling past. Costs come from `state.daily_costs` and stay
+    // Per-month totals (active days, work tokens, cost) so each divider
+    // row can summarise the month it heads. Costs come from `state.daily_costs` and stay
     // in sync with the Costs panel by construction.
-    let mut monthly_tok: std::collections::HashMap<(i32, u32), (u64, usize)> =
+    let mut monthly_tok: std::collections::HashMap<(i32, u32), ((u64, u64), usize)> =
         std::collections::HashMap::new();
-    for (date, work, ..) in &daily {
-        let entry = monthly_tok
-            .entry((date.year(), date.month()))
-            .or_insert((0, 0));
-        entry.0 += *work;
+    for (date, work, input, output, cw, cr) in &daily {
+        let entry = monthly_tok.entry((date.year(), date.month())).or_default();
+        entry.0.0 += *work;
+        entry.0.1 += input + output + cw + cr;
         entry.1 += 1;
     }
     let mut monthly_cost: std::collections::HashMap<(i32, u32), f64> =
@@ -4089,17 +4293,17 @@ fn detail_panel_activity_daily(
         .map(|(d, w, i, o, cw, cr)| (*d, (*w, *i, *o, *cw, *cr)))
         .collect();
     let dates = detail_dates(state, today);
-    let mut body: Vec<Line> = Vec::new();
+    let mut body: Vec<Vec<Line>> = Vec::new();
+    let mut row_dates: Vec<Option<NaiveDate>> = Vec::new();
     let mut prev_month: Option<(i32, u32)> = None;
     for (i, date) in dates.iter().enumerate() {
         let (work, input, output, cw, cr) = by_date.get(date).copied().unwrap_or((0, 0, 0, 0, 0));
         let key = (date.year(), date.month());
-        if let Some(pm) = prev_month
-            && pm != key
-        {
-            let (t, d) = monthly_tok.get(&pm).copied().unwrap_or((0, 0));
-            let c = monthly_cost.get(&pm).copied().unwrap_or(0.0);
-            push_month_divider_line(&mut body, pm.0, pm.1, d, c, t, content_width);
+        if opens_month(prev_month, key) {
+            let (t, d) = monthly_tok.get(&key).copied().unwrap_or_default();
+            let c = monthly_cost.get(&key).copied().unwrap_or(0.0);
+            body.push(month_divider_row(key.0, key.1, d, c, t, content_width));
+            row_dates.push(None);
         }
         prev_month = Some(key);
 
@@ -4121,38 +4325,70 @@ fn detail_panel_activity_daily(
         } else {
             (theme::LABEL, theme::TIME, theme::PRIMARY)
         };
-
-        body.push(Line::from(vec![
-            Span::styled(format!("  {:>3}. ", i + 1), Style::default().fg(rank_color)),
-            Span::styled(
-                format!("{} ({})", date, date.format("%a")),
-                Style::default().fg(date_color),
-            ),
+        let mut row = vec![Span::styled(
+            format!("  {:>3}. ", i + 1),
+            Style::default().fg(rank_color),
+        )];
+        row.extend(super::dated_spans(
+            *date,
+            "%Y-%m-%d",
+            Style::default().fg(date_color),
+        ));
+        row.extend([
             Span::raw(" "),
             Span::styled(bar, Style::default().fg(bar_color)),
-            Span::styled(
-                format!(" {:>7}", crate::format_number(work)),
-                Style::default().fg(work_color),
-            ),
-            Span::styled(
-                format!(
-                    "  in {:>5} out {:>5} cw {:>5} cr {:>5}",
-                    crate::format_number(input),
-                    crate::format_number(output),
-                    crate::format_number(cw),
-                    crate::format_number(cr),
-                ),
-                Style::default().fg(rank_color),
-            ),
-        ]));
+        ]);
+        let mut cells = vec![(crate::format_number(work), Style::default().fg(work_color))];
+        cells.extend(
+            [input, output, cw, cr]
+                .map(|n| (crate::format_number(n), Style::default().fg(rank_color))),
+        );
+        body.push(cols.lines(row, cells, content_width));
+        row_dates.push(Some(*date));
     }
-    lines.extend(body.into_iter().skip(scroll).take(body_height));
-    (title, lines)
+    let height = visible_height.saturating_sub(lines.len());
+    let page = activity_page(state, &body, &row_dates, (today, scroll, height));
+    lines.extend(body.into_iter().skip(page.start).flatten());
+    (title, lines, page)
+}
+
+/// The Activity detail's page, kept on the heatmap's week: after the heatmap
+/// scrolls the page jumps to that week's newest row; otherwise the heatmap
+/// takes the week of the page's top row.
+fn activity_page(
+    state: &mut AppState,
+    body: &[Vec<Line>],
+    row_dates: &[Option<NaiveDate>],
+    (today, scroll, height): (NaiveDate, usize, usize),
+) -> Page {
+    let weeks_of = |from: usize| {
+        row_dates[from.min(row_dates.len())..]
+            .iter()
+            .flatten()
+            .next()
+            .map(|d| weeks_back_to(today, *d))
+    };
+    let want = state.activity_weeks_back;
+    let mut scroll = scroll;
+    let moved = std::mem::take(&mut state.activity_heatmap_moved);
+    if moved && weeks_of(scroll).is_some_and(|w| w != want) {
+        scroll = row_dates
+            .iter()
+            .position(|d| d.is_some_and(|d| weeks_back_to(today, d) >= want))
+            .unwrap_or_else(|| row_dates.len().saturating_sub(1));
+    }
+    let page = page(body, scroll, height);
+    state.dashboard_scroll[DashPanel::Activity] = page.start;
+    if let Some(w) = weeks_of(page.start) {
+        state.activity_weeks_back = w;
+    }
+    page
 }
 
 fn detail_panel_hourly(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line<'static>>) {
     let PanelCtx {
         today,
+        content_width,
         visible_height,
         scroll,
         ..
@@ -4165,7 +4401,8 @@ fn detail_panel_hourly(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line
 
     let max_tokens = hourly_avg.values().max().copied().unwrap_or(1);
     let total_avg: u64 = hourly_avg.values().sum();
-    let bar_width = 15usize;
+    // The hour range and the figures keep their width; the bar takes the rest.
+    let bar_width = 15usize.min(content_width.saturating_sub(14 + 10 + 5));
 
     for hour in (0..24u8).skip(scroll).take(visible_height) {
         let tokens = hourly_avg.get(&hour).copied().unwrap_or(0);
@@ -4191,21 +4428,6 @@ fn detail_panel_hourly(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<Line
     }
     (title, lines)
 }
-/// Rows a panel's list holds: the bound its keys, wheel and detail popup
-/// all scroll within.
-pub(crate) fn panel_item_count(state: &AppState, panel: DashPanel, today: NaiveDate) -> usize {
-    match panel {
-        DashPanel::Projects => state.stats.project_stats.len(),
-        DashPanel::Models => state.aggregated_model_tokens.len(),
-        DashPanel::Ecosystem => tool_usage_line_count(state),
-        DashPanel::Languages => language_rows(state).len(),
-        DashPanel::Activity if state.activity_view_weekly => weekly_activity(state).len(),
-        // Day rows plus month dividers, so the oldest day stays reachable.
-        DashPanel::Costs | DashPanel::Activity => active_days_body_line_count(state, today),
-        DashPanel::Hourly => 24,
-    }
-}
-
 pub(super) fn draw_dashboard_detail_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
     // Single time-reading site for this popup. Header builders (`activity_header_lines`,
     // `costs_header_lines`) stay time-pure and take `today` as a parameter so they
@@ -4213,31 +4435,23 @@ pub(super) fn draw_dashboard_detail_popup(frame: &mut Frame, area: Rect, state: 
     let today = chrono::Local::now().date_naive();
     // Shared size with the Session / Insights detail popups (see
     // `super::detail_popup_area`) so the three present identically.
-    let popup_area = super::detail_popup_area(area);
-    let popup_width = popup_area.width;
-    let popup_height = popup_area.height;
-    let content_width = popup_width.saturating_sub(4) as usize;
+    let popup_area = super::detail_popup_area(area, state.layout.popup_body).rect();
+    let (content_width, visible_height) = detail_content_size(popup_area);
 
     state.layout.active_popup_area = Some(popup_area);
     frame.render_widget(Clear, popup_area);
 
     let scroll = state.dashboard_scroll[state.dashboard_panel];
-    // Inner content rows = popup_height - 2 (top + bottom border). `title_bottom`
-    // is rendered onto the bottom border itself and does not consume an extra row.
-    let visible_height = popup_height.saturating_sub(2) as usize;
 
     let panel_now = state.dashboard_panel;
     let total_items = panel_item_count(state, panel_now, today);
     let items_per_screen = match state.dashboard_panel {
-        // Costs reserves the top rows for its this-month/forecast/composition
-        // header; Activity likewise reserves rows for its streak/dow header.
-        DashPanel::Costs => visible_height.saturating_sub(COSTS_HEADER_ROWS),
-        DashPanel::Projects => visible_height / 3,
-        // A row cursor: it may rest on the last model.
-        DashPanel::Models => 1,
+        // Costs, Activity and Models page their own rows; a row cursor
+        // (Models) may rest on the last row.
+        DashPanel::Costs | DashPanel::Activity | DashPanel::Models => 1,
+        DashPanel::Projects => visible_height.saturating_sub(PROJECTS_HEADER_ROWS) / 3,
         DashPanel::Languages => visible_height / 2, // Languages: main row + extensions line
-        DashPanel::Activity => visible_height.saturating_sub(ACTIVITY_HEADER_ROWS),
-        DashPanel::Ecosystem => visible_height.saturating_sub(ECOSYSTEM_HEADER_ROWS),
+        DashPanel::Ecosystem => ecosystem_body_rows(visible_height),
         DashPanel::Hourly => visible_height,
     };
 
@@ -4266,37 +4480,41 @@ pub(super) fn draw_dashboard_detail_popup(frame: &mut Frame, area: Rect, state: 
         scroll,
         popup_area,
     };
-    let (title, content) = match panel {
-        DashPanel::Costs => detail_panel_costs(state, ctx),
-        DashPanel::Projects => detail_panel_projects(state, ctx),
-        DashPanel::Models => detail_panel_models(state, ctx),
-        DashPanel::Ecosystem => detail_panel_ecosystem(state, ctx),
-        DashPanel::Languages => detail_panel_languages(state, ctx),
+    // A panel whose rows can take more than a line pages them itself.
+    let unpaged = |(title, content)| (title, content, None);
+    let paged = |(title, content, page)| (title, content, Some(page));
+    let (title, content, page) = match panel {
+        DashPanel::Costs => paged(detail_panel_costs(state, ctx)),
+        DashPanel::Projects => unpaged(detail_panel_projects(state, ctx)),
+        DashPanel::Models => paged(detail_panel_models(state, ctx)),
+        DashPanel::Ecosystem => unpaged(detail_panel_ecosystem(state, ctx)),
+        DashPanel::Languages => unpaged(detail_panel_languages(state, ctx)),
         DashPanel::Activity if state.activity_view_weekly => {
-            detail_panel_activity_weekly(state, ctx)
+            paged(detail_panel_activity_weekly(state, ctx))
         }
-        DashPanel::Activity => detail_panel_activity_daily(state, ctx),
-        DashPanel::Hourly => detail_panel_hourly(state, ctx),
+        DashPanel::Activity => paged(detail_panel_activity_daily(state, ctx)),
+        DashPanel::Hourly => unpaged(detail_panel_hourly(state, ctx)),
     };
 
     // A panel that measures its own last page (Languages) may have pulled
     // the scroll back while building its lines.
     let scroll = state.dashboard_scroll[panel];
-    let (can_scroll_up, can_scroll_down) = if panel == DashPanel::Languages {
-        (scroll > 0, content.len() > visible_height)
-    } else {
-        (can_scroll_up, can_scroll_down)
+    let (can_scroll_up, can_scroll_down) = match &page {
+        Some(p) => (p.start > 0, p.more),
+        None if panel == DashPanel::Languages => (scroll > 0, content.len() > visible_height),
+        None => (can_scroll_up, can_scroll_down),
     };
-    let scroll_indicator = if panel == DashPanel::Models {
-        let offset = state.models_detail_offset;
-        let below = offset + models_layout(visible_height).rows < total_items;
-        super::scroll_arrows(offset > 0, below, " ", " ")
-    } else {
-        super::scroll_arrows(can_scroll_up, can_scroll_down, " ", " ")
-    };
+    let scroll_indicator = super::scroll_arrows(can_scroll_up, can_scroll_down, " ", " ");
 
     let position_info = if cursor_list && total_items > 0 {
         format!(" {}/{} ", scroll + 1, total_items)
+    } else if let Some(p) = page.filter(|_| total_items > 0) {
+        let last = if p.more {
+            p.start + p.shown
+        } else {
+            total_items
+        };
+        format!(" {}-{last}/{total_items} ", p.start + 1)
     } else if total_items > 0 {
         // Count items, not lines. With nothing below, the page runs to the end
         // however many lines its rows took.
@@ -4372,11 +4590,15 @@ pub(super) fn draw_dashboard_detail_popup(frame: &mut Frame, area: Rect, state: 
         ],
         DashPanel::Hourly => vec![("←→", "panel"), ("↑↓", "scroll"), ("q", "close")],
     };
-    let mut footer = super::popup_hints(&mut state.layout, popup_area, &pairs);
-    footer.spans.extend([
-        Span::styled(scroll_indicator, Style::default().fg(theme::WARNING)),
-        Span::styled(position_info, Style::default().fg(theme::META)),
-    ]);
+    let footer = super::popup_hints(
+        &mut state.layout,
+        popup_area,
+        &pairs,
+        vec![
+            Span::styled(scroll_indicator, Style::default().fg(theme::WARNING)),
+            Span::styled(position_info, Style::default().fg(theme::META)),
+        ],
+    );
     let popup = Paragraph::new(content).block(super::popup_block(&title).title_bottom(footer));
 
     frame.render_widget(popup, popup_area);
@@ -4490,6 +4712,89 @@ mod tests {
         );
     }
 
+    // Last month's total shows only when there was spend to compare against.
+    #[test]
+    fn the_costs_header_names_last_month_only_with_spend() {
+        let today = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(); // lint-ok: date-literal
+        let prev = chrono::NaiveDate::from_ymd_opt(2025, 1, 20).unwrap(); // lint-ok: date-literal
+        let text = |prev_cost: f64| -> String {
+            let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+            state.daily_costs = vec![(today, 1.0), (prev, prev_cost)];
+            super::costs_header_lines(&state, today, usize::MAX)
+                .iter()
+                .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+                .collect()
+        };
+        assert!(text(0.0).contains("→ prev —"), "{}", text(0.0));
+        assert!(text(12.0).contains("→ prev $12"), "{}", text(12.0));
+    }
+
+    // A Top entry goes in whole or not at all: a name cut short of its
+    // figure reads as a different entry. A dropped one leaves `…`.
+    #[test]
+    fn top_entries_fit_whole_and_mark_what_is_left_out() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let today = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(); // lint-ok: date-literal
+        let sessions = ["alpha-project", "beta-project", "gamma-project"]
+            .iter()
+            .map(|p| make_session_with_tokens(p, 1_000_000, 100_000, "claude-opus-4-6"))
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![make_daily_group(
+            today, sessions,
+        )]);
+        state.daily_costs = vec![(today, 30.0)];
+        let width = 50;
+        let lines = super::costs_header_lines(&state, today, width);
+        let projects: String = lines[2].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(projects.ends_with(" …"), "{projects}");
+        assert!(projects.chars().count() <= width + 2, "{projects}");
+        for name in ["alpha-project", "beta-project", "gamma-project"] {
+            if let Some(at) = projects.find(name) {
+                assert!(projects[at + name.len()..].starts_with(" $"), "{projects}");
+            }
+        }
+    }
+
+    // A share reads as a footnote to its amount, not as a second amount.
+    #[test]
+    fn top_entry_shares_recede_behind_their_amounts() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let today = chrono::NaiveDate::from_ymd_opt(2025, 2, 10).unwrap(); // lint-ok: date-literal
+        let session =
+            make_session_with_tokens("alpha-project", 1_000_000, 100_000, "claude-opus-4-6");
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![make_daily_group(
+            today,
+            vec![session],
+        )]);
+        state.daily_costs = vec![(today, 30.0)];
+        let lines = super::costs_header_lines(&state, today, usize::MAX);
+        for line in &lines[1..3] {
+            let amount = line
+                .spans
+                .iter()
+                .find(|s| s.content.starts_with(" $"))
+                .expect("amount");
+            let share = line
+                .spans
+                .iter()
+                .find(|s| s.content.ends_with('%'))
+                .expect("share");
+            assert!(
+                amount
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+            assert_eq!(share.style.fg, Some(super::theme::META));
+            assert!(
+                !share
+                    .style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+        }
+    }
+
     // The forecast is left off on the month's last day, where it would only
     // repeat the running figure.
     #[test]
@@ -4497,7 +4802,7 @@ mod tests {
         let state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
         let text = |y, m, d| -> String {
             let today = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap(); // lint-ok: date-literal
-            super::costs_header_lines(&state, today)
+            super::costs_header_lines(&state, today, usize::MAX)
                 .iter()
                 .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
                 .collect()
@@ -4548,14 +4853,57 @@ mod tests {
         assert_eq!(counts.get("Haiku 4.5"), Some(&1), "the subagent's parent");
     }
 
+    // Figures sit beside the bar while it keeps its minimum; past that they
+    // drop to their own lines, one space of each gap given up before a
+    // column moves down.
+    #[test]
+    fn figure_columns_shrink_the_bar_then_wrap_then_squeeze() {
+        use super::FigureColumns;
+        let fits = FigureColumns::new(10, 12, &[8, 8], 60);
+        assert!(fits.wraps.is_empty() && fits.bar == 12);
+        let shrunk = FigureColumns::new(10, 12, &[8, 8], 30);
+        assert!(shrunk.wraps.is_empty() && shrunk.bar == 4);
+        let wrapped = FigureColumns::new(24, 15, &[8; 5], 36);
+        assert_eq!(wrapped.wraps, vec![0..5], "squeezed onto one line");
+        assert_eq!(wrapped.widths, [7; 5]);
+        let two = FigureColumns::new(24, 15, &[8; 5], 30);
+        assert_eq!(two.wraps, [0..4, 4..5]);
+        let lines = two.lines(
+            Vec::new(),
+            vec![("x".into(), ratatui::style::Style::default()); 5],
+            30,
+        );
+        assert_eq!(lines.len(), 3, "the lead line, then two figure lines");
+        for line in &lines[1..] {
+            assert_eq!(crate::ui::spans_width(&line.spans), 30, "right-aligned");
+        }
+    }
+
+    // Rows of more than one line page whole: the start stops where the last
+    // page is full, and only rows that fit count as shown.
+    #[test]
+    fn a_page_of_multi_line_rows_ends_full() {
+        let rows: Vec<Vec<Line<'static>>> = [1, 2, 2, 1, 2]
+            .iter()
+            .map(|n| vec![Line::from("x"); *n])
+            .collect();
+        let p = super::page(&rows, 0, 4);
+        assert_eq!((p.start, p.shown, p.more), (0, 2, true));
+        let p = super::page(&rows, 9, 4);
+        assert_eq!((p.start, p.shown, p.more), (3, 2, false), "pulled back");
+        let p = super::page(&rows, 1, 3);
+        assert_eq!((p.start, p.shown), (1, 1));
+    }
+
     // A shorter popup gives up the grid first, then the detail's spacer and
     // trend, then the detail; the table always keeps a row and every line fits.
     #[test]
     fn the_models_layout_sheds_the_grid_before_the_table() {
-        let full = super::models_layout(40);
-        assert!(full.grid && full.detail == super::MODEL_DETAIL_LINES);
+        let detail = 5;
+        let full = super::models_layout(40, detail);
+        assert!(full.grid && full.detail == detail);
         for h in 1..40 {
-            let l = super::models_layout(h);
+            let l = super::models_layout(h, detail);
             let used = if l.grid { super::MODELS_HEADER_ROWS } else { 0 } + 1 + l.detail + l.rows;
             assert!(l.rows >= 1, "{h}");
             assert!(used <= h.max(2), "{h}: {used} lines for {h}");
@@ -4564,7 +4912,7 @@ mod tests {
                 assert!(l.rows >= super::MODEL_MIN_ROWS, "{h}: grid kept over rows");
             }
         }
-        let short = super::models_layout(12);
+        let short = super::models_layout(12, detail);
         assert!(
             !short.grid && short.rows >= super::MODEL_MIN_ROWS,
             "{}",
@@ -4608,7 +4956,7 @@ mod tests {
         assert!(used <= 60, "{used}");
     }
 
-    use super::push_month_divider_line;
+    use super::month_divider_row;
     use super::{cost_caption_spans, eco_top_row};
     use ratatui::text::Line;
 
@@ -4620,100 +4968,6 @@ mod tests {
     // TUI can be resized to is reachable from a unit test. Rendering cannot
     // check this: ratatui clips at draw time, so an over-wide line and a
     // correctly-fitted one leave the same buffer.
-
-    // The weekly sparkline reuses the daily renderer, so each cell's date has
-    // to be remapped to a week. Getting that wrong renders 84 mostly-empty
-    // cells instead of 12 filled ones, which still looks like a sparkline.
-    #[test]
-    fn activity_header_follows_the_list_period() {
-        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
-        let today = chrono::Local::now().date_naive();
-        // 13 weeks so every one of the 12 trend cells has data; a shorter
-        // fixture leaves legitimate gaps and the emptiness check says nothing.
-        let groups: Vec<_> = (0..91)
-            .map(|i| {
-                let d = today - chrono::Duration::days(i);
-                make_daily_group(
-                    d,
-                    vec![make_session_with_tokens(
-                        "proj",
-                        1_000,
-                        1_000,
-                        "claude-opus-5",
-                    )],
-                )
-            })
-            .collect();
-        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
-
-        // Per line: the header also carries a day-of-week row whose blocks
-        // would otherwise be mistaken for the trend sparkline.
-        let lines_of = |st: &crate::AppState| -> Vec<String> {
-            super::activity_header_lines(st, today)
-                .iter()
-                .map(|l| l.spans.iter().map(|sp| sp.content.to_string()).collect())
-                .collect()
-        };
-        let text_of = |st: &crate::AppState| -> String { lines_of(st).join("\n") };
-
-        state.activity_view_weekly = false;
-        let daily = text_of(&state);
-        assert!(daily.contains("Daily tokens"), "{daily:?}");
-        assert!(daily.contains("past 30 days"), "{daily:?}");
-
-        state.activity_view_weekly = true;
-        let weekly = text_of(&state);
-        assert!(weekly.contains("Weekly tokens"), "{weekly:?}");
-        assert!(weekly.contains("weeks"), "{weekly:?}");
-
-        // Every week in the fixture has activity, so no cell on the trend line
-        // may be empty — the symptom of mapping cells to days, not weeks.
-        let trend = lines_of(&state)
-            .into_iter()
-            .find(|l| l.contains("Weekly tokens"))
-            .expect("trend line");
-        let spark: String = trend.chars().filter(|c| "▁▂▃▄▅▆▇█·".contains(*c)).collect();
-        assert!(
-            !spark.is_empty() && !spark.contains('·'),
-            "a week with activity rendered as empty: {spark:?}"
-        );
-
-        // One active week, 8 weeks back, fills exactly one cell only if each
-        // cell maps to its own week. Mapping cells to days fills none.
-        // Anchored to the week start: seven days from an arbitrary weekday
-        // straddle two weeks and would legitimately fill two cells.
-        use chrono::Datelike;
-        let this_week =
-            today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
-        let far = this_week - chrono::Duration::weeks(8);
-        let single: Vec<_> = (0..7)
-            .map(|i| {
-                make_daily_group(
-                    far + chrono::Duration::days(i),
-                    vec![make_session_with_tokens(
-                        "proj",
-                        1_000,
-                        1_000,
-                        "claude-opus-5",
-                    )],
-                )
-            })
-            .collect();
-        let mut lone = crate::test_helpers::helpers::make_test_app_state(single);
-        lone.activity_view_weekly = true;
-        let lone_trend = lines_of(&lone)
-            .into_iter()
-            .find(|l| l.contains("Weekly tokens"))
-            .expect("trend line");
-        let filled = lone_trend
-            .chars()
-            .filter(|c| "▁▂▃▄▅▆▇█".contains(*c))
-            .count();
-        assert_eq!(
-            filled, 1,
-            "one active week must fill exactly one cell: {lone_trend:?}"
-        );
-    }
 
     #[test]
     fn eco_top_row_never_exceeds_max_width() {
@@ -4804,33 +5058,45 @@ mod tests {
 
     #[test]
     fn divider_formats_year_month_days_cost_tokens_avg() {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        push_month_divider_line(&mut lines, 2026, 5, 3, 706.0, 2_240_000, 80);
+        let lines = month_divider_row(2026, 5, 3, 706.0, (2_240_000, 90_000_000), 80);
         assert_eq!(lines.len(), 1);
         let text = line_text(&lines[0]);
         assert!(text.contains("26-05"), "expected YY-MM, got: {text}");
         assert!(text.contains("3d"), "expected 3d, got: {text}");
         assert!(text.contains("$706"));
-        assert!(text.contains("2.24M"));
+        assert!(text.contains("2.24M work · 90.0M total"), "got: {text}");
         // 706 / 3 = 235.33 → ${:.0} → 235
         assert!(text.contains("avg $235/active day"), "got: {text}");
     }
 
+    // A label too wide for the popup breaks between its items: every figure
+    // stays whole on one line, and no line is clipped.
     #[test]
-    fn divider_fits_the_narrowest_supported_popup() {
-        // 60-column terminal → `detail_popup_area` gives a 56-wide popup, so
-        // 52 content columns. A heavy month is the widest the label ever gets;
-        // one column over and ratatui clips the qualifier mid-word.
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        push_month_divider_line(&mut lines, 2026, 5, 31, 38_000.0, 247_000_000, 52);
-        let w = unicode_width::UnicodeWidthStr::width(line_text(&lines[0]).as_str());
-        assert!(w <= 52, "divider overflows and clips: {w} > 52");
+    fn a_wide_divider_wraps_without_dropping_a_figure() {
+        let lines = month_divider_row(2026, 5, 31, 38_000.0, (247_000_000, 66_000_000_000), 36);
+        assert!(lines.len() > 1);
+        for line in &lines {
+            let w = unicode_width::UnicodeWidthStr::width(line_text(line).as_str());
+            assert!(w <= 36, "clipped: {w} > 36");
+        }
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        for figure in [
+            "26-05",
+            "31d",
+            "247M work",
+            "66.0B total",
+            "avg $1226/active day",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(figure)),
+                "{figure} not whole on a line: {texts:?}"
+            );
+        }
     }
 
     #[test]
     fn divider_handles_zero_days_without_div_by_zero() {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        push_month_divider_line(&mut lines, 2026, 5, 0, 0.0, 0, 80);
+        let lines = month_divider_row(2026, 5, 0, 0.0, (0, 0), 80);
         let text = line_text(&lines[0]);
         assert!(text.contains("0d"));
         assert!(text.contains("avg $0/active day"));
@@ -4838,8 +5104,7 @@ mod tests {
 
     #[test]
     fn divider_clamps_negative_cost_to_zero() {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        push_month_divider_line(&mut lines, 2026, 5, 1, -50.0, 1000, 80);
+        let lines = month_divider_row(2026, 5, 1, -50.0, (1000, 1000), 80);
         let text = line_text(&lines[0]);
         assert!(
             text.contains("$0"),
@@ -4873,27 +5138,18 @@ mod tests {
         );
     }
 
+    // The bound counts heatmap columns, the unit the detail hands back: a
+    // Saturday ten days before a Tuesday is two columns back, not one.
     #[test]
-    fn spark_line_renders_zero_as_empty_bucket() {
-        use chrono::NaiveDate;
-        let today = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(); // lint-ok: date-literal
-        let line = super::render_spark_line(today, 5, |_| 0.0);
-        // All five days should be the empty-bucket glyph.
-        assert_eq!(line, "·····");
-    }
-
-    #[test]
-    fn spark_line_normalises_to_window_max() {
-        use chrono::NaiveDate;
-        let today = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(); // lint-ok: date-literal
-        // Two days: one with the peak value, one with half. The peak must
-        // render as `█` and the half-value strictly below it.
-        let _half = today - chrono::Duration::days(1);
-        let line = super::render_spark_line(today, 2, |d| if d == today { 100.0 } else { 50.0 });
-        let chars: Vec<char> = line.chars().collect();
-        assert_eq!(chars.len(), 2);
-        assert_eq!(chars[1], '█', "peak day renders as full block");
-        assert!(chars[0] < chars[1], "half-value renders strictly shorter");
+    fn the_heatmap_reaches_back_to_the_column_of_the_oldest_day() {
+        use crate::test_helpers::helpers::{make_daily_group, make_test_app_state};
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(); // lint-ok: date-literal
+        let oldest = today - chrono::Duration::days(10);
+        let state = make_test_app_state(vec![make_daily_group(oldest, Vec::new())]);
+        assert_eq!(super::heatmap_max_weeks_back(&state, today), 2);
+        assert_eq!(super::weeks_back_to(today, oldest), 2);
+        let empty = make_test_app_state(Vec::new());
+        assert_eq!(super::heatmap_max_weeks_back(&empty, today), 0);
     }
 
     #[test]

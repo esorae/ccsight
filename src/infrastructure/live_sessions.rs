@@ -115,10 +115,6 @@ fn claude_sessions_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("sessions"))
 }
 
-fn claude_projects_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("projects"))
-}
-
 fn unix_ms_to_utc(ms: u64) -> Option<DateTime<Utc>> {
     let secs = (ms / 1000) as i64;
     let nsec = ((ms % 1000) * 1_000_000) as u32;
@@ -138,7 +134,11 @@ fn is_process_alive(pid: u32) -> bool {
 }
 
 fn jsonl_path_for(cwd: &Path, session_id: &str) -> Option<PathBuf> {
-    Some(locate_jsonl(&claude_projects_dir()?, cwd, session_id))
+    Some(locate_jsonl(
+        &super::claude_projects_dir()?,
+        cwd,
+        session_id,
+    ))
 }
 
 /// Where a live session's transcript is. Claude Code keeps writing under the
@@ -276,7 +276,7 @@ pub fn discover_recently_paused(
     window: Duration,
     now: SystemTime,
 ) -> Vec<LiveSession> {
-    let Some(projects) = claude_projects_dir() else {
+    let Some(projects) = super::claude_projects_dir() else {
         return Vec::new();
     };
     let cutoff = now - window;

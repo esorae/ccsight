@@ -358,6 +358,78 @@ pub fn count_noun(n: usize, noun: &str) -> String {
     }
 }
 
+/// Case-insensitive occurrence count of `query_lower` in `text`.
+/// Char-based (not byte) so CJK / accented text can't split a hit.
+pub(crate) fn count_query_occurrences(text: &str, query_lower: &str) -> usize {
+    query_char_ranges(text, query_lower).len()
+}
+
+/// Char-index ranges of every `query_lower` occurrence in `text`,
+/// lowercase-folded per char so non-ASCII input matches too.
+pub(crate) fn query_char_ranges(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if query_lower.is_empty() {
+        return out;
+    }
+    let hay: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    // Lowercase folding can expand a char (e.g. 'İ'); map folded positions
+    // back to original char indices so span splitting stays aligned.
+    let mut fold_to_orig = Vec::with_capacity(hay.len());
+    for (i, ch) in text.chars().enumerate() {
+        for _ in ch.to_lowercase() {
+            fold_to_orig.push(i);
+        }
+    }
+    let needle: Vec<char> = query_lower.chars().collect();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return out;
+    }
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle[..] {
+            let start = fold_to_orig[i];
+            let end = fold_to_orig[i + needle.len() - 1] + 1;
+            out.push((start, end));
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Strip a project path down to its basename. Reserved for AI prompt
+/// generation (`summary.rs`) and for the `state.project_label` fallback —
+/// render paths must call `state.project_label(name)` instead so two
+/// projects that share a basename stay distinguishable. Lint #24 enforces.
+pub(crate) fn shorten_project(name: &str) -> &str {
+    std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name)
+}
+
+pub(crate) fn format_cost(cost: f64, precision: usize) -> String {
+    let c = cost.max(0.0);
+    // Compact callers pass `precision = 0`. To preserve two significant
+    // figures across magnitudes, decimal digits scale down as the value
+    // grows: sub-dollar → 2 decimals, single-digit dollars → 1 decimal,
+    // ≥10 dollars → integer. Detailed callers (`precision = 2`) always
+    // get two decimals.
+    if precision == 0 && c > 0.0 {
+        if c < 1.0 {
+            return format!("${c:.2}");
+        }
+        if c < 10.0 {
+            return format!("${c:.1}");
+        }
+    }
+    match precision {
+        0 => format!("${c:.0}"),
+        _ => format!("${c:.2}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

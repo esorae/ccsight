@@ -1,10 +1,6 @@
-//! Filename / extension / glob → programming-language classification.
-//!
-//! Used by the entry walk (to attribute Read/Edit/Write/Glob/Grep tool calls
-//! to a language) and by the Languages panel UI (to decide whether an extension
-//! is "known" or should be displayed as a raw `.xyz` row). Lives in its own
-//! module so the 250 lines of static lookup tables don't drown out the actual
-//! aggregation logic in `stats.rs`.
+//! Filename / extension / glob → programming-language classification: the one
+//! table of known extensions, read by the entry walk, the Languages panel and
+//! the process scan, so it sits in the bottom layer.
 
 pub(crate) fn from_type_filter(type_filter: &str) -> Option<&'static str> {
     match type_filter {

@@ -7,6 +7,15 @@ exclude_re = [
     "delete field iterations from struct crate::domain::Usage expression in billed_attempts",
     # A fresh calculator holds the same tables as the global one.
     "replace CostCalculator::global -> &'static CostCalculator",
+    # A span that fits exactly is kept whole either way; the next one is cut
+    # to zero width, which renders nothing.
+    "replace < with <= in fit_title",
+    # Wrappers that write to the process's stdout; what they print is checked
+    # through `write_bucket_rows` and `aggregate_buckets`.
+    "replace (print_bucket_rows|show_(daily|weekly|monthly)_costs) with \\(\\)",
+    # These start threads that write the real index and message mirror under
+    # ~/.ccsight, which no test may touch; `spawn_once` is checked on its own.
+    "replace (start_index_build|spawn_message_export) with \\(\\)",
     # Colors change what is seen, but render tests compare text: a wrong
     # shade cannot fail them, and a pixel check would cost more than it guards.
     "theme::ramp_color",

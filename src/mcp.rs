@@ -41,7 +41,7 @@ fn build_loaded_data(daily_groups: Vec<DailyGroup>) -> LoadedData {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct StatsParams {
     #[schemars(
-        description = "Period filter: \"today\", \"week\", \"month\", \"all\" (default). Ignored when date_from is set."
+        description = "Period filter: \"today\", \"week\" (the last 7 days), \"month\" (the last 30 days), \"all\" (default). Ignored when date_from or date_to is set."
     )]
     period: Option<String>,
     #[schemars(
@@ -65,7 +65,7 @@ struct StatsParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SearchParams {
     #[schemars(
-        description = "Search query. Searches across all session conversations (full-text) and metadata (project name, summary, branch, date)."
+        description = "Search query over every conversation message (subagents' messages count toward their parent session) and session metadata (project name, summary, branch, date). A message matches on its own. Terms are OR'd; `+term` requires one, `-term` excludes one, `\"a phrase\"` matches it exactly. Matching is a case-insensitive substring, at least two characters long."
     )]
     query: String,
     #[schemars(description = "Filter by project name (partial match)")]
@@ -74,7 +74,9 @@ struct SearchParams {
     date_from: Option<String>,
     #[schemars(description = "End date for range filter (YYYY-MM-DD). Omit for no upper limit.")]
     date_to: Option<String>,
-    #[schemars(description = "Maximum number of results (default: 20)")]
+    #[schemars(
+        description = "Maximum number of results (default: 20). Also bounds the messages examined, so `matched_total` counts sessions found within that bound: raise `limit` for a fuller count."
+    )]
     limit: Option<usize>,
 }
 
@@ -93,7 +95,7 @@ struct LiveSessionsParams {
     )]
     actionable_only: Option<bool>,
     #[schemars(
-        description = "When true, drop heavy fields (ai_title, last_user_message, tokens, cost, model) and return a minimal row {session_id, project, cwd, status, state, age_secs, reason} — keeps the caller's context small. Default false."
+        description = "When true, drop heavy fields (ai_title, last_user_message, tokens, cost, model, processes) and return a minimal row {session_id, project, cwd, status, state, age_secs, reason, rss_bytes, cpu_percent} — keeps the caller's context small. Default false."
     )]
     compact: Option<bool>,
     #[schemars(
@@ -148,13 +150,42 @@ struct SessionsParams {
     pinned: Option<bool>,
 }
 
-fn period_to_filter(period: Option<&str>) -> PeriodFilter {
+fn period_to_filter(period: Option<&str>) -> Result<PeriodFilter, rmcp::ErrorData> {
     match period {
-        Some("today") => PeriodFilter::Today,
-        Some("week") => PeriodFilter::Last7d,
-        Some("month") => PeriodFilter::Last30d,
-        _ => PeriodFilter::All,
+        Some("today") => Ok(PeriodFilter::Today),
+        Some("week") => Ok(PeriodFilter::Last7d),
+        Some("month") => Ok(PeriodFilter::Last30d),
+        None | Some("all") => Ok(PeriodFilter::All),
+        Some(other) => Err(rmcp::ErrorData::invalid_params(
+            format!("period must be today, week, month or all, got {other:?}"),
+            None,
+        )),
     }
+}
+
+/// An unreadable date is an error: dropping it would answer for every date
+/// while the caller believes the range applied.
+fn parse_date_param(name: &str, value: Option<&str>) -> Result<Option<NaiveDate>, rmcp::ErrorData> {
+    value
+        .map(|v| {
+            v.parse::<NaiveDate>().map_err(|_| {
+                rmcp::ErrorData::invalid_params(
+                    format!("{name} must be YYYY-MM-DD, got {v:?}"),
+                    None,
+                )
+            })
+        })
+        .transpose()
+}
+
+fn process_json(p: &crate::infrastructure::processes::ProcSample) -> serde_json::Value {
+    serde_json::json!({
+        "pid": p.pid,
+        "name": p.name,
+        "script": p.script,
+        "rss_bytes": p.rss_bytes,
+        "cpu_percent": p.cpu_percent,
+    })
 }
 
 /// Shape one `live_sessions` row. `state` and `reason` are always
@@ -171,6 +202,7 @@ fn build_live_row(
     compact: bool,
     total: Option<(f64, u64, bool)>,
     meta: Option<&crate::aggregator::SessionInfo>,
+    usage: Option<&crate::infrastructure::processes::ProcessGroup>,
 ) -> serde_json::Value {
     let project = s
         .cwd
@@ -209,6 +241,14 @@ fn build_live_row(
     };
     if !reason.is_empty() {
         row["reason"] = serde_json::json!(reason);
+    }
+    if let Some(group) = usage {
+        row["rss_bytes"] = serde_json::json!(group.rss_bytes());
+        row["cpu_percent"] = serde_json::json!(group.cpu_percent());
+        if !compact {
+            row["processes"] =
+                serde_json::json!(group.processes.iter().map(process_json).collect::<Vec<_>>());
+        }
     }
     // A contributing day used a model without pricing, so `cost` is a lower
     // bound. The TUI marks this with `$N*`; emit a flag so MCP callers aren't
@@ -303,6 +343,9 @@ impl CcsightServer {
             Some(groups) => build_loaded_data(groups.clone()),
             None => load_fresh_data(self.limit),
         });
+        if self.fixed_groups.is_none() {
+            spawn_message_export(&data);
+        }
         *guard = Some((sig, data.clone()));
         data
     }
@@ -314,15 +357,12 @@ impl CcsightServer {
         &self,
         Parameters(params): Parameters<StatsParams>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let (start, end) = if let Some(ref sd) = params.date_from {
-            let s = sd.parse::<NaiveDate>().ok();
-            let e = params
-                .date_to
-                .as_deref()
-                .and_then(|d| d.parse::<NaiveDate>().ok());
-            (s, e)
+        let date_from = parse_date_param("date_from", params.date_from.as_deref())?;
+        let date_to = parse_date_param("date_to", params.date_to.as_deref())?;
+        let filter = period_to_filter(params.period.as_deref())?;
+        let (start, end) = if date_from.is_some() || date_to.is_some() {
+            (date_from, date_to)
         } else {
-            let filter = period_to_filter(params.period.as_deref());
             filter.date_range()
         };
         let data = self.load();
@@ -430,7 +470,7 @@ impl CcsightServer {
         }
 
         let today = Local::now().date_naive();
-        let period_label = if params.date_from.is_some() {
+        let period_label = if params.date_from.is_some() || params.date_to.is_some() {
             "custom"
         } else {
             params.period.as_deref().unwrap_or("all")
@@ -440,13 +480,14 @@ impl CcsightServer {
             (Some(s), None) => {
                 serde_json::json!({"start": s.to_string(), "end": today.to_string()})
             }
-            _ => serde_json::json!(null),
+            (None, Some(e)) => serde_json::json!({"start": null, "end": e.to_string()}),
+            (None, None) => serde_json::json!(null),
         };
 
         let cache_hit_rate = stats
             .total_tokens
             .cache_hit_pct()
-            .map_or(0.0, |p| (p * 10.0).round() / 10.0);
+            .map(|p| (p * 10.0).round() / 10.0);
 
         let total_tool_calls: usize = stats.tool_usage.values().sum();
         let mut top_tools: Vec<serde_json::Value> = stats
@@ -494,32 +535,31 @@ impl CcsightServer {
         // the Tools popup shows. Useful for users asking "which servers are
         // I paying mental tax on but never invoking" via the MCP API.
         let mcp_status_json = {
-            let stale_at = crate::infrastructure::stale_reference(end);
-            let mut entries: Vec<serde_json::Value> =
-                crate::infrastructure::compute_mcp_status(&owned)
-                    .into_iter()
-                    .map(|s| {
-                        // `is_underutilized(stale_at, 30)` is the canonical "stale"
-                        // predicate; reusing it here keeps the MCP API field
-                        // in lockstep with the TUI legend / popup ⚠ marker.
-                        let status = if !s.configured {
-                            "inactive"
-                        } else if s.last_used.is_none() {
-                            "stale-never"
-                        } else if s.is_underutilized(stale_at, 30) {
-                            "stale-idle"
-                        } else {
-                            "active"
-                        };
-                        serde_json::json!({
-                            "name": s.name,
-                            "configured": s.configured,
-                            "last_used": s.last_used.map(|t| t.to_rfc3339()),
-                            "total_calls": s.total_calls,
-                            "status": status,
-                        })
+            let stale_at = crate::derived::stale_reference(end);
+            let mut entries: Vec<serde_json::Value> = crate::derived::compute_mcp_status(&owned)
+                .into_iter()
+                .map(|s| {
+                    // `is_underutilized(stale_at, 30)` is the canonical "stale"
+                    // predicate; reusing it here keeps the MCP API field
+                    // in lockstep with the TUI legend / popup ⚠ marker.
+                    let status = if !s.configured {
+                        "inactive"
+                    } else if s.last_used.is_none() {
+                        "stale-never"
+                    } else if s.is_underutilized(stale_at, 30) {
+                        "stale-idle"
+                    } else {
+                        "active"
+                    };
+                    serde_json::json!({
+                        "name": s.name,
+                        "configured": s.configured,
+                        "last_used": s.last_used.map(|t| t.to_rfc3339()),
+                        "total_calls": s.total_calls,
+                        "status": status,
                     })
-                    .collect();
+                })
+                .collect();
             entries.sort_by(|a, b| {
                 a["status"]
                     .as_str()
@@ -542,13 +582,7 @@ impl CcsightServer {
             "pricing_gap": pricing_gap_json,
             "mcp_servers": mcp_status_json,
             "total_sessions": stats.total_sessions_count,
-            "tokens": {
-                "input": total_input,
-                "output": total_output,
-                "cache_creation": total_cache_creation,
-                "cache_read": total_cache_read,
-                "total_work": total_input + total_output,
-            },
+            "tokens": tokens_json(total_input, total_output, total_cache_creation, total_cache_read),
             "cache_hit_rate_pct": cache_hit_rate,
             "model_breakdown": model_breakdown,
             "projects": projects,
@@ -557,6 +591,7 @@ impl CcsightServer {
             "top_tools": top_tools,
             "languages": languages,
         });
+        result["tokens"]["total_work"] = serde_json::json!(total_input + total_output);
 
         // The three per-entity lists dominate the payload, and a caller asking
         // for totals pays for them in context it cannot use.
@@ -625,14 +660,8 @@ impl CcsightServer {
         };
         let mut meta_results = crate::search::perform_search(&data.daily_groups, query, &ctx);
 
-        let date_from = params
-            .date_from
-            .as_deref()
-            .and_then(|d| d.parse::<NaiveDate>().ok());
-        let date_to = params
-            .date_to
-            .as_deref()
-            .and_then(|d| d.parse::<NaiveDate>().ok());
+        let date_from = parse_date_param("date_from", params.date_from.as_deref())?;
+        let date_to = parse_date_param("date_to", params.date_to.as_deref())?;
         let in_range =
             |d: NaiveDate| date_from.is_none_or(|f| d >= f) && date_to.is_none_or(|t| d <= t);
         let day_in_range = |day_idx: usize| {
@@ -652,7 +681,7 @@ impl CcsightServer {
         // sessions) nor refresh it (that rewrites it to the fixed set).
         let use_index = !free_text.is_empty() && self.fixed_groups.is_none();
         let index = use_index
-            .then(|| crate::infrastructure::SearchIndex::open_for_read(&data.daily_groups))
+            .then(|| crate::derived::SearchIndex::open_for_read(&data.daily_groups))
             .flatten();
         // A missing index is built at once; an out-of-date one waits out the
         // cool-down, since a session being worked in is written continuously
@@ -760,11 +789,7 @@ impl CcsightServer {
             let subagents = group.subagent_spend(&session.file_path);
             let cost: f64 = session.cost(calculator) + subagents.cost;
 
-            let session_id: String = session
-                .file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
+            let session_id: String = crate::infrastructure::session_id(&session.file_path)
                 .chars()
                 .take(8)
                 .collect();
@@ -839,7 +864,7 @@ impl CcsightServer {
     }
 
     #[tool(
-        description = "Currently running and recently disconnected Claude Code sessions, one row each, with a `state` (active | awaiting_input | stalled | error | exited) and a `reason` for the non-active ones. tokens/cost cover the session's whole lifetime; cost is an API list-price estimate, not subscription spend. actionable_only=true keeps only the sessions that need attention; compact=true drops the heavy fields. All times local."
+        description = "Currently running and recently disconnected Claude Code sessions, one row each, with a `state` (active | awaiting_input | stalled | error | exited) and a `reason` for the non-active ones. tokens/cost cover the session's whole lifetime; cost is an API list-price estimate, not subscription spend. A running session's rss_bytes / cpu_percent (percent of one core) total its process and every child; `processes` lists them. `leftover_processes` lists processes ended sessions left running, keyed by session id. actionable_only=true keeps only the sessions that need attention; compact=true drops the heavy fields. All times local."
     )]
     fn live_sessions(
         &self,
@@ -867,6 +892,7 @@ impl CcsightServer {
         let recovered = LiveDiagnostic::recover_missing(&active_ids, &paused_ids, &prior_alive);
         paused.extend(recovered);
         mark_was_recently_live(&mut paused, &prior_alive);
+        let usage = crate::infrastructure::processes::sample_usage(&active).unwrap_or_default();
 
         // Lifetime cumulative per session (cost/tokens summed across EVERY day
         // the file appears, metadata from the newest day) — the same build-once
@@ -948,8 +974,9 @@ impl CcsightServer {
                 )
             });
             let meta = entry.map(|(_, m)| *m);
+            let group = usage.live.get(&s.session_id);
             Some(build_live_row(
-                s, tier, age_secs, state, &reason, compact, total, meta,
+                s, tier, age_secs, state, &reason, compact, total, meta, group,
             ))
         };
 
@@ -966,10 +993,23 @@ impl CcsightServer {
             }
         }
 
+        let leftovers: Vec<serde_json::Value> = usage
+            .leftovers
+            .iter()
+            .map(|(key, group)| {
+                serde_json::json!({
+                    "session": key,
+                    "rss_bytes": group.rss_bytes(),
+                    "cpu_percent": group.cpu_percent(),
+                    "processes": group.processes.iter().map(process_json).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
         let output = serde_json::json!({
             "active_count": active.len(),
             "paused_count": paused.len(),
             "sessions": rows,
+            "leftover_processes": leftovers,
         });
         Ok(CallToolResult::success(vec![ContentBlock::text(
             serde_json::to_string(&output).unwrap_or_default(),
@@ -977,7 +1017,7 @@ impl CcsightServer {
     }
 
     #[tool(
-        description = "List sessions or get one session's detail. Rows describe one day of a session (`date`, `cost_usd`, `tokens`); a session active on several days also carries `session_total`. `cost_usd` includes the subagents a session launched (their share in `subagents`). With session_id: conversation, tool usage and files touched over the whole session; conversation_query matches whole message text and returns a window around each match. Without: lists sessions filtered by query (metadata only: project/summary/branch/date), project, date range, sort; use `search` for content. All dates/times local."
+        description = "List sessions or get one session's detail. Rows describe one day of a session (`date`, `cost_usd`, `tokens`); a session active on several days also carries `session_total`. `count` counts the rows returned; `unique_sessions` counts the distinct sessions over every matching row, the figure `stats` calls sessions. `cost_usd` includes the subagents a session launched (their share in `subagents`). With session_id: conversation, tool usage and files touched over the whole session; conversation_query matches whole message text and returns a window around each match. Without: lists sessions filtered by query (metadata only: project/summary/branch/date), project, date range, sort; use `search` for content. All dates/times local."
     )]
     fn sessions(
         &self,
@@ -1001,18 +1041,9 @@ impl CcsightServer {
         let calculator = CostCalculator::global();
         let mut sessions_out: Vec<serde_json::Value> = Vec::new();
 
-        let date_exact = params
-            .date
-            .as_deref()
-            .and_then(|d| d.parse::<NaiveDate>().ok());
-        let date_from = params
-            .date_from
-            .as_deref()
-            .and_then(|d| d.parse::<NaiveDate>().ok());
-        let date_to = params
-            .date_to
-            .as_deref()
-            .and_then(|d| d.parse::<NaiveDate>().ok());
+        let date_exact = parse_date_param("date", params.date.as_deref())?;
+        let date_from = parse_date_param("date_from", params.date_from.as_deref())?;
+        let date_to = parse_date_param("date_to", params.date_to.as_deref())?;
 
         let date_matches = |group_date: NaiveDate| -> bool {
             if let Some(exact) = date_exact {
@@ -1059,6 +1090,9 @@ impl CcsightServer {
             };
 
         let totals = crate::aggregator::cumulative_by_path(&data.daily_groups);
+        // Sessions are told apart by path, as the `stats` fold does: a short
+        // id can repeat across files.
+        let mut matched_paths = std::collections::HashSet::new();
         for group in &data.daily_groups {
             let by_parent = group.subagent_spend_by_parent();
             for session in &group.sessions {
@@ -1110,6 +1144,7 @@ impl CcsightServer {
                         continue;
                     }
                 }
+                matched_paths.insert(session.file_path.as_path());
                 sessions_out.push(json);
             }
         }
@@ -1132,10 +1167,12 @@ impl CcsightServer {
             _ => {}
         }
 
+        let unique_sessions = matched_paths.len();
         sessions_out.truncate(limit);
 
         let result = serde_json::json!({
             "count": sessions_out.len(),
+            "unique_sessions": unique_sessions,
             "sessions": sessions_out,
         });
 
@@ -1155,19 +1192,14 @@ impl CcsightServer {
         conv_query: Option<&str>,
         full_text: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let date_filter = date_str.and_then(|d| d.parse::<NaiveDate>().ok());
+        let date_filter = parse_date_param("date", date_str)?;
 
         let found = data
             .daily_groups
             .iter()
             .filter(|g| date_filter.is_none() || Some(g.date) == date_filter)
             .flat_map(|g| g.sessions.iter().map(move |s| (g.date, s)))
-            .find(|(_, s)| {
-                s.file_path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(session_id))
-            });
+            .find(|(_, s)| crate::infrastructure::session_id(&s.file_path).starts_with(session_id));
 
         let Some((date, session)) = found else {
             return Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -1341,6 +1373,15 @@ fn index_refresh_running() -> bool {
     INDEX_REFRESH.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Bring the text-only mirror up to date after a reload, off the request: a
+/// caller searching it with shell tools never goes through `search`.
+fn spawn_message_export(data: &std::sync::Arc<LoadedData>) {
+    let data = std::sync::Arc::clone(data);
+    std::thread::spawn(move || {
+        crate::derived::message_export::sync_default(&data.daily_groups);
+    });
+}
+
 /// Build or catch up the content index off the request. Returns whether this
 /// call started the work. A writer lock held by another ccsight process makes
 /// the attempt fail harmlessly; the next `search` retries.
@@ -1361,7 +1402,7 @@ fn spawn_index_refresh(data: &std::sync::Arc<LoadedData>) -> bool {
     let data = std::sync::Arc::clone(data);
     std::thread::spawn(move || {
         let _reset = Reset;
-        let _ = crate::infrastructure::SearchIndex::update_or_build(&data.daily_groups);
+        let _ = crate::derived::SearchIndex::update_or_build(&data.daily_groups);
     });
     true
 }
@@ -1572,6 +1613,24 @@ fn fallback_title(session: &crate::aggregator::SessionInfo) -> Option<String> {
     Some(clean_summary(first))
 }
 
+/// A `tokens` object: every kind and their total.
+fn tokens_json(input: u64, output: u64, cache_creation: u64, cache_read: u64) -> serde_json::Value {
+    let t = crate::aggregator::TokenStats {
+        input_tokens: input,
+        output_tokens: output,
+        cache_creation_tokens: cache_creation,
+        cache_read_tokens: cache_read,
+        ..Default::default()
+    };
+    serde_json::json!({
+        "input": input,
+        "output": output,
+        "cache_creation": cache_creation,
+        "cache_read": cache_read,
+        "total": t.all_tokens(),
+    })
+}
+
 /// The share of a row that ran in subagents the session launched. The row's
 /// `cost_usd` already includes it, as the TUI's rows do.
 fn subagents_json(cost: f64, work_tokens: u64) -> serde_json::Value {
@@ -1594,12 +1653,7 @@ fn session_total_json(
     let (cost, unpriced) = cum.cost_with_subagents();
     let mut v = serde_json::json!({
         "cost_usd": round_cents(cost),
-        "tokens": {
-            "input": cum.input_tokens,
-            "output": cum.output_tokens,
-            "cache_creation": cum.cache_creation,
-            "cache_read": cum.cache_read,
-        },
+        "tokens": tokens_json(cum.input_tokens, cum.output_tokens, cum.cache_creation, cum.cache_read),
         "active_days": cum.days,
         "first_date": cum
             .earliest_start
@@ -1642,11 +1696,7 @@ fn build_session_json(
     );
     let duration_mins = session.day_duration_mins();
 
-    let session_id = session
-        .file_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
+    let session_id = crate::infrastructure::session_id(&session.file_path)
         .chars()
         .take(8)
         .collect::<String>();
@@ -1671,12 +1721,7 @@ fn build_session_json(
         "time": time_range,
         "project": session.project_name,
         "model": model_display,
-        "tokens": {
-            "input": session.day_input_tokens,
-            "output": session.day_output_tokens,
-            "cache_creation": cache_creation,
-            "cache_read": cache_read,
-        },
+        "tokens": tokens_json(session.day_input_tokens, session.day_output_tokens, cache_creation, cache_read),
         "cost_usd": round_cents(cost),
         "summary": summary,
         "git_branch": session.git_branch,
@@ -1696,7 +1741,7 @@ impl ServerHandler for CcsightServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("ccsight", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Claude Code usage analytics. Use 'stats' for aggregated metrics, 'sessions' to search sessions. Tool guide: 'search' to find past conversations by content (full-text, returns snippets with session_id) -> 'sessions' with session_id to get conversation detail. 'stats' for cost/token/model summaries. All tools accept date_from/date_to (YYYY-MM-DD) for date filtering.")
+            .with_instructions("Claude Code usage analytics. Use 'stats' for aggregated metrics, 'sessions' to search sessions. Tool guide: 'search' to find past conversations by content (full-text, returns snippets with session_id) -> 'sessions' with session_id to get conversation detail. 'stats' for cost/token/model summaries. All tools accept date_from/date_to (YYYY-MM-DD) for date filtering. For regex, counts or questions these tools do not cover, ~/.ccsight/messages/ mirrors every transcript as text-only JSONL (Cowork under cowork/), one message per line (session_id, agent, project, ts in local time, role, model, tools, text; a `user` row is a typed prompt, agent is null in the user's own conversation), for rg / jq / duckdb.")
     }
 }
 
@@ -1944,12 +1989,13 @@ mod tests {
 
     #[test]
     fn test_period_to_filter_mappings() {
-        assert_eq!(period_to_filter(Some("today")), PeriodFilter::Today);
-        assert_eq!(period_to_filter(Some("week")), PeriodFilter::Last7d);
-        assert_eq!(period_to_filter(Some("month")), PeriodFilter::Last30d);
-        assert_eq!(period_to_filter(Some("all")), PeriodFilter::All);
-        assert_eq!(period_to_filter(None), PeriodFilter::All);
-        assert_eq!(period_to_filter(Some("unknown")), PeriodFilter::All);
+        let f = |p: Option<&str>| period_to_filter(p).ok();
+        assert_eq!(f(Some("today")), Some(PeriodFilter::Today));
+        assert_eq!(f(Some("week")), Some(PeriodFilter::Last7d));
+        assert_eq!(f(Some("month")), Some(PeriodFilter::Last30d));
+        assert_eq!(f(Some("all")), Some(PeriodFilter::All));
+        assert_eq!(f(None), Some(PeriodFilter::All));
+        assert_eq!(f(Some("unknown")), None);
     }
 
     #[test]
@@ -2013,6 +2059,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         );
         assert_eq!(row["state"], "awaiting_input");
         assert_eq!(row["age_secs"], 120);
@@ -2033,6 +2080,7 @@ mod tests {
             crate::session_state::SessionState::Active,
             "",
             false,
+            None,
             None,
             None,
         );
@@ -2083,6 +2131,7 @@ mod tests {
             false,
             total,
             Some(meta),
+            None,
         );
         // Lifetime total 3000+800+1000+200, NOT the newest day's 3800.
         assert_eq!(row["tokens"], 5000);
@@ -2109,6 +2158,7 @@ mod tests {
             false,
             unpriced_total,
             None,
+            None,
         );
         assert_eq!(row["cost_is_lower_bound"], true);
 
@@ -2122,8 +2172,48 @@ mod tests {
             true,
             unpriced_total,
             None,
+            None,
         );
         assert!(compact.get("cost_is_lower_bound").is_none());
+    }
+
+    #[test]
+    fn a_live_row_totals_its_processes_and_lists_them_unless_compact() {
+        use crate::infrastructure::processes::{ProcSample, ProcessGroup};
+        let sample = |pid, rss| ProcSample {
+            pid,
+            parent: Some(1),
+            name: format!("p{pid}"),
+            script: None,
+            rss_bytes: rss,
+            cpu_percent: Some(1.5),
+            start_time: 0,
+            claude_pid: None,
+            session_id: None,
+        };
+        let group = ProcessGroup {
+            processes: vec![sample(10, 300), sample(11, 200)],
+        };
+        let row = |compact| {
+            build_live_row(
+                &live_session("x"),
+                "today",
+                Some(0),
+                crate::session_state::SessionState::Active,
+                "",
+                compact,
+                None,
+                None,
+                Some(&group),
+            )
+        };
+        let full = row(false);
+        assert_eq!(full["rss_bytes"], 500);
+        assert_eq!(full["cpu_percent"], 3.0);
+        assert_eq!(full["processes"][1]["pid"], 11);
+        let compact = row(true);
+        assert_eq!(compact["rss_bytes"], 500);
+        assert!(compact.get("processes").is_none());
     }
 
     #[test]
@@ -2135,6 +2225,7 @@ mod tests {
         let spend = SubagentSpend {
             count: 2,
             work_tokens: 500,
+            all_tokens: 500,
             cost: own,
             unpriced: false,
         };
@@ -2549,6 +2640,22 @@ mod tests {
         let output = json["tokens"]["output"].as_u64().unwrap();
         let total_work = json["tokens"]["total_work"].as_u64().unwrap();
         assert_eq!(total_work, input + output);
+        // `total` is the Dashboard's total-tokens card: cache included.
+        let cache = ["cache_creation", "cache_read"].map(|k| json["tokens"][k].as_u64().unwrap());
+        assert_eq!(
+            json["tokens"]["total"].as_u64().unwrap(),
+            input + output + cache[0] + cache[1]
+        );
+        let view = crate::aggregator::Stats::from_groups(&make_test_groups());
+        assert_eq!(json["tokens"]["total"], view.total_tokens.all_tokens());
+    }
+
+    // Every `tokens` object (stats, rows, session totals) counts cache in its total.
+    #[test]
+    fn a_tokens_total_counts_every_kind() {
+        let json = tokens_json(1, 20, 300, 4000);
+        assert_eq!(json["total"], 4321);
+        assert_eq!(json["cache_creation"], 300);
     }
 
     #[test]
@@ -3543,6 +3650,13 @@ mod tests {
         assert_eq!(row["session_total"]["cost_usd"], 20.0);
         assert_eq!(row["session_total"]["active_days"], 2);
         assert_eq!(row["session_total"]["tokens"]["input"], 4_000_000);
+        assert_eq!(row["session_total"]["tokens"]["total"], 4_000_000);
+        let t = &row["tokens"];
+        let parts: u64 = ["input", "output", "cache_creation", "cache_read"]
+            .iter()
+            .map(|k| t[k].as_u64().unwrap())
+            .sum();
+        assert_eq!(t["total"].as_u64().unwrap(), parts);
 
         let single = vec![make_daily_group(newer, vec![mk(1_000_000)])];
         let totals = crate::aggregator::cumulative_by_path(&single);
@@ -3780,6 +3894,116 @@ mod tests {
         assert_eq!(
             json2["count"], 0,
             "should not match content that is only in conversation"
+        );
+    }
+
+    // A filter the server cannot read must fail loudly: answering with the
+    // unfiltered totals under the caller's label reads as a filtered answer.
+    #[test]
+    fn an_unreadable_date_or_period_is_an_error_not_an_unfiltered_answer() {
+        let server = CcsightServer::from_groups(make_test_groups());
+        let stats = |v: serde_json::Value| {
+            server.stats(Parameters(
+                serde_json::from_value::<StatsParams>(v).unwrap(),
+            ))
+        };
+        assert!(stats(serde_json::json!({"date_from": "2026/11/01"})).is_err());
+        assert!(stats(serde_json::json!({"date_from": "2026-11-01", "date_to": "11/02"})).is_err()); // lint-ok: date-literal
+        assert!(stats(serde_json::json!({"date_to": "nope"})).is_err());
+        assert!(stats(serde_json::json!({"period": "yesterday"})).is_err());
+        assert!(stats(serde_json::json!({"period": "week"})).is_ok());
+
+        let search = |v: serde_json::Value| {
+            server.search(Parameters(
+                serde_json::from_value::<SearchParams>(v).unwrap(),
+            ))
+        };
+        assert!(search(serde_json::json!({"query": "x", "date_from": "yesterday"})).is_err());
+        assert!(search(serde_json::json!({"query": "x", "date_to": "2026-13-01"})).is_err()); // lint-ok: date-literal
+
+        let sessions = |v: serde_json::Value| {
+            server.sessions(Parameters(
+                serde_json::from_value::<SessionsParams>(v).unwrap(),
+            ))
+        };
+        assert!(sessions(serde_json::json!({"date": "today"})).is_err());
+        assert!(sessions(serde_json::json!({"date_from": "2026-1-1x"})).is_err());
+        assert!(sessions(serde_json::json!({"session_id": "x", "date": "bad"})).is_err());
+        assert!(sessions(serde_json::json!({"date": "2026-01-01"})).is_ok()); // lint-ok: date-literal
+    }
+
+    // `date_to` alone bounds the range from above instead of being dropped.
+    #[test]
+    fn stats_date_to_alone_caps_the_range() {
+        let server = CcsightServer::from_groups(make_test_groups());
+        let before_all = (Local::now().date_naive() - chrono::Duration::days(400)).to_string();
+        let params = serde_json::json!({"date_to": before_all, "compact": false});
+        let json = extract_json(
+            &server
+                .stats(Parameters(serde_json::from_value(params).unwrap()))
+                .unwrap(),
+        );
+        assert_eq!(
+            json["total_cost_usd"].as_f64().unwrap_or(-1.0),
+            0.0,
+            "{json}"
+        );
+    }
+
+    // One decimal, as the TUI prints it: 2 reads over 3 input-side tokens.
+    #[test]
+    fn the_hit_rate_is_a_percentage_to_one_decimal() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let mut session = make_session_with_tokens("p", 1, 1, "claude-opus-4-6");
+        if let Some(t) = session.day_tokens_by_model.get_mut("claude-opus-4-6") {
+            t.cache_read_tokens = 2;
+        }
+        let today = Local::now().date_naive();
+        let server = CcsightServer::from_groups(vec![make_daily_group(today, vec![session])]);
+        assert_eq!(call_stats(&server, None)["cache_hit_rate_pct"], 66.7);
+    }
+
+    // With no input there is no hit rate: `null`, never a 0% the caller
+    // would read as "nothing was served from cache".
+    #[test]
+    fn a_hit_rate_over_no_input_is_null() {
+        let server = CcsightServer::from_groups(Vec::new());
+        assert!(call_stats(&server, None)["cache_hit_rate_pct"].is_null());
+    }
+
+    // Rows are session-days, so `count` is not the session count `stats`
+    // reports: `unique_sessions` is, over every matching row.
+    #[test]
+    fn sessions_reports_distinct_sessions_beside_its_rows() {
+        let server = CcsightServer::from_groups(make_test_groups());
+        let json = call_sessions(&server, None, None, None, Some(1));
+        assert_eq!(json["count"], 1);
+        let distinct = json["unique_sessions"].as_u64().expect("unique_sessions");
+        assert!(distinct >= 1, "{json}");
+        assert_eq!(
+            json["unique_sessions"],
+            call_stats(&server, None)["total_sessions"]
+        );
+
+        // Two files whose shown ids share their first eight characters.
+        let today = Local::now().date_naive();
+        let session = |path: &str| {
+            let mut s = make_session_with_tokens("~/proj", 10, 10, "claude-sonnet-4-20250514");
+            s.file_path = std::path::PathBuf::from(path);
+            s
+        };
+        let server = CcsightServer::from_groups(vec![make_daily_group(
+            today,
+            vec![
+                session("/tmp/same-pre-one.jsonl"),
+                session("/tmp/same-pre-two.jsonl"),
+            ],
+        )]);
+        let json = call_sessions(&server, None, None, None, None);
+        assert_eq!(json["unique_sessions"], 2, "{json}");
+        assert_eq!(
+            json["unique_sessions"],
+            call_stats(&server, None)["total_sessions"]
         );
     }
 }

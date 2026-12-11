@@ -124,16 +124,22 @@ pub fn resolve_cowork_title(file: &Path) -> Option<String> {
     read_metadata_for_audit(file).and_then(|m| m.title)
 }
 
-/// For a Cowork audit.jsonl file, return the canonical `cliSessionId` from
-/// the sibling metadata json. UI uses this in place of `file_stem()` so each
-/// session gets a real per-session identifier instead of the literal string
-/// `audit` (the stem of every `audit.jsonl`). Returns `None` for non-cowork
-/// files so the regular file-stem path is unaffected.
+/// For a Cowork audit.jsonl file, the canonical `cliSessionId` from the
+/// sibling metadata json; `None` for other files.
 pub fn cowork_session_id(file: &Path) -> Option<String> {
     if !is_cowork_audit_path(file) {
         return None;
     }
     read_metadata_for_audit(file).and_then(|m| m.cli_session_id)
+}
+
+/// The id a session is shown and looked up by: its file stem, or for Cowork
+/// (every file named `audit.jsonl`) the `cliSessionId` beside it. Empty when
+/// the path has no stem.
+pub fn session_id(file: &Path) -> String {
+    cowork_session_id(file)
+        .or_else(|| file.file_stem()?.to_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

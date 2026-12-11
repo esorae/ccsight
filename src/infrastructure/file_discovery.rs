@@ -45,12 +45,15 @@ pub fn check_cleanup_period() -> Option<RetentionWarning> {
     }
 }
 
+/// Where Claude Code keeps its transcripts, one directory per project.
+pub fn claude_projects_dir() -> Option<PathBuf> {
+    home::home_dir().map(|h| h.join(".claude").join("projects"))
+}
+
 impl FileDiscovery {
     pub fn find_jsonl_files_with_limit(limit: usize) -> Result<Vec<PathBuf>> {
-        let home =
-            home::home_dir().ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
-
-        let claude_projects = home.join(".claude/projects");
+        let claude_projects = claude_projects_dir()
+            .ok_or_else(|| anyhow::anyhow!("Could not find home directory"))?;
 
         // `**/*.jsonl` (globstar) reaches sessions nested under per-project
         // subdirs — Claude Code stores subagent transcripts at

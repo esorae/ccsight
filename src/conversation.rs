@@ -1,4 +1,6 @@
 use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use chrono::Local;
 
@@ -48,7 +50,7 @@ pub struct ConversationMessage {
     pub tokens: Option<(u64, u64)>,
     /// Each billed attempt as `(pricing key, usage)`, the returned one
     /// first, so a turn's cost keeps the 1h-vs-5m cache split.
-    pub billed: Vec<(String, crate::aggregator::stats::TokenStats)>,
+    pub billed: Vec<(String, crate::tokens::TokenStats)>,
 }
 
 impl ConversationMessage {
@@ -221,9 +223,9 @@ fn messages_from_entries(entries: Vec<LogEntry>) -> Vec<ConversationMessage> {
                 .map(|ts| ts.with_timezone(&Local).format("%H:%M:%S").to_string());
             let timestamp_utc = e.timestamp;
 
-            let billed = message.usage.as_ref().map_or_else(Vec::new, |u| {
+            let billed = {
                 let model = message.model.as_deref().unwrap_or_default();
-                crate::aggregator::billed_attempts(model, u, timestamp_utc)
+                crate::aggregator::billed_message_attempts(model, &message, timestamp_utc)
                     .into_iter()
                     .map(|(key, attempt)| {
                         let mut stats = crate::aggregator::TokenStats::default();
@@ -231,7 +233,7 @@ fn messages_from_entries(entries: Vec<LogEntry>) -> Vec<ConversationMessage> {
                         (key, stats)
                     })
                     .collect::<Vec<_>>()
-            });
+            };
             // Counted over the same attempts as the turn's cost.
             let tokens = message.usage.is_some().then(|| {
                 billed.iter().fold((0, 0), |(i, o), (_, t)| {
@@ -381,9 +383,142 @@ fn summarize_tool_input(name: &str, input: &serde_json::Value) -> String {
     }
 }
 
+type CachedMessages = Arc<Vec<ConversationMessage>>;
+
+/// Parsed-conversation cache keyed by (path, mtime): reopening the same
+/// unchanged session skips the full JSONL re-parse. The buffer is shared
+/// by `Arc`, so a cache hit is a refcount bump, not a deep copy.
+/// Module-global (like `CostCalculator::global()`) so no call site has to
+/// thread it through.
+static CONV_CACHE: OnceLock<Mutex<Vec<(PathBuf, u64, CachedMessages)>>> = OnceLock::new();
+
+const CONV_CACHE_CAP: usize = 8;
+
+fn conv_cache() -> &'static Mutex<Vec<(PathBuf, u64, CachedMessages)>> {
+    CONV_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn conv_cache_get(path: &std::path::Path, mtime: u64) -> Option<CachedMessages> {
+    let cache = conv_cache().lock().ok()?;
+    cache
+        .iter()
+        .find(|(p, m, _)| p == path && *m == mtime)
+        .map(|(_, _, msgs)| Arc::clone(msgs))
+}
+
+fn conv_cache_put(path: PathBuf, mtime: u64, messages: CachedMessages) {
+    let Ok(mut cache) = conv_cache().lock() else {
+        return;
+    };
+    cache.retain(|(p, _, _)| p != &path);
+    cache.push((path, mtime, messages));
+    if cache.len() > CONV_CACHE_CAP {
+        cache.remove(0);
+    }
+}
+
+/// `read` counts the bytes parsed so far, for the loading view.
+pub(crate) fn spawn_load_conversation(
+    file_path: &std::path::Path,
+    read: Arc<std::sync::atomic::AtomicU64>,
+) -> mpsc::Receiver<CachedMessages> {
+    let fp = file_path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    // mtime captured BEFORE the parse: a file that grows mid-parse lands in
+    // the cache under the old stamp, so the next open re-parses correctly.
+    let mtime = crate::infrastructure::get_file_modified_secs(&fp);
+    if mtime != 0
+        && let Some(hit) = conv_cache_get(&fp, mtime)
+    {
+        let _ = tx.send(hit);
+        return rx;
+    }
+    std::thread::spawn(move || {
+        let messages = Arc::new(
+            crate::conversation::load_conversation_tracked(&fp, &read).unwrap_or_default(),
+        );
+        if mtime != 0 {
+            conv_cache_put(fp, mtime, Arc::clone(&messages));
+        }
+        let _ = tx.send(messages);
+    });
+    rx
+}
+
+pub(crate) fn is_tool_only_message(msg: &ConversationMessage) -> bool {
+    !msg.blocks.is_empty()
+        && msg.blocks.iter().all(|b| {
+            matches!(
+                b,
+                ConversationBlock::ToolUse { .. } | ConversationBlock::ToolResult { .. }
+            )
+        })
+}
+
+pub(crate) fn is_thinking_only_message(msg: &ConversationMessage) -> bool {
+    !msg.blocks.is_empty()
+        && msg
+            .blocks
+            .iter()
+            .all(|b| matches!(b, ConversationBlock::Thinking(_)))
+}
+
+pub(crate) fn extract_message_text(msg: &ConversationMessage) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    for block in &msg.blocks {
+        match block {
+            ConversationBlock::Text(text) => {
+                parts.push(text.clone());
+            }
+            ConversationBlock::ToolUse {
+                name,
+                input_summary,
+                ..
+            } => {
+                parts.push(format!("[Tool: {name}] {input_summary}"));
+            }
+            ConversationBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let prefix = if *is_error { "[Error] " } else { "" };
+                parts.push(format!("{prefix}{content}"));
+            }
+            ConversationBlock::Thinking(text) => {
+                parts.push(format!("[Thinking] {text}"));
+            }
+        }
+    }
+
+    parts.join("\n\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conv_cache_hits_same_mtime_misses_on_change_and_evicts_at_cap() {
+        // Unique paths so the process-global cache can't collide with other
+        // tests that load conversations concurrently.
+        let base = std::env::temp_dir().join(format!("ccsight-convcache-{}", std::process::id()));
+        let p = |i: usize| base.join(format!("{i}.jsonl"));
+
+        conv_cache_put(p(0), 1, std::sync::Arc::new(Vec::new()));
+        assert!(
+            conv_cache_get(&p(0), 1).is_some(),
+            "same (path, mtime) hits"
+        );
+        assert!(conv_cache_get(&p(0), 2).is_none(), "mtime change misses");
+
+        for i in 1..=CONV_CACHE_CAP {
+            conv_cache_put(p(i), 1, std::sync::Arc::new(Vec::new()));
+        }
+        assert!(
+            conv_cache_get(&p(0), 1).is_none(),
+            "oldest entry falls out once the cap is exceeded"
+        );
+    }
 
     #[test]
     fn test_summarize_tool_input_read() {
@@ -906,5 +1041,118 @@ mod recap_tests {
             "a recap or injected note showed as a recent turn: {recent:?}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // message judgment function tests
+    #[test]
+    fn test_is_tool_only_message_true() {
+        let msg = ConversationMessage {
+            role: "assistant".to_string(),
+            blocks: vec![
+                ConversationBlock::ToolUse {
+                    id: String::new(),
+                    input: Vec::new(),
+                    name: "Read".to_string(),
+                    input_summary: "/path".to_string(),
+                },
+                ConversationBlock::ToolResult {
+                    tool_use_id: String::new(),
+                    content: "content".to_string(),
+                    is_error: false,
+                },
+            ],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert!(is_tool_only_message(&msg));
+    }
+
+    #[test]
+    fn test_is_tool_only_message_false() {
+        let msg = ConversationMessage {
+            role: "assistant".to_string(),
+            blocks: vec![
+                ConversationBlock::Text("Hello".to_string()),
+                ConversationBlock::ToolUse {
+                    id: String::new(),
+                    input: Vec::new(),
+                    name: "Read".to_string(),
+                    input_summary: "/path".to_string(),
+                },
+            ],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert!(!is_tool_only_message(&msg));
+    }
+
+    #[test]
+    fn test_is_thinking_only_message_true() {
+        let msg = ConversationMessage {
+            role: "assistant".to_string(),
+            blocks: vec![ConversationBlock::Thinking("thinking...".to_string())],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert!(is_thinking_only_message(&msg));
+    }
+
+    #[test]
+    fn test_extract_message_text_from_text_block() {
+        let msg = ConversationMessage {
+            role: "assistant".to_string(),
+            blocks: vec![ConversationBlock::Text("Hello world".to_string())],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert_eq!(extract_message_text(&msg), "Hello world");
+    }
+
+    #[test]
+    fn test_extract_message_text_from_tool_result() {
+        let msg = ConversationMessage {
+            role: "user".to_string(),
+            blocks: vec![ConversationBlock::ToolResult {
+                tool_use_id: String::new(),
+                content: "result content".to_string(),
+                is_error: false,
+            }],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert_eq!(extract_message_text(&msg), "result content");
+    }
+
+    #[test]
+    fn test_extract_message_text_error_result() {
+        let msg = ConversationMessage {
+            role: "user".to_string(),
+            blocks: vec![ConversationBlock::ToolResult {
+                tool_use_id: String::new(),
+                content: "error message".to_string(),
+                is_error: true,
+            }],
+            timestamp: None,
+            model: None,
+            tokens: None,
+            timestamp_utc: None,
+            billed: Vec::new(),
+        };
+        assert_eq!(extract_message_text(&msg), "[Error] error message");
     }
 }

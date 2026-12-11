@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 // Bump on changes to: parser output, aggregator field semantics
 // (`extract_project_name`, `extract_session_model`, `git_branch`, etc.).
-const CACHE_VERSION: u32 = 48;
+const CACHE_VERSION: u32 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheData {
@@ -22,7 +22,7 @@ pub struct CacheData {
     pub session_summaries: HashMap<String, String>,
 }
 
-pub type CachedTokenStats = crate::aggregator::TokenStats;
+pub type CachedTokenStats = crate::tokens::TokenStats;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachedDailyStats {
@@ -366,7 +366,7 @@ mod tests {
         assert!(Cache::empty_at(path.clone()).read_only().save().is_err());
         assert!(!path.exists(), "a read-only cache wrote its file");
     }
-    use crate::aggregator::TokenStats;
+    use crate::tokens::TokenStats;
 
     #[test]
     fn test_cached_token_stats_from_token_stats() {

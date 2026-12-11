@@ -7,8 +7,10 @@
 mod aggregator;
 mod cli;
 mod conversation;
+mod derived;
 mod handlers;
 mod infrastructure;
+mod language;
 mod mcp;
 mod search;
 mod search_history;
@@ -19,7 +21,9 @@ mod summary;
 #[cfg(test)]
 mod test_helpers;
 mod text;
+mod tokens;
 mod ui;
+mod view_model;
 mod wait_run;
 
 // `domain`, `parser`, `pins` live in the library crate; re-export so
@@ -31,22 +35,20 @@ pub use state::*;
 
 pub use conversation::{ConversationBlock, ConversationMessage};
 
-// Re-export pane helpers so callers (and existing fn-pointer dispatch in
-// `handlers::keyboard`) can keep using bare names.
-pub(crate) use handlers::mcp_popup::{adjust_mcp_scroll, collect_mcp_servers, mcp_tool_count};
-pub(crate) use handlers::pane::{
-    current_selected_session, extract_selected_text_from_buffer, get_conv_session_count,
-    get_conv_session_file, open_conversation_in_pane, preview_conversation_in_pane,
-};
 // `join_conversation_lines` is referenced from `main_tests.rs` only.
 #[cfg(test)]
 pub(crate) use handlers::pane::join_conversation_lines;
 
-pub(crate) const SUMMARY_MODEL: &str = "claude-haiku-5-5";
-
+use crate::handlers::dispatch::{
+    apply_text_input_side_effects, dispatch_key, paste_into_active_input,
+};
+use crate::handlers::pane::extract_selected_text_from_buffer;
+use crate::handlers::search::{build_search_filter_ctx, rerun_search, start_content_search};
+use crate::view_model::live::live_selectable_range;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,7 +57,7 @@ use clap::Parser;
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, MouseEventKind,
+        Event, KeyEventKind, MouseEventKind,
     },
     execute,
     terminal::{
@@ -68,74 +70,8 @@ use ratatui::DefaultTerminal;
 use crate::aggregator::{CostCalculator, DailyGroup, DailyGrouper};
 use crate::infrastructure::FileDiscovery;
 
-#[derive(Parser, Debug)]
-#[command(name = "ccsight")]
-#[command(author, version, about = "Claude Code session analytics TUI", long_about = None)]
-struct Args {
-    /// Load only the N most recently modified session files (0 = all)
-    #[arg(short, long, default_value = "0")]
-    limit: usize,
-
-    /// Clear the cache before loading
-    #[arg(long)]
-    clear_cache: bool,
-
-    /// Show daily cost summary and exit
-    #[arg(long)]
-    daily: bool,
-
-    /// Show weekly (ISO Mon-Sun) cost summary and exit
-    #[arg(long)]
-    weekly: bool,
-
-    /// Show monthly cost summary and exit
-    #[arg(long)]
-    monthly: bool,
-
-    /// With --daily / --weekly / --monthly: print JSON instead of a table
-    #[arg(long)]
-    json: bool,
-
-    /// Run as MCP server (stdio transport)
-    #[arg(long)]
-    mcp: bool,
-
-    /// Wait for ONE session (id or unique prefix) to need attention — awaiting
-    /// input, stalled, error, exited mid-task — or to end. Prints one
-    /// tab-separated line (state, session id, reason) and exits 0; an unknown
-    /// or ambiguous id exits 2 with candidates on stderr. Composable:
-    /// `ccsight --wait <id> && your-notifier`; conflicts with the report modes.
-    #[arg(long, value_name = "SESSION_ID", conflicts_with_all = ["daily", "weekly", "monthly", "json", "mcp"])]
-    wait: Option<String>,
-}
-
-pub fn cli_help_lines() -> Vec<(String, String)> {
-    use clap::CommandFactory;
-    let cmd = Args::command();
-    let mut lines = Vec::new();
-    for arg in cmd.get_arguments() {
-        if arg.get_id() == "help" || arg.get_id() == "version" {
-            continue;
-        }
-        let flag = if let Some(short) = arg.get_short() {
-            if let Some(long) = arg.get_long() {
-                format!("-{short}, --{long}")
-            } else {
-                format!("-{short}")
-            }
-        } else if let Some(long) = arg.get_long() {
-            format!("    --{long}")
-        } else {
-            continue;
-        };
-        let help = arg.get_help().map_or_else(String::new, ToString::to_string);
-        lines.push((flag, help));
-    }
-    lines
-}
-
 fn main() -> io::Result<()> {
-    let args = Args::parse();
+    let args = cli::Args::parse();
 
     // `--clear-cache` composes with mode flags (`--daily`, `--mcp`) and
     // falls through to the TUI if interactive; non-interactive `--clear-cache`
@@ -153,7 +89,7 @@ fn main() -> io::Result<()> {
             }
             _ => println!("No cache file found"),
         }
-        if infrastructure::SearchIndex::clear_index().is_ok() {
+        if derived::SearchIndex::clear_index().is_ok() {
             println!("Search index cleared");
         }
         if !args.daily
@@ -207,6 +143,8 @@ fn main() -> io::Result<()> {
         return wait_run::run_wait(prefix);
     }
 
+    let quit = quit_on_signals(QUIT_SIGNALS)?;
+
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
@@ -228,7 +166,7 @@ fn main() -> io::Result<()> {
     )?;
     let terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))?;
 
-    let result = run(terminal, args.limit);
+    let result = run(terminal, args.limit, &quit);
 
     disable_raw_mode()?;
     execute!(
@@ -238,6 +176,39 @@ fn main() -> io::Result<()> {
         DisableBracketedPaste
     )?;
     result
+}
+
+#[cfg(unix)]
+const QUIT_SIGNALS: &[i32] = &[
+    signal_hook::consts::SIGTERM,
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGINT,
+];
+#[cfg(not(unix))]
+const QUIT_SIGNALS: &[i32] = &[];
+
+/// A kill must still leave through the restore path: dying in raw mode
+/// hands the shell a terminal that echoes nothing. A second signal exits at
+/// once, so a loop that never checks the flag stays killable. SIGHUP exits
+/// on the first: the terminal is gone, so there is nothing to restore, and
+/// input polling on a closed tty spins without ever returning to the flag.
+#[cfg(unix)]
+fn quit_on_signals(signals: &[i32]) -> io::Result<Arc<AtomicBool>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    for &sig in signals {
+        let armed = if sig == signal_hook::consts::SIGHUP {
+            Arc::new(AtomicBool::new(true))
+        } else {
+            Arc::clone(&flag)
+        };
+        signal_hook::flag::register_conditional_shutdown(sig, 1, armed)?;
+        signal_hook::flag::register(sig, Arc::clone(&flag))?;
+    }
+    Ok(flag)
+}
+#[cfg(not(unix))]
+fn quit_on_signals(_signals: &[i32]) -> io::Result<Arc<AtomicBool>> {
+    Ok(Arc::new(AtomicBool::new(false)))
 }
 
 /// File paths of one day's user sessions, in the order `selected_session`
@@ -286,8 +257,16 @@ fn live_cache_tails(
 fn poll_live_sessions_task(state: &mut AppState) {
     if let Some(ref rx) = state.live_sessions_task {
         match rx.try_recv() {
-            Ok((mut active, mut paused, caches)) => {
+            Ok(crate::state::LivePoll {
+                mut active,
+                mut paused,
+                caches,
+                processes,
+                scanner,
+            }) => {
                 state.live_cache = caches;
+                state.live_processes = processes;
+                state.process_scanner = scanner;
                 // ccsight's own `claude -p` calls are not sessions to return to.
                 let generated: std::collections::HashSet<&std::path::Path> = state
                     .original_daily_groups
@@ -332,8 +311,8 @@ fn poll_live_sessions_task(state: &mut AppState) {
                 // The discovery thread sorts paused by jsonl_mtime, which
                 // clusters on bulk touches. Re-sort here, where the aggregation
                 // is available, by the real last-activity the age column shows.
-                crate::ui::sort_paused_by_recency(state);
-                crate::ui::sort_active_by_recency(state);
+                crate::view_model::live::sort_paused_by_recency(state);
+                crate::view_model::live::sort_active_by_recency(state);
                 if state
                     .last_input_at
                     .is_some_and(|t| t.elapsed() < crate::state::LIVE_ORDER_HOLD)
@@ -343,6 +322,7 @@ fn poll_live_sessions_task(state: &mut AppState) {
                     crate::state::hold_order(&mut state.live_paused, &prev_keys, id);
                 }
                 state.live_last_update = Some(std::time::Instant::now());
+                state.live_polled_at = state.live_last_update;
                 // Refresh the time-travel-hint flag once per poll (the poll
                 // thread just ran `save_if_changed`) instead of re-scanning
                 // the snapshot dir every render frame.
@@ -431,9 +411,13 @@ fn poll_index_build_task(state: &mut AppState) {
                 state.last_index_build = Some(std::time::Instant::now());
                 state.needs_draw = true;
                 // The popup promised content matches once the index lands;
-                // re-query so they appear without an edit to the query.
+                // re-query so they appear without an edit to the query. From
+                // the metadata rows: merging onto the last content hits would
+                // list each session twice.
                 if state.search_mode && !state.search_preview_mode {
-                    start_content_search(state);
+                    let selected_hit = selected_result_path(state);
+                    rerun_search(state, start_content_search);
+                    state.search_reselect = selected_hit;
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -461,7 +445,7 @@ fn ensure_session_recent_load(state: &mut AppState) {
     if !state.show_detail() {
         return;
     }
-    let Some(path) = crate::handlers::pane::detail_session_path(state) else {
+    let Some(path) = crate::view_model::session::detail_session_path(state) else {
         return;
     };
     if state.session_detail_recent_for.as_ref() == Some(&path) {
@@ -584,7 +568,7 @@ fn poll_data_reload_task(state: &mut AppState) {
                     if (state.search_mode || state.search_preview_mode)
                         && !state.search_input.text.is_empty()
                     {
-                        crate::rerun_search(state, start_content_search);
+                        crate::handlers::search::rerun_search(state, start_content_search);
                         if !reselect_result(state, selected_hit.as_deref()) {
                             state.search_reselect = selected_hit;
                         }
@@ -728,7 +712,7 @@ fn poll_updating_task(state: &mut AppState) {
                 // are mutually exclusive). Otherwise a toast, so the failure
                 // is still visible without stealing the user's context.
                 let report_error = |state: &mut AppState, msg: String| {
-                    if state.active_popup == crate::ActivePopup::None {
+                    if matches!(state.active_popup, crate::ActivePopup::None) {
                         state.active_popup = crate::ActivePopup::Summary { scroll: 0 };
                         state.summary_content = msg;
                     } else {
@@ -804,7 +788,7 @@ fn poll_pane_loads(state: &mut AppState) {
                                     .messages
                                     .iter()
                                     .rev()
-                                    .find(|m| !ui::is_thinking_only_message(m))
+                                    .find(|m| !crate::conversation::is_thinking_only_message(m))
                             {
                                 pane.focused_timestamp = msg.timestamp.clone();
                             }
@@ -859,7 +843,7 @@ fn poll_initial_load(state: &mut AppState, rx: &mpsc::Receiver<LoadResult>) {
 /// pending draw waits on input.
 const FRAME_BUDGET: Duration = Duration::from_millis(16);
 
-fn run(mut terminal: DefaultTerminal, limit: usize) -> io::Result<()> {
+fn run(mut terminal: DefaultTerminal, limit: usize, quit: &AtomicBool) -> io::Result<()> {
     thread::spawn(ui::warmup_syntax_highlighting);
     // Warm the user-language cache off the UI thread so the first summary doesn't
     // block on `defaults read NSGlobalDomain AppleLanguages` (macOS).
@@ -881,14 +865,13 @@ fn run(mut terminal: DefaultTerminal, limit: usize) -> io::Result<()> {
 
     let mut last_render = Instant::now();
     'main: loop {
+        if quit.load(Ordering::Relaxed) {
+            break 'main;
+        }
         if state.tab == Tab::Dashboard && !state.show_dashboard_detail() {
             let today = Local::now().date_naive();
-            if let Some(oldest) = state.daily_groups.iter().map(|g| g.date).min() {
-                let days_from_oldest = (today - oldest).num_days().max(0) as usize;
-                let max_scroll = days_from_oldest / 7;
-                state.dashboard_scroll[crate::DashPanel::Activity] =
-                    state.dashboard_scroll[crate::DashPanel::Activity].min(max_scroll);
-            }
+            let max = crate::view_model::dashboard::heatmap_max_weeks_back(&state, today);
+            state.activity_weeks_back = state.activity_weeks_back.min(max);
         }
 
         // Coalesce input floods: a trackpad scroll burst emits hundreds of
@@ -954,6 +937,7 @@ fn run(mut terminal: DefaultTerminal, limit: usize) -> io::Result<()> {
                 // `save_if_changed` below rewrites the latest snapshot.
                 let prior_alive = state.prior_run_alive.clone();
                 let prev_caches = state.live_cache.clone();
+                let scanner = state.process_scanner.take();
                 thread::spawn(move || {
                     let active = infrastructure::live_sessions::discover_live();
                     let active_ids: std::collections::HashSet<String> =
@@ -991,7 +975,19 @@ fn run(mut terminal: DefaultTerminal, limit: usize) -> io::Result<()> {
                     infrastructure::live_snapshots::LiveSnapshot::prune();
 
                     let caches = live_cache_tails(&active, &paused, prev_caches);
-                    let _ = tx.send((active, paused, caches));
+                    let mut scanner =
+                        scanner.or_else(infrastructure::processes::ProcessScanner::new);
+                    let processes = scanner.as_mut().map_or_else(Default::default, |s| {
+                        let keys = infrastructure::processes::live_keys(&active);
+                        infrastructure::processes::attribute(s.scan(), &keys)
+                    });
+                    let _ = tx.send(crate::state::LivePoll {
+                        active,
+                        paused,
+                        caches,
+                        processes,
+                        scanner,
+                    });
                 });
                 state.live_sessions_task = Some(rx);
             }
@@ -1277,199 +1273,6 @@ fn run(mut terminal: DefaultTerminal, limit: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// One key press, routed to whichever surface owns the keyboard. Returns
-/// `true` when it confirms quit. Clicking a footer hint arrives here too, so a
-/// hint does exactly what its key does.
-pub(crate) fn dispatch_key(state: &mut AppState, key: crossterm::event::KeyEvent) -> bool {
-    use crossterm::event::KeyModifiers;
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        if state.ctrl_c_pressed {
-            return true;
-        }
-        state.ctrl_c_pressed = true;
-        state.toast("Press again to quit".to_string());
-        state.needs_draw = true;
-        return false;
-    }
-    if key.code != KeyCode::Char('q') {
-        state.ctrl_c_pressed = false;
-    }
-
-    if state.show_help() {
-        handlers::keyboard::handle_help_key(state, key);
-    } else if state.show_project_detail() {
-        handlers::keyboard::handle_project_detail_key(state, key);
-    } else if state.show_filter_popup() {
-        handlers::keyboard::handle_filter_popup_key(state, key);
-    } else if state.show_title_edit() {
-        handlers::keyboard::handle_title_edit_key(state, key);
-    } else if state.show_project_popup() {
-        handlers::keyboard::handle_project_popup_key(state, key);
-    } else if state.show_summary() {
-        handlers::keyboard::handle_summary_popup_key(state, key);
-    } else if state.show_detail() {
-        // Detail popup wins over conv-view dispatch so its
-        // footer keys (r/R/s/S, ↑↓, i) reach the popup
-        // handler. Conv handler's Esc/Space duplicates live
-        // in handle_session_detail_key, so nothing is lost.
-        handlers::keyboard::handle_session_detail_key(state, key);
-    } else if state.show_conversation {
-        handlers::keyboard::handle_conversation_key(
-            state,
-            key,
-            preview_conversation_in_pane,
-            open_conversation_in_pane,
-            get_conv_session_file,
-            get_conv_session_count,
-        );
-    } else if state.search_mode {
-        handlers::keyboard::handle_search_mode_key(
-            state,
-            key,
-            start_content_search,
-            open_conversation_in_pane,
-        );
-    } else if state.show_dashboard_detail() {
-        handlers::keyboard::handle_dashboard_detail_key(state, key);
-    } else if state.show_insights_detail() {
-        handlers::keyboard::handle_insights_detail_key(state, key);
-    } else if state.show_day_activity() {
-        handlers::keyboard::handle_day_activity_key(state, key);
-    } else if handlers::keyboard::handle_default_key(state, key, preview_conversation_in_pane) {
-        return true;
-    }
-    false
-}
-
-/// Closes whichever popup overlay is currently showing. Adding a new
-/// `ActivePopup` variant requires the same guard in three mouse handlers
-/// (`handle_mouse_click` / `handle_double_click` / `handle_mouse_scroll`)
-/// — review side-by-side; mechanical lint is too noisy because some
-/// popups legitimately skip double-click or scroll.
-pub(crate) fn dismiss_overlay(state: &mut AppState) {
-    if state.show_help() {
-        state.active_popup = crate::ActivePopup::None;
-        return;
-    }
-    if state.show_project_detail() {
-        // Drilled into from the Projects-list DashboardDetail popup; closing
-        // returns there, not to the bare dashboard (two-level drill-back).
-        state.active_popup = crate::ActivePopup::DashboardDetail;
-        return;
-    }
-    if state.show_filter_popup() {
-        if state.filter_input_mode() {
-            state.set_filter_input_mode(false);
-            if let Some(input) = state.filter_input_mut() {
-                input.clear();
-            }
-            state.set_filter_input_error(false);
-        } else {
-            state.active_popup = crate::ActivePopup::None;
-        }
-        return;
-    }
-    if state.show_title_edit() {
-        if let crate::ActivePopup::TitleEdit { return_to, .. } = &state.active_popup {
-            state.active_popup = return_to.clone().restore();
-        }
-        return;
-    }
-    if state.show_project_popup() {
-        state.active_popup = crate::ActivePopup::None;
-        return;
-    }
-    if state.show_summary() {
-        state.clear_summary();
-        return;
-    }
-    if state.search_mode {
-        close_search(state);
-        return;
-    }
-    if state.show_detail() {
-        state.close_detail();
-        return;
-    }
-    if state.show_dashboard_detail() {
-        state.active_popup = crate::ActivePopup::None;
-        return;
-    }
-    if state.show_insights_detail() || state.show_day_activity() {
-        state.active_popup = crate::ActivePopup::None;
-        return;
-    }
-    if state.show_conversation {
-        // Same one-level-outward steps as the Esc key: an in-pane search bar
-        // first, then a search preview back to its results, then focus, then
-        // the view. Dismissing never removes a single pane — that is `X`.
-        let bar_pane = state.active_pane_index.unwrap_or(0);
-        if let Some(pane) = state.panes.get_mut(bar_pane)
-            && pane.search_mode
-        {
-            pane.search_mode = false;
-            return;
-        }
-        if state.search_preview_mode {
-            return_to_search(state);
-            return;
-        }
-        if state.active_pane_index.take().is_some() {
-            return;
-        }
-        close_conversation_view(state);
-        return;
-    }
-    if state.daily_breakdown_open {
-        state.daily_breakdown_open = false;
-        state.daily_breakdown_scroll = 0;
-    }
-}
-
-/// Leave the search popup, back to where `/` was pressed. The query text
-/// stays so the next `/` restores it; the result list is rebuilt on open.
-pub(crate) fn close_search(state: &mut AppState) {
-    state.search_mode = false;
-    state.search_select_all = false;
-    state.search_results.clear();
-    state.search_selected = 0;
-    state.search_task = None;
-    state.searching = false;
-    supersede_content_scan();
-    state.search_history.reset_cursor();
-    if let Some((tab, day, session, show_conv)) = state.search_saved_state.take() {
-        state.tab = tab;
-        state.selected_day = day;
-        state.selected_session = session;
-        state.show_conversation = show_conv;
-    }
-    state.search_preview_mode = false;
-}
-
-/// From a search hit's preview back to the result list. Panes are emptied,
-/// not removed, so the next preview reuses their slots.
-pub(crate) fn return_to_search(state: &mut AppState) {
-    state.show_conversation = false;
-    if state.conv_list_mode == ConvListMode::Live {
-        state.selected_session = 0;
-    }
-    for pane in &mut state.panes {
-        pane.clear();
-    }
-    state.active_pane_index = None;
-    if let Some((tab, day, session, _)) = &state.search_saved_state {
-        state.tab = *tab;
-        state.selected_day = *day;
-        state.selected_session = *session;
-    }
-    state.search_mode = true;
-    state.search_preview_mode = false;
-    // A list emptied while previewing comes back with its query, not blank.
-    if state.search_results.is_empty() && !state.search_input.text.is_empty() {
-        rerun_search(state, start_content_search);
-    }
-}
-
 /// The session file of the search result under the cursor.
 fn selected_result_path(state: &AppState) -> Option<std::path::PathBuf> {
     let r = state.search_results.get(state.search_selected)?;
@@ -1495,114 +1298,6 @@ fn reselect_result(state: &mut AppState, path: Option<&std::path::Path>) -> bool
     };
     state.search_selected = i;
     true
-}
-
-/// Close the whole conversation view. A search preview ends with it, so a
-/// later `/` does not return to a stale saved position.
-pub(crate) fn close_conversation_view(state: &mut AppState) {
-    state.show_conversation = false;
-    // The Live list's row index means nothing in the Day list reopened next.
-    if state.conv_list_mode == ConvListMode::Live {
-        state.selected_session = 0;
-    }
-    state.panes.clear();
-    state.active_pane_index = None;
-    state.conv_list_mode = ConvListMode::Day;
-    state.search_preview_mode = false;
-    state.search_saved_state = None;
-}
-
-pub(crate) fn has_blocking_popup(state: &AppState) -> bool {
-    use crate::ActivePopup::{
-        DashboardDetail, DayActivity, Detail, FilterPopup, Help, InsightsDetail, None,
-        ProjectDetail, ProjectPopup, Summary, TitleEdit,
-    };
-    // Exhaustive so a new ActivePopup variant forces a blocking/non-blocking
-    // decision here. FilterPopup / ProjectPopup are non-blocking (clicks fall
-    // through to the underlying tab); the detail/help overlays and the modal
-    // title editor block.
-    match &state.active_popup {
-        Help { .. }
-        | ProjectDetail { .. }
-        | Summary { .. }
-        | Detail { .. }
-        | DashboardDetail
-        | InsightsDetail { .. }
-        | DayActivity { .. }
-        | TitleEdit { .. } => true,
-        None | FilterPopup { .. } | ProjectPopup { .. } => false,
-    }
-}
-
-/// Total visible row count in the Live tab. Today view = active + paused;
-/// past-day view = the loaded daily snapshot's rows.
-pub(crate) fn live_visible_count(state: &AppState) -> usize {
-    if state.live_view_snapshot_offset == 0 {
-        state.live_active.len() + state.live_paused.len()
-    } else {
-        state.live_past_sessions.len()
-    }
-}
-
-/// `[lo, hi)` range of `live_selected` values reachable in the current view.
-/// Full-screen pane modes confine the cursor to the visible list. The flat
-/// index is `0..active` for active rows, `active..active+paused` for paused, so
-/// the cursor-follow scroll (`live_selected < active_count`) keeps working
-/// unchanged. Past view is a single list independent of the pane mode.
-pub(crate) fn live_selectable_range(state: &AppState) -> (usize, usize) {
-    if state.live_view_snapshot_offset > 0 {
-        return (0, state.live_past_sessions.len());
-    }
-    let active = state.live_active.len();
-    let paused = state.live_paused.len();
-    match state.live_pane_mode {
-        LivePaneMode::Split => (0, active + paused),
-        LivePaneMode::ActiveOnly => (0, active),
-        LivePaneMode::PausedOnly => (active, active + paused),
-    }
-}
-
-/// One row up / down, kept inside `live_selectable_range` so a single-pane
-/// mode never lands the cursor on a row it hides.
-pub(crate) fn step_live_selection(state: &mut AppState, up: bool) {
-    let (lo, hi) = live_selectable_range(state);
-    if up {
-        state.live_selected = state.live_selected.saturating_sub(1).max(lo);
-    } else if state.live_selected + 1 < hi {
-        state.live_selected += 1;
-    }
-}
-
-/// Resolve the currently-selected Live session. Today view = active first,
-/// then paused; past-day view = single list from the loaded daily snapshot.
-pub(crate) fn live_selected_session(
-    state: &AppState,
-) -> Option<&infrastructure::live_sessions::LiveSession> {
-    live_row(state, state.live_selected)
-}
-
-/// Row `idx` of the Live view on screen — the past snapshot's rows when one is
-/// shown. The Live tab and the conversation view's Live list share this index.
-pub(crate) fn live_row(
-    state: &AppState,
-    idx: usize,
-) -> Option<&infrastructure::live_sessions::LiveSession> {
-    if state.live_view_snapshot_offset > 0 {
-        return state.live_past_sessions.get(idx);
-    }
-    if idx < state.live_active.len() {
-        state.live_active.get(idx)
-    } else {
-        state.live_paused.get(idx - state.live_active.len())
-    }
-}
-
-pub(crate) fn dashboard_max_items(state: &AppState) -> usize {
-    crate::ui::dashboard::panel_item_count(
-        state,
-        state.dashboard_panel,
-        chrono::Local::now().date_naive(),
-    )
 }
 
 fn load_data(limit: usize) -> anyhow::Result<LoadedData> {
@@ -1638,236 +1333,6 @@ fn load_data_with(limit: usize, cache: crate::infrastructure::Cache) -> anyhow::
     })
 }
 
-/// Route a paste to whichever field has focus, applying its char policy —
-/// one decision shared with the typing path, so a new field can't accept
-/// paste that typing would reject. A "selected" restored query is replaced
-/// by the paste, exactly like the first typed char.
-pub(crate) fn paste_into_active_input(
-    state: &mut AppState,
-    text: &str,
-) -> Option<crate::InputKind> {
-    let kind = state.active_text_input().map(|(_, kind)| kind)?;
-    match kind {
-        crate::InputKind::Search if state.search_select_all => {
-            state.search_select_all = false;
-            state.search_input.set(String::new());
-        }
-        crate::InputKind::PaneSearch => {
-            if let Some(pane) = state.active_pane_mut()
-                && pane.search_select_all
-            {
-                pane.search_select_all = false;
-                pane.search_input.set(String::new());
-            }
-        }
-        _ => {}
-    }
-    let (input, kind) = state.active_text_input()?;
-    for c in text.chars() {
-        if let Some(c) = kind.sanitize_input_char(c) {
-            input.insert_char(c);
-        }
-    }
-    Some(kind)
-}
-
-/// Refresh derived state after text lands in an input field, once per paste
-/// (the typing path runs these per keystroke). Outside `AppState` because it
-/// drives main-crate helpers (`start_content_search`, pane match recompute).
-pub(crate) fn apply_text_input_side_effects(state: &mut AppState, kind: crate::InputKind) {
-    match kind {
-        crate::InputKind::Title => {}
-        crate::InputKind::Search => {
-            crate::rerun_search(state, start_content_search);
-        }
-        crate::InputKind::Filter => state.set_filter_input_error(false),
-        crate::InputKind::PaneSearch => {
-            if let Some(pane) = state.active_pane_mut() {
-                ui::on_pane_search_edit(pane);
-            }
-        }
-    }
-}
-
-/// Snapshot the path sets a search-filter run needs from live/paused
-/// session lists. Called per keystroke (cheap — these lists hold ~tens of
-/// entries) so `filter:live` always reflects the latest poll.
-pub(crate) fn build_search_filter_ctx(state: &AppState) -> SearchFilterCtxOwned {
-    let today = chrono::Local::now().date_naive();
-    let mut live = std::collections::HashSet::new();
-    let mut busy = std::collections::HashSet::new();
-    let mut paused = std::collections::HashSet::new();
-    for s in &state.live_active {
-        if let Some(p) = &s.jsonl_path {
-            live.insert(p.clone());
-            if s.status.as_deref() == Some("busy") {
-                busy.insert(p.clone());
-            }
-        }
-    }
-    for s in &state.live_paused {
-        if let Some(p) = &s.jsonl_path {
-            paused.insert(p.clone());
-        }
-    }
-    SearchFilterCtxOwned {
-        today,
-        live,
-        busy,
-        paused,
-    }
-}
-
-pub(crate) struct SearchFilterCtxOwned {
-    today: chrono::NaiveDate,
-    live: std::collections::HashSet<PathBuf>,
-    busy: std::collections::HashSet<PathBuf>,
-    paused: std::collections::HashSet<PathBuf>,
-}
-
-impl SearchFilterCtxOwned {
-    pub(crate) fn as_ref(&self) -> search::SearchFiltersContext<'_> {
-        search::SearchFiltersContext {
-            today: self.today,
-            live_paths: &self.live,
-            busy_paths: &self.busy,
-            paused_paths: &self.paused,
-        }
-    }
-}
-
-/// Bumped whenever a search starts or ends, so a file scan left behind by a
-/// newer keystroke, the index path, or Esc stops at its next file instead of
-/// reading every transcript to completion.
-static CONTENT_SCAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn supersede_content_scan() -> u64 {
-    CONTENT_SCAN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
-}
-
-/// Re-run the open query: metadata hits now, content hits via
-/// `start_content` (a parameter so key-handler tests can stub it).
-pub(crate) fn rerun_search(state: &mut AppState, start_content: fn(&mut AppState)) {
-    let ctx_owned = build_search_filter_ctx(state);
-    state.search_results = search::perform_search(
-        &state.daily_groups,
-        &state.search_input.text,
-        &ctx_owned.as_ref(),
-    );
-    state.search_selected = 0;
-    state.search_reselect = None;
-    start_content(state);
-}
-
-/// Days a content match's message must fall in: the view's period filter
-/// narrowed by the query's own `filter:` period.
-fn message_date_bounds(state: &AppState) -> (Option<NaiveDate>, Option<NaiveDate>) {
-    let (filters, _) = crate::search::parse_search_query(&state.search_input.text);
-    let today = chrono::Local::now().date_naive();
-    crate::search::intersect_bounds(
-        state.period_filter.date_range(),
-        crate::search::period_bounds(filters.period, today),
-    )
-}
-
-pub(crate) fn start_content_search(state: &mut AppState) {
-    state.search_task = None;
-    state.searching = false;
-    let generation = supersede_content_scan();
-
-    // The tantivy index only knows about message content — filter tokens
-    // (`filter:live`, `project:X` etc.) would be matched as literal text
-    // and yield zero hits. Strip them out before issuing the search; the
-    // filter step is applied to the returned results downstream.
-    let (_, free_text) = crate::search::parse_search_query(&state.search_input.text);
-    if free_text.len() < 2 {
-        return;
-    }
-
-    let query = free_text;
-    // Stash the FULL raw input as the task key so the receive path can
-    // detect stale results by comparing against the current input
-    // (which the user may have edited further while the worker ran).
-    let task_key = state.search_input.text.clone();
-
-    if let Some(ref index) = state.search_index {
-        // Off-UI-thread to keep typing responsive. Receiver path remaps
-        // session_path → current daily_groups (`poll_search_task`).
-        let index = std::sync::Arc::clone(index);
-        let (from, to) = message_date_bounds(state);
-        let (tx, rx) = mpsc::channel();
-        state.searching = true;
-        state.search_task = Some((rx, task_key.clone()));
-        std::thread::spawn(move || {
-            // The TUI's project / pin / `project:` / `filter:live` filters all
-            // run on the results, so fetch past what one screen shows.
-            let results =
-                index.search_between(&query, crate::search::FILTERED_INDEX_FETCH, 50, from, to);
-            let _ = tx.send(results);
-        });
-        return;
-    }
-
-    let groups_data: Vec<(usize, Vec<(usize, PathBuf)>)> = state
-        .daily_groups
-        .iter()
-        .enumerate()
-        .map(|(day_idx, group)| {
-            let sessions: Vec<_> = group
-                .sessions
-                .iter()
-                .filter(|s| !s.is_subagent)
-                .enumerate()
-                .map(|(session_idx, s)| (session_idx, s.file_path.clone()))
-                .collect();
-            (day_idx, sessions)
-        })
-        .collect();
-
-    let (tx, rx) = mpsc::channel();
-    state.searching = true;
-    // The full input, as on the index path: the receiver compares against it,
-    // so a filter-stripped key would drop every result of a filtered query.
-    state.search_task = Some((rx, task_key));
-
-    std::thread::spawn(move || {
-        let mut results = Vec::new();
-        let mut searched = 0;
-        let max_files = 100;
-
-        for (day_idx, sessions) in &groups_data {
-            for (session_idx, file_path) in sessions {
-                // A keystroke starts a newer scan; this one's result would be
-                // discarded, and each scan reads whole transcripts.
-                if searched >= max_files
-                    || CONTENT_SCAN_GENERATION.load(std::sync::atomic::Ordering::Acquire)
-                        != generation
-                {
-                    break;
-                }
-                if let Some(snippet) = search::search_session_content(file_path, &query) {
-                    results.push(search::SearchResult {
-                        day_idx: *day_idx,
-                        session_idx: *session_idx,
-                        snippet: Some(snippet),
-                        match_type: search::SearchMatchType::Content,
-                        // Indices computed against current daily_groups,
-                        // remap-on-filter not needed.
-                        session_path: None,
-                        message_date: None,
-                    });
-                }
-                searched += 1;
-            }
-            if searched >= max_files {
-                break;
-            }
-        }
-
-        let _ = tx.send(results);
-    });
-}
-
 fn start_index_build(state: &mut AppState) {
     use std::sync::Arc;
 
@@ -1894,14 +1359,20 @@ fn start_index_build(state: &mut AppState) {
     let (tx, rx) = mpsc::channel();
     state.index_build_task = Some(rx);
 
+    // Same cadence as the index, on its own thread: a first-run mirror parses
+    // every transcript and must not hold the index back.
+    let mirror_groups = groups.clone();
+    std::thread::spawn(move || {
+        derived::message_export::sync_default(&mirror_groups);
+    });
     std::thread::spawn(move || {
         // First-run builds hand out an early head-chunk snapshot so search
         // works while the tail indexes; the final send replaces it.
         let early_tx = tx.clone();
-        let early = move |idx: infrastructure::SearchIndex| {
+        let early = move |idx: derived::SearchIndex| {
             let _ = early_tx.send(Arc::new(idx));
         };
-        match infrastructure::SearchIndex::update_or_build_with_early(&groups, &early) {
+        match derived::SearchIndex::update_or_build_with_early(&groups, &early) {
             Ok(index) => {
                 let _ = tx.send(Arc::new(index));
             }
@@ -1910,7 +1381,7 @@ fn start_index_build(state: &mut AppState) {
             // hits are remapped by path, so its staleness only misses the
             // newest messages. Without this, search falls to a file scan.
             Err(_) => {
-                if let Some((index, _)) = infrastructure::SearchIndex::open_for_read(&groups) {
+                if let Some((index, _)) = derived::SearchIndex::open_for_read(&groups) {
                     let _ = tx.send(Arc::new(index));
                 }
             }

@@ -453,6 +453,82 @@ pub fn perform_search(
     results
 }
 
+/// The words a content query asks for, checked against a hit's own text: the
+/// n-gram index only proves that every fragment occurs somewhere in it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LiteralQuery {
+    required: Vec<String>,
+    optional: Vec<String>,
+    excluded: Vec<String>,
+}
+
+impl LiteralQuery {
+    /// `None` for syntax this check does not model (fields, groups, boolean
+    /// keywords): the index's answer then stands unchecked.
+    pub fn parse(query: &str) -> Option<Self> {
+        if query.contains(['(', ')', ':']) {
+            return None;
+        }
+        let mut q = Self::default();
+        let mut chars = query.chars().peekable();
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            let Some(&first) = chars.peek() else {
+                break;
+            };
+            let sign = matches!(first, '+' | '-').then(|| chars.next()).flatten();
+            let raw: String = if chars.next_if_eq(&'"').is_some() {
+                chars.by_ref().take_while(|&c| c != '"').collect()
+            } else {
+                chars.by_ref().take_while(|c| !c.is_whitespace()).collect()
+            };
+            if sign.is_none() && matches!(raw.as_str(), "AND" | "OR" | "NOT") {
+                return None;
+            }
+            let term = raw.trim().to_lowercase();
+            if term.is_empty() {
+                continue;
+            }
+            match sign {
+                Some('+') => q.required.push(term),
+                Some(_) => q.excluded.push(term),
+                None => q.optional.push(term),
+            }
+        }
+        Some(q)
+    }
+
+    /// Optional terms only score once a term is required, as in the index.
+    pub fn matches(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        let has = |t: &String| text.contains(t.as_str());
+        self.required.iter().all(has)
+            && !self.excluded.iter().any(has)
+            && (!self.required.is_empty()
+                || self.optional.is_empty()
+                || self.optional.iter().any(has))
+    }
+
+    /// The first word or phrase the query wants found, without its operator.
+    pub fn first_positive(&self) -> Option<&str> {
+        self.required
+            .first()
+            .or_else(|| self.optional.first())
+            .map(String::as_str)
+    }
+}
+
+/// What a popup query seeds the in-pane search with: the pane matches one
+/// literal string, so the first word or phrase the query wants found, with
+/// filter tokens and operators left out.
+pub fn pane_seed(query: &str) -> String {
+    let (_, free_text) = parse_search_query(query);
+    match LiteralQuery::parse(&free_text) {
+        Some(q) => q.first_positive().unwrap_or_default().to_string(),
+        None => free_text,
+    }
+}
+
 pub fn extract_snippet(text: &str, query: &str, max_len: usize) -> String {
     if query.is_empty() {
         return text.chars().take(max_len).collect();
@@ -1163,5 +1239,57 @@ mod tests {
         // A message day outside the range falls back to the newest in range.
         assert_eq!(hit_position(&days, |d| d >= 7, |d| d == 3), Some((7, 2)));
         assert_eq!(hit_position(&days, |_| true, |_| false), Some((0, 4)));
+    }
+
+    #[test]
+    fn a_literal_query_reads_required_optional_excluded_and_phrases() {
+        let q = LiteralQuery::parse(r#"+Needle -hay "red apple" fig"#).unwrap();
+        assert!(q.matches("a NEEDLE near a red apple"));
+        assert!(
+            q.matches("needle alone"),
+            "optional terms only score once one is required"
+        );
+        assert!(
+            !q.matches("needle in the hay"),
+            "an excluded word drops the hit"
+        );
+        assert!(
+            !q.matches("red apple, fig"),
+            "a required word must be present"
+        );
+        assert_eq!(q.first_positive(), Some("needle"));
+
+        let any = LiteralQuery::parse("fig plum").unwrap();
+        assert!(any.matches("a plum"));
+        assert!(!any.matches("pl um fi g"), "fragments are not the word");
+        assert_eq!(any.first_positive(), Some("fig"));
+
+        let phrase = LiteralQuery::parse(r#""red apple""#).unwrap();
+        assert!(phrase.matches("A Red Apple"));
+        assert!(!phrase.matches("apple is red"));
+
+        for unmodelled in ["text:needle", "(a b)", "a AND b", "a OR b", "NOT a"] {
+            assert_eq!(LiteralQuery::parse(unmodelled), None, "{unmodelled}");
+        }
+        assert_eq!(
+            LiteralQuery::parse("  ").map(|q| q.matches("x")),
+            Some(true)
+        );
+    }
+
+    // The pane matches one literal string, so it is seeded with the first
+    // word or phrase the popup query asks for, without operators or filters.
+    #[test]
+    fn the_pane_is_seeded_with_the_first_wanted_word() {
+        assert_eq!(pane_seed("+alpha +beta"), "alpha");
+        assert_eq!(pane_seed(r#"-noise "red apple" fig"#), "red apple");
+        assert_eq!(pane_seed("project:x needle"), "needle");
+        assert_eq!(pane_seed("plain words"), "plain");
+        assert_eq!(pane_seed("-only"), "");
+        assert_eq!(
+            pane_seed("a AND b"),
+            "a AND b",
+            "unmodelled syntax passes through"
+        );
     }
 }

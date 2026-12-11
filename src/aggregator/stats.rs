@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::domain::Usage;
+use crate::tokens::TokenStats;
 
 /// Slash-command name from a "command invocation" user message. Accepts
 /// only messages with exactly one `<command-name>` tag AND body < 500
@@ -195,86 +195,6 @@ pub struct ProjectStats {
     pub work_tokens: u64,
 }
 
-/// Speeds with a rate; any other marks its aggregate's cost unknown.
-const RATED_SPEEDS: &[&str] = &["standard", "fast"];
-
-pub(crate) fn is_unrated_speed(speed: Option<&str>) -> bool {
-    speed.is_some_and(|s| !RATED_SPEEDS.contains(&s))
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TokenStats {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// Sum of 5m + 1h cache writes. Kept as a single field so existing UI /
-    /// MCP / aggregation code that reads "cache creation tokens" stays
-    /// correct. Cost math uses the per-TTL split below.
-    pub cache_creation_tokens: u64,
-    pub cache_read_tokens: u64,
-    /// 5-minute TTL portion of `cache_creation_tokens`. Billed at 1.25x
-    /// base input. Default 0 lets old cache files deserialize cleanly.
-    #[serde(default)]
-    pub cache_creation_5m_tokens: u64,
-    /// 1-hour TTL portion of `cache_creation_tokens`. Billed at 2x base
-    /// input. Claude subscription users (Pro/Max/Team) get this TTL by
-    /// default, so on real data this is typically the larger half.
-    #[serde(default)]
-    pub cache_creation_1h_tokens: u64,
-
-    /// Sticky across the fold: one flagged message makes the whole
-    /// aggregate's cost unknown.
-    #[serde(default)]
-    pub non_standard_speed: bool,
-}
-
-impl TokenStats {
-    pub fn work_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens
-    }
-
-    pub fn all_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
-    }
-
-    /// Share of input served from cache, the one definition every surface
-    /// shows: reads over all input — reads, writes and uncached alike, as
-    /// Claude Code's own prompt-cache hit ratio counts it. `None` with no input.
-    pub fn cache_hit_pct(&self) -> Option<f64> {
-        let input = self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens;
-        (input > 0).then(|| self.cache_read_tokens as f64 / input as f64 * 100.0)
-    }
-
-    pub fn add(&mut self, usage: &Usage) {
-        self.non_standard_speed |= is_unrated_speed(usage.speed.as_deref());
-        self.input_tokens += usage.input_tokens;
-        self.output_tokens += usage.output_tokens;
-        self.cache_creation_tokens += usage.cache_creation_input_tokens;
-        self.cache_read_tokens += usage.cache_read_input_tokens;
-        if let Some(ref cc) = usage.cache_creation {
-            self.cache_creation_5m_tokens += cc.ephemeral_5m_input_tokens;
-            self.cache_creation_1h_tokens += cc.ephemeral_1h_input_tokens;
-        } else {
-            // JSONL without the structured `cache_creation` breakdown:
-            // treat the flat aggregate as 5m TTL (the Anthropic API
-            // default). Build flag, not a time question.
-            self.cache_creation_5m_tokens += usage.cache_creation_input_tokens;
-        }
-    }
-
-    /// Fold another already-aggregated `TokenStats` into this one. The single
-    /// home for combining two token counts — a new token field is added here
-    /// only, instead of in every per-field fold site.
-    pub fn merge(&mut self, other: &TokenStats) {
-        self.non_standard_speed |= other.non_standard_speed;
-        self.input_tokens += other.input_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cache_creation_tokens += other.cache_creation_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.cache_creation_5m_tokens += other.cache_creation_5m_tokens;
-        self.cache_creation_1h_tokens += other.cache_creation_1h_tokens;
-    }
-}
-
 /// The transcript's `sessionId`, off the first entry that carries one — a
 /// subagent's parent link is derived from it.
 pub(crate) fn session_id_of(entries: &[crate::domain::LogEntry]) -> Option<String> {
@@ -292,7 +212,12 @@ pub(crate) fn is_human_prompt(entry: &crate::domain::LogEntry) -> bool {
 /// The typed text of a human prompt, cleaned for display; `None` for every
 /// entry [`is_human_prompt`] rejects.
 pub(crate) fn human_prompt_text(entry: &crate::domain::LogEntry) -> Option<String> {
-    if entry.is_compact_summary || entry.is_meta {
+    // Only a `user` entry is something typed: other entry kinds can carry a
+    // user-role message, such as a recorded API request.
+    if entry.entry_type != crate::domain::EntryType::User
+        || entry.is_compact_summary
+        || entry.is_meta
+    {
         return None;
     }
     let message = entry.message.as_ref()?;
@@ -384,59 +309,6 @@ mod tests {
     }
 
     #[test]
-    fn test_token_stats_add_from_usage() {
-        let mut stats = TokenStats::default();
-        let usage = Usage {
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_creation_input_tokens: 20,
-            cache_read_input_tokens: 30,
-            service_tier: None,
-            cache_creation: None,
-            speed: None,
-            iterations: Vec::new(),
-        };
-        stats.add(&usage);
-
-        assert_eq!(stats.input_tokens, 100);
-        assert_eq!(stats.output_tokens, 50);
-        assert_eq!(stats.cache_creation_tokens, 20);
-        assert_eq!(stats.cache_read_tokens, 30);
-        assert_eq!(stats.all_tokens(), 200);
-    }
-
-    #[test]
-    fn test_token_stats_add_accumulates() {
-        let mut stats = TokenStats::default();
-        let usage1 = Usage {
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_creation_input_tokens: 20,
-            cache_read_input_tokens: 30,
-            service_tier: None,
-            cache_creation: None,
-            speed: None,
-            iterations: Vec::new(),
-        };
-        let usage2 = Usage {
-            input_tokens: 200,
-            output_tokens: 100,
-            cache_creation_input_tokens: 40,
-            cache_read_input_tokens: 60,
-            service_tier: None,
-            cache_creation: None,
-            speed: None,
-            iterations: Vec::new(),
-        };
-        stats.add(&usage1);
-        stats.add(&usage2);
-
-        assert_eq!(stats.all_tokens(), 600);
-    }
-
-    // ─── Adoption / tool_sessions counters ───────────────────────────────────
-
-    #[test]
     fn only_typed_user_entries_count_as_prompts() {
         let entry = |json: &str| serde_json::from_str::<crate::domain::LogEntry>(json).unwrap();
         assert!(is_human_prompt(&entry(
@@ -458,6 +330,10 @@ mod tests {
             (
                 r#"{"type":"assistant","message":{"role":"assistant","content":"hi"}}"#,
                 "an assistant reply",
+            ),
+            (
+                r#"{"type":"api-request-blob","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"},{"type":"text","text":"Tool loaded."}]}}"#,
+                "a recorded API request",
             ),
         ] {
             assert!(!is_human_prompt(&entry(json)), "{why} counted as a prompt");

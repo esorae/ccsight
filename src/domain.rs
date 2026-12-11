@@ -295,6 +295,28 @@ pub struct Message {
 
     #[serde(default)]
     pub id: Option<String>,
+
+    /// Read leniently, as `usage.iterations` is: a refusal decides whether
+    /// the reply bills, and a malformed value must not drop the entry.
+    #[serde(default, deserialize_with = "lenient_text")]
+    pub stop_reason: Option<String>,
+
+    #[serde(default, deserialize_with = "lenient_stop_details")]
+    pub stop_details: StopDetails,
+}
+
+/// The part of `stop_details` billing reads: a refusal's policy category.
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct StopDetails {
+    pub category: Option<String>,
+}
+
+fn lenient_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    <lenient::Text as Deserialize>::deserialize(d).map(|t| t.0)
+}
+
+fn lenient_stop_details<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StopDetails, D::Error> {
+    <lenient::Details as Deserialize>::deserialize(d).map(|t| t.0)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
@@ -474,7 +496,7 @@ fn lenient_iterations<'de, D: serde::Deserializer<'de>>(
 /// Visitors that accept any JSON value, read it to its end, and keep only
 /// what has the expected type.
 mod lenient {
-    use super::{CacheCreationBreakdown, UsageIteration};
+    use super::{CacheCreationBreakdown, StopDetails, UsageIteration};
     use serde::Deserialize;
     use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -596,6 +618,24 @@ mod lenient {
         fn visit_map<A: MapAccess<'de>>(self, m: A) -> Result<Text, A::Error> {
             skip_map(m).map(|()| Text(None))
         }
+    });
+
+    lenient_type!(Details(StopDetails), "any value", {
+        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Details, A::Error> {
+            let mut details = StopDetails::default();
+            while let Some(key) = m.next_key::<Text>()? {
+                if key.0.as_deref() == Some("category") {
+                    details.category = m.next_value::<Text>()?.0;
+                } else {
+                    m.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(Details(details))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<Details, A::Error> {
+            skip_seq(s).map(|()| Details(StopDetails::default()))
+        }
+        default_scalars!(Details);
     });
 
     lenient_type!(Breakdown(Option<CacheCreationBreakdown>), "any value", {

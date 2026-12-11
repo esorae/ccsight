@@ -211,8 +211,18 @@ impl JsonlParser {
         Some(entry)
     }
 
+    /// The key one response bills under. Without a request id a real
+    /// message id (`msg_`) still names one response, which older logs split
+    /// into a line per content block, each repeating the whole usage.
     pub fn entry_hash(entry: &LogEntry) -> Option<String> {
-        Self::create_dedup_hash(entry)
+        if let Some(hash) = Self::create_dedup_hash(entry) {
+            return Some(hash);
+        }
+        let message_id = entry.message.as_ref()?.id.as_deref()?;
+        let session_id = entry.session_id.as_deref()?;
+        message_id
+            .starts_with("msg_")
+            .then(|| format!("{message_id}:session:{session_id}"))
     }
 
     fn create_dedup_hash(entry: &LogEntry) -> Option<String> {
@@ -220,6 +230,16 @@ impl JsonlParser {
         let message_id = entry.message.as_ref()?.id.as_ref()?;
         Some(format!("{message_id}:{request_id}"))
     }
+}
+
+fn usage_counts(entry: &LogEntry) -> Counts {
+    let u = entry.message.as_ref()?.usage.as_ref()?;
+    Some((
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_creation_input_tokens,
+        u.cache_read_input_tokens,
+    ))
 }
 
 /// Adds each read's byte count to `read`; a pass-through when `None`.
@@ -243,9 +263,18 @@ impl<R: Read> Read for CountingReader<'_, R> {
 /// returns `false` once the cap has stopped the walk.
 struct Fold {
     entries: Vec<LogEntry>,
-    hash_to_index: HashMap<String, usize>,
+    hash_to_index: HashMap<String, Seen>,
     limit: usize,
     truncated: bool,
+}
+
+type Counts = Option<(u64, u64, u64, u64)>;
+
+/// Where a hash's entry sits, and when each distinct usage it carried was
+/// first logged.
+struct Seen {
+    index: usize,
+    first: Vec<(Counts, Option<chrono::DateTime<chrono::Utc>>)>,
 }
 
 impl Fold {
@@ -269,10 +298,27 @@ impl Fold {
             return true;
         };
         if let Some(hash) = JsonlParser::create_dedup_hash(&entry) {
-            if let Some(&existing_idx) = self.hash_to_index.get(&hash) {
-                self.entries[existing_idx] = entry;
+            let counts = usage_counts(&entry);
+            if let Some(seen) = self.hash_to_index.get_mut(&hash) {
+                // A replay re-stamps a response with the time of the replay,
+                // so the first line with the kept counts dates it; a streamed
+                // line before that holds partial counts.
+                let mut entry = entry;
+                match seen.first.iter_mut().find(|(c, _)| *c == counts) {
+                    Some((_, first)) => {
+                        *first = match (*first, entry.timestamp) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        entry.timestamp = *first;
+                    }
+                    None => seen.first.push((counts, entry.timestamp)),
+                }
+                self.entries[seen.index] = entry;
             } else {
-                self.hash_to_index.insert(hash, self.entries.len());
+                let first = vec![(counts, entry.timestamp)];
+                let index = self.entries.len();
+                self.hash_to_index.insert(hash, Seen { index, first });
                 self.entries.push(entry);
             }
         } else {
@@ -388,6 +434,18 @@ mod tests {
         (
             "usage_iterations_mistyped",
             b"{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[],\"usage\":{\"output_tokens\":1,\"iterations\":[7,\"x\",[1],{\"model\":3,\"output_tokens\":null,\"cache_creation\":[1]}]}}}\n",
+            1,
+        ),
+        // A refusal's stop fields decide whether the reply bills; a shape
+        // other than the expected one reads as unset, never drops the entry.
+        (
+            "stop_details_refusal",
+            b"{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"extra\":{}},\"usage\":{\"output_tokens\":0}}}\n",
+            1,
+        ),
+        (
+            "stop_fields_mistyped",
+            b"{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[],\"stop_reason\":7,\"stop_details\":[1,{\"category\":2}],\"usage\":{\"output_tokens\":1}}}\n",
             1,
         ),
         (
@@ -627,8 +685,8 @@ mod tests {
     }
 
     // A document = mix of valid lines and arbitrary garbage, newline-joined.
-    /// Any JSON value, its object keys drawn partly from the usage field
-    /// names so a mistyped known field is generated, not only unknown ones.
+    /// Any JSON value, its object keys drawn partly from the field names the
+    /// parser reads so a mistyped known field is generated, not only unknown ones.
     fn arb_json() -> impl Strategy<Value = serde_json::Value> {
         use serde_json::Value;
         let leaf = prop_oneof![
@@ -645,6 +703,7 @@ mod tests {
             Just("input_tokens".to_string()),
             Just("cache_creation".to_string()),
             Just("ephemeral_1h_input_tokens".to_string()),
+            Just("category".to_string()),
             "[a-z_]{1,8}",
         ];
         leaf.prop_recursive(4, 48, 6, move |inner| {
@@ -752,6 +811,27 @@ mod tests {
             prop_assert_eq!(entries.len(), 1);
             let usage = entries[0].message.as_ref().and_then(|m| m.usage.as_ref());
             prop_assert_eq!(usage.map(|u| u.output_tokens), Some(output));
+        }
+
+        // Whatever JSON the stop fields hold, the entry survives with its
+        // tokens, and a category is read only when it is a string.
+        #[test]
+        fn malformed_stop_fields_never_cost_their_entry_or_tokens(
+            reason in arb_json(), details in arb_json(), output in 0u64..1_000_000,
+        ) {
+            let line = serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [],
+                    "stop_reason": reason.clone(), "stop_details": details.clone(),
+                    "usage": {"output_tokens": output}},
+            });
+            let entries = JsonlParser::parse_entries(line.to_string().as_bytes());
+            prop_assert_eq!(entries.len(), 1);
+            let message = entries[0].message.as_ref().unwrap();
+            prop_assert_eq!(message.usage.as_ref().map(|u| u.output_tokens), Some(output));
+            prop_assert_eq!(message.stop_reason.as_deref(), reason.as_str());
+            let category = details.get("category").and_then(|c| c.as_str());
+            prop_assert_eq!(message.stop_details.category.as_deref(), category);
         }
 
         // Arbitrary bytes through the parse seam never panic.

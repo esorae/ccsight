@@ -182,9 +182,10 @@ pub fn read_cache_tail(path: &Path) -> Option<CacheTail> {
             ttl_secs: None,
             model: msg.model.clone(),
         });
+        // Mixed writes go cold when the 5m part lapses: resuming rewrites it.
         let ttl = match u.cache_creation.as_ref() {
-            Some(b) if b.ephemeral_1h_input_tokens > 0 => Some(3600),
             Some(b) if b.ephemeral_5m_input_tokens > 0 => Some(300),
+            Some(b) if b.ephemeral_1h_input_tokens > 0 => Some(3600),
             // A write without the per-TTL breakdown is the API's default TTL.
             None if u.cache_creation_input_tokens > 0 => Some(300),
             _ => None,
@@ -351,6 +352,16 @@ mod tests {
         let unknown = tail_of(&[request("2026-01-01T00:00:00Z", false, 10, 0, 0)]).unwrap();
         assert_eq!(unknown.ttl_secs, None);
         assert_eq!(tail_of(&[r#"{"type":"user"}"#.to_string()]), None);
+    }
+
+    #[test]
+    fn a_mixed_ttl_write_counts_as_the_shorter_one() {
+        let tail = tail_of(&[
+            r#"{"type":"user"}"#.to_string(),
+            request("2026-01-01T00:00:00Z", false, 10, 1000, 1),
+        ])
+        .unwrap();
+        assert_eq!(tail.ttl_secs, Some(300));
     }
 
     #[test]

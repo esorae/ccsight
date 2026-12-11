@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
 
+permissions: {}
+
 jobs:
   verify:
     # rustsec/audit-check inside verify.yml posts a check run; the reusable

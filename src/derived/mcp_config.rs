@@ -64,51 +64,14 @@ fn read_plugin_mcp_servers() -> HashSet<String> {
     let Ok(home) = std::env::var("HOME") else {
         return HashSet::new();
     };
-    let home = PathBuf::from(home);
-    let settings_path = home.join(".claude/settings.json");
-    let installed_path = home.join(".claude/plugins/installed_plugins.json");
-
-    // enabledPlugins is `{ "<plugin>@<marketplace>": true|false }`.
-    let enabled: Vec<String> = std::fs::read_to_string(&settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("enabledPlugins").cloned())
-        .and_then(|v| v.as_object().cloned())
-        .map(|obj| {
-            obj.iter()
-                .filter(|(_, v)| v.as_bool().unwrap_or(false))
-                .map(|(k, _)| k.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let installed: serde_json::Map<String, serde_json::Value> =
-        std::fs::read_to_string(&installed_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("plugins").cloned())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-
     let mut result = HashSet::new();
-    for key in &enabled {
-        let plugin_name = key.split('@').next().unwrap_or(key);
-        let Some(records) = installed.get(key).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for record in records {
-            let Some(install_path) = record
-                .get("installPath")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from)
-            else {
-                continue;
-            };
-            for server in plugin_servers_from_install_path(&install_path) {
-                // Single source of truth for the compression rule: see
-                // `aggregator::tool_category::plugin_server_key` doc comment.
-                result.insert(crate::aggregator::plugin_server_key(plugin_name, &server));
-            }
+    let installs =
+        crate::infrastructure::resource_config::enabled_plugin_installs(Path::new(&home));
+    for (plugin_name, install_path) in installs {
+        for server in plugin_servers_from_install_path(&install_path) {
+            // Single source of truth for the compression rule: see
+            // `aggregator::tool_category::plugin_server_key` doc comment.
+            result.insert(crate::aggregator::plugin_server_key(&plugin_name, &server));
         }
     }
     result

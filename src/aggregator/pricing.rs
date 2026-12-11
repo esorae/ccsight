@@ -254,6 +254,60 @@ pub(crate) fn billed_attempts(
         .collect()
 }
 
+/// Every billed attempt of one message: `billed_attempts`, less a reply
+/// that is a refusal Anthropic does not bill.
+pub(crate) fn billed_message_attempts(
+    model: &str,
+    message: &crate::domain::Message,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Vec<(String, crate::domain::Usage)> {
+    let Some(usage) = message.usage.as_ref() else {
+        return Vec::new();
+    };
+    let mut attempts = billed_attempts(model, usage, at);
+    if is_unbilled_refusal(message, usage, at) {
+        attempts.remove(0);
+    }
+    attempts
+}
+
+/// The days the release notes moved refusal billing; they name the day
+/// only, so UTC as for `SONNET_5_5_READ_CUT`.
+static REFUSALS_FREE_FROM: LazyLock<chrono::DateTime<chrono::Utc>> = LazyLock::new(|| {
+    "2026-06-02T00:00:00Z" // lint-ok: date-literal
+        .parse()
+        .expect("valid RFC 3339 literal")
+});
+static REFUSALS_REBILLED_FROM: LazyLock<chrono::DateTime<chrono::Utc>> = LazyLock::new(|| {
+    "2026-09-24T00:00:00Z" // lint-ok: date-literal
+        .parse()
+        .expect("valid RFC 3339 literal")
+});
+const REBILLED_REFUSAL_CATEGORIES: &[&str] = &["bio", "frontier_llm", "reasoning_extraction"];
+
+/// A refusal after some output always bills. One before any output bills
+/// until the first cut, never between the cuts, and after the second only
+/// in the categories it names. An undated one bills, as it did before.
+fn is_unbilled_refusal(
+    message: &crate::domain::Message,
+    usage: &crate::domain::Usage,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    if message.stop_reason.as_deref() != Some("refusal") || usage.output_tokens > 0 {
+        return false;
+    }
+    let Some(at) = at.filter(|t| *t >= *REFUSALS_FREE_FROM) else {
+        return false;
+    };
+    let rebilled = at >= *REFUSALS_REBILLED_FROM
+        && message
+            .stop_details
+            .category
+            .as_deref()
+            .is_some_and(|c| REBILLED_REFUSAL_CATEGORIES.contains(&c));
+    !rebilled
+}
+
 pub struct CostCalculator {
     pricing: HashMap<String, ModelPricing>,
     sorted_keys: Vec<String>,
@@ -830,6 +884,81 @@ mod tests {
             1,
             "a lone record is the returned attempt itself"
         );
+    }
+
+    // Whether a refusal bills turns on its output, its day and its category.
+    #[test]
+    fn a_refusal_bills_by_its_output_day_and_category() {
+        let at = |s: &str| Some(s.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+        let refusal = |category: &str, output| crate::domain::Message {
+            role: crate::domain::Role::Assistant,
+            content: Default::default(),
+            usage: Some(usage(9, 0, 0, output)),
+            model: Some("claude-opus-5".to_string()),
+            id: None,
+            stop_reason: Some("refusal".to_string()),
+            stop_details: crate::domain::StopDetails {
+                category: Some(category.to_string()),
+            },
+        };
+        let bills = |m: &crate::domain::Message, when| {
+            !billed_message_attempts("claude-opus-5", m, when).is_empty()
+        };
+        let cyber = refusal("cyber", 0);
+        let bio = refusal("bio", 0);
+        assert!(
+            bills(&cyber, at("2026-06-01T23:59:59Z")),
+            "before the first cut"
+        ); // lint-ok: date-literal
+        assert!(
+            !bills(&cyber, at("2026-06-02T00:00:00Z")),
+            "from the first cut"
+        ); // lint-ok: date-literal
+        assert!(!bills(&bio, at("2026-09-23T23:59:59Z")), "between the cuts"); // lint-ok: date-literal
+        assert!(
+            bills(&bio, at("2026-09-24T00:00:00Z")),
+            "a rebilled category"
+        ); // lint-ok: date-literal
+        assert!(
+            !bills(&cyber, at("2026-09-24T00:00:00Z")),
+            "any other category"
+        ); // lint-ok: date-literal
+        assert!(
+            bills(&refusal("cyber", 3), at("2026-10-01T00:00:00Z")),
+            "after output"
+        ); // lint-ok: date-literal
+        assert!(bills(&cyber, None), "an undated refusal");
+    }
+
+    // Dropping an unbilled reply keeps the attempts it fell back from.
+    #[test]
+    fn an_unbilled_refused_reply_keeps_its_billed_declined_attempt() {
+        let mut u = usage(9, 0, 0, 0);
+        u.iterations = vec![
+            crate::domain::UsageIteration {
+                model: Some("claude-opus-5-5".to_string()),
+                output_tokens: 51,
+                ..Default::default()
+            },
+            crate::domain::UsageIteration::default(),
+        ];
+        let message = crate::domain::Message {
+            role: crate::domain::Role::Assistant,
+            content: Default::default(),
+            usage: Some(u),
+            model: Some("claude-opus-5".to_string()),
+            id: None,
+            stop_reason: Some("refusal".to_string()),
+            stop_details: crate::domain::StopDetails {
+                category: Some("cyber".to_string()),
+            },
+        };
+        let at = "2026-10-20T00:00:00Z".parse().ok(); // lint-ok: date-literal
+        let keys: Vec<String> = billed_message_attempts("claude-opus-5", &message, at)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, ["claude-opus-5-5"]);
     }
 
     // A key matches a model id only at a version boundary: a date or a

@@ -1,5 +1,4 @@
-//! Background-task spawn helpers extracted from inline `thread::spawn` blocks
-//! in `main.rs::run`. Each helper:
+//! Background-task spawn helpers. Each helper:
 //! 1. Sets the relevant `state.*_task = Some(rx)` flag so the main loop polls it
 //! 2. Captures the cloned session/day data into a `move ||` closure
 //! 3. Sends the result back through an `mpsc::channel`
@@ -11,15 +10,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::aggregator::{DailyGroup, SessionInfo};
-use crate::state::SummaryType;
+use crate::state::{ClipboardTask, SummaryType};
 use crate::{AppState, summary};
-
-/// A clipboard write in flight. The text rides along so a failed write can be
-/// resent through the terminal ([`osc52`]) from the main thread.
-pub struct ClipboardTask {
-    pub(crate) rx: mpsc::Receiver<Result<(), String>>,
-    pub(crate) text: String,
-}
 
 /// Detached clipboard write — `arboard::Clipboard::set_text` is
 /// synchronous and can stall multi-second on macOS NSPasteboard

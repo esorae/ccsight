@@ -97,7 +97,7 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
         let (user_requests, files, tools) =
             extract_session_details_for_date(&session.file_path, Some(group.date));
 
-        let project_short = crate::ui::shorten_project(&session.project_name).to_string();
+        let project_short = crate::text::shorten_project(&session.project_name).to_string();
 
         for req in user_requests.into_iter().take(5) {
             all_user_requests.push((project_short.clone(), req));
@@ -177,7 +177,7 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
         - Sessions: {}\n\
         - Total cost: ${:.2} (API est.)\n\
         - Time range: {}\n\
-        - Total tokens: {}\n\n",
+        - Work tokens (input + output): {}\n\n",
         group.date.format("%Y-%m-%d (%a)"),
         sessions.len(),
         total_cost,
@@ -202,7 +202,7 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
         let branch = session.git_branch.as_deref().unwrap_or("-");
         let cost: f64 = session.cost(calculator);
 
-        let project_short = crate::ui::shorten_project(&session.project_name);
+        let project_short = crate::text::shorten_project(&session.project_name);
 
         context.push_str(&format!(
             "\n### Session {}: {} ({}–{}, {}, ${:.2})\n",
@@ -266,7 +266,7 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     for (name, (sess, tokens, cost)) in &sorted_projects {
-        let short = crate::ui::shorten_project(name);
+        let short = crate::text::shorten_project(name);
         context.push_str(&format!(
             "- {short}: ${:.2} ({sess} sessions, {} tokens)\n",
             cost,
@@ -370,31 +370,9 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
         ---\n{context}\n---"
     );
 
-    let result = match claude_print(&prompt).output() {
-        Ok(output) => {
-            if output.status.success() {
-                let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if out.is_empty() {
-                    "Error: claude returned empty output".to_string()
-                } else {
-                    out
-                }
-            } else {
-                format!("Error: {}", String::from_utf8_lossy(&output.stderr).trim())
-            }
-        }
-        Err(e) => format!("Failed to run claude: {e}"),
-    };
-
-    if !result.starts_with("Error")
-        && !result.starts_with("Failed")
-        && let Ok(mut cache) = Cache::load()
-    {
-        cache.set_day_summary(&group.date, result.clone());
-        let _ = cache.save();
-    }
-
-    result
+    run_and_cache(&prompt, |cache, text| {
+        cache.set_day_summary(&group.date, text)
+    })
 }
 
 pub fn extract_session_details(
@@ -588,31 +566,9 @@ fn generate_session_summary_internal(
         ---\n{context}\n---"
     );
 
-    let result = match claude_print(&prompt).output() {
-        Ok(output) => {
-            if output.status.success() {
-                let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if out.is_empty() {
-                    "Error: claude returned empty output".to_string()
-                } else {
-                    out
-                }
-            } else {
-                format!("Error: {}", String::from_utf8_lossy(&output.stderr).trim())
-            }
-        }
-        Err(e) => format!("Failed to run claude: {e}"),
-    };
-
-    if !result.starts_with("Error")
-        && !result.starts_with("Failed")
-        && let Ok(mut cache) = Cache::load()
-    {
-        cache.set_session_summary(&cache_key, result.clone());
-        let _ = cache.save();
-    }
-
-    result
+    run_and_cache(&prompt, |cache, text| {
+        cache.set_session_summary(&cache_key, text)
+    })
 }
 
 // JSONL title regeneration / append.
@@ -722,6 +678,30 @@ fn build_title_context(
     context
 }
 
+/// Runs `claude -p` and caches only a real answer, so a failure is retried
+/// on the next request instead of being served from the cache.
+fn run_and_cache(
+    prompt: &str,
+    store: impl FnOnce(&mut crate::infrastructure::Cache, String),
+) -> String {
+    let result = match claude_print(prompt).output() {
+        Ok(output) if output.status.success() => {
+            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if out.is_empty() {
+                return "Error: claude returned empty output".to_string();
+            }
+            out
+        }
+        Ok(output) => return format!("Error: {}", String::from_utf8_lossy(&output.stderr).trim()),
+        Err(e) => return format!("Failed to run claude: {e}"),
+    };
+    if let Ok(mut cache) = crate::infrastructure::Cache::load() {
+        store(&mut cache, result.clone());
+        let _ = cache.save();
+    }
+    result
+}
+
 /// `claude -p` cut off from the user's Claude Code setup: hooks, plugins,
 /// CLAUDE.md, skills and MCP servers reach the model as context it answers
 /// to instead of the prompt. A scratch directory keeps project files out too.
@@ -745,31 +725,14 @@ fn claude_print_args(prompt: &str) -> Vec<&str> {
         "-p",
         prompt,
         "--model",
-        crate::SUMMARY_MODEL,
-        // No user / project / local settings: their hooks and plugins inject text.
-        "--setting-sources=",
+        SUMMARY_MODEL,
+        // Drops hooks, CLAUDE.md and MCP, which inject text; unlike skipping
+        // setting sources it keeps settings `env`, where 3P auth lives.
+        "--safe-mode",
         "--disable-slash-commands",
         "--strict-mcp-config",
     ]
 }
-
-/// Openings of the prompts ccsight hands `claude -p`, with the label its
-/// session shows. Those calls leave transcripts like any session; matching a
-/// session's first prompt against these names it as ccsight's own work.
-pub(crate) const GENERATED_PROMPTS: &[(&str, &str)] = &[
-    (
-        "Generate a VERY SHORT title (max 60 chars) for this Claude Code session",
-        "ccsight · title generation",
-    ),
-    (
-        "Below is a detailed Claude Code work session.",
-        "ccsight · session summary",
-    ),
-    (
-        "Below is a detailed Claude Code work log for one day.",
-        "ccsight · day summary",
-    ),
-];
 
 /// The title instruction. Asking for the project name without saying where it
 /// goes produced `<project>: topic` in most generations — a label rather than a
@@ -820,9 +783,9 @@ pub(crate) fn regenerate_jsonl_title(
     let timeout = Duration::from_secs(60);
     let start = Instant::now();
 
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
@@ -833,7 +796,7 @@ pub(crate) fn regenerate_jsonl_title(
             }
             Err(e) => return Err(format!("Error waiting for claude: {e}")),
         }
-    }
+    };
 
     let mut stdout = String::new();
     let mut stderr = String::new();
@@ -844,13 +807,31 @@ pub(crate) fn regenerate_jsonl_title(
         let _ = err.read_to_string(&mut stderr);
     }
 
-    let summary = stdout.trim().to_string();
-    if summary.is_empty() && !stderr.is_empty() {
-        return Err(format!("claude error: {}", stderr.trim()));
+    title_from_reply(status.success(), &stdout, &stderr)
+}
+
+fn title_from_reply(succeeded: bool, stdout: &str, stderr: &str) -> Result<String, String> {
+    // A failed run can still print to stdout; that text is no title.
+    if !succeeded {
+        let why = clean_title(stderr).or_else(|| clean_title(stdout));
+        return Err(format!("claude error: {}", why.unwrap_or_default()));
     }
+    let title = clean_title(stdout).ok_or("claude returned no title")?;
 
     // `truncate_with_ellipsis` is width-aware and no-ops when it fits.
-    Ok(crate::text::truncate_with_ellipsis(&summary, 80))
+    Ok(crate::text::truncate_with_ellipsis(&title, 80))
+}
+
+/// The reply is asked to be one bare line; anything past it is not the title.
+fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches('#').trim();
+    let line = [("**", "**"), ("\"", "\""), ("「", "」")]
+        .iter()
+        .find_map(|(l, r)| line.strip_prefix(l)?.strip_suffix(r))
+        .unwrap_or(line)
+        .trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 // Appends a `type: "custom-title"` row keyed by `sessionId` — the same shape
@@ -883,9 +864,50 @@ pub(crate) fn update_jsonl_custom_title(
     Ok(())
 }
 
+pub(crate) const SUMMARY_MODEL: &str = "claude-haiku-5-5";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_reply_keeps_only_its_first_bare_line() {
+        for (raw, want) in [
+            ("Title here\nMore prose below", Some("Title here")),
+            ("\n  **Bold title**  \n", Some("Bold title")),
+            ("\"Quoted\"", Some("Quoted")),
+            ("「括弧」", Some("括弧")),
+            ("# Heading title", Some("Heading title")),
+            ("", None),
+            ("  \n \n", None),
+        ] {
+            assert_eq!(clean_title(raw).as_deref(), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_reply_is_an_error_even_with_text_on_stdout() {
+        assert_eq!(
+            title_from_reply(true, "A title\n", ""),
+            Ok("A title".to_string())
+        );
+        assert_eq!(
+            title_from_reply(false, "A title\n", "rate limited"),
+            Err("claude error: rate limited".to_string())
+        );
+        assert!(title_from_reply(true, "\n", "").is_err());
+    }
+
+    // Nothing typed means nothing to title: no `claude -p` call is made.
+    #[test]
+    fn a_session_without_prompts_gets_no_title() {
+        let mut session = crate::test_helpers::helpers::make_session("p", None, None);
+        session.file_path = std::path::PathBuf::from("/nonexistent/ccsight/none.jsonl");
+        assert_eq!(
+            regenerate_jsonl_title(&session),
+            Err("No conversation to summarize".to_string())
+        );
+    }
 
     /// The model sees the prompt alone: no settings source (hooks, plugins,
     /// CLAUDE.md), no skills, no MCP servers, and no project directory.
@@ -894,7 +916,7 @@ mod tests {
         let args = claude_print_args("PROMPT");
         assert_eq!(&args[..2], ["-p", "PROMPT"]);
         for flag in [
-            "--setting-sources=",
+            "--safe-mode",
             "--disable-slash-commands",
             "--strict-mcp-config",
         ] {
@@ -943,7 +965,7 @@ mod tests {
     #[test]
     fn the_title_prompt_opens_with_its_generated_prompt_marker() {
         // Drift here stops ccsight recognising its own title sessions.
-        let (opening, _) = GENERATED_PROMPTS[0];
+        let (opening, _) = crate::aggregator::GENERATED_PROMPTS[0];
         assert!(title_prompt("ctx").starts_with(opening));
     }
 

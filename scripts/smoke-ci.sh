@@ -48,6 +48,7 @@ mk_session "-tmp-projB" "00000000-0000-0000-0000-0000000000b1" "2026-05-15" "cla
 tmux kill-session -t "$SESSION" 2>/dev/null || true
 HOME="$ISOLATED_HOME" tmux new-session -d -s "$SESSION" -x 140 -y 45 \
     "$(pwd)/target/release/ccsight"
+TUI_PID=$(tmux list-panes -t "$SESSION" -F '#{pane_pid}')
 
 frame() { tmux capture-pane -t "$SESSION" -p 2>/dev/null || true; }
 
@@ -123,6 +124,19 @@ fi
 echo "── final frame ─────────────────────────────────────────"
 frame
 echo "────────────────────────────────────────────────────────"
+
+# 6) Closing the terminal must end the process: a closed tty never wakes the
+#    input poll, so a TUI that waits on it keeps spinning a core per window.
+tmux kill-session -t "$SESSION" 2>/dev/null || true
+for _ in 1 2 3 4 5; do
+    kill -0 "$TUI_PID" 2>/dev/null || break
+    sleep 1
+done
+if kill -0 "$TUI_PID" 2>/dev/null; then
+    echo "smoke-ci: ccsight outlived its closed terminal (pid $TUI_PID)"
+    kill -9 "$TUI_PID" 2>/dev/null || true
+    fail=1
+fi
 
 if [ "$fail" -ne 0 ]; then
     exit 1

@@ -65,6 +65,12 @@ else
     echo "[pre-commit] shellcheck not installed — skipped. Install via 'brew install shellcheck' (macOS) or 'apt install shellcheck' (Linux) to catch real bash bugs locally."
 fi
 
+echo "[pre-commit] bash scripts/dup-check.sh ..."
+if ! bash scripts/dup-check.sh; then
+    echo "[pre-commit] FAILED: the change copies code the tree already has."
+    exit 1
+fi
+
 # Optional: cargo-audit (security advisories for dependencies).
 if command -v cargo-audit >/dev/null 2>&1; then
     echo "[pre-commit] cargo audit ..."
@@ -74,6 +80,17 @@ if command -v cargo-audit >/dev/null 2>&1; then
     fi
 else
     echo "[pre-commit] cargo-audit not installed — skipped. Install via 'cargo install cargo-audit' to catch dependency CVEs locally (CI runs it regardless)."
+fi
+
+# Optional: cargo-deny (dependency licenses and sources; see deny.toml).
+if command -v cargo-deny >/dev/null 2>&1; then
+    echo "[pre-commit] cargo deny check licenses sources bans ..."
+    if ! cargo deny --log-level error check licenses sources bans 2>&1; then
+        echo "[pre-commit] FAILED: cargo-deny rejected a dependency's license or source."
+        exit 1
+    fi
+else
+    echo "[pre-commit] cargo-deny not installed — skipped (CI runs it regardless)."
 fi
 
 echo "[pre-commit] OK"

@@ -34,6 +34,14 @@ if ! cargo fmt -- --check 2>&1; then
     exit 1
 fi
 
+if git rev-parse --verify -q origin/main >/dev/null; then
+    echo "[pre-push] scripts/test-drop.sh origin/main HEAD ..."
+    if ! bash scripts/test-drop.sh origin/main HEAD; then
+        echo "[pre-push] FAILED: this push removes tests or adds #[ignore]. If intended, CCSIGHT_ALLOW_TEST_DROP=1 git push."
+        exit 1
+    fi
+fi
+
 # A push is infrequent enough to afford a deeper property search than the
 # per-commit budget. `PROPTEST_CASES` overrides each block's `with_cases`,
 # so this is the same suite explored harder — not a different one.
@@ -115,7 +123,7 @@ for attempt in 1 2 3; do
     echo "[pre-push] inconclusive (a session wrote mid-pass); retrying."
 done
 
-# Mutation testing stays manual (CLAUDE.md, Tests): a push only says how many
+# Mutation testing stays manual (`mutation-testing.md` rule): a push only says how many
 # mutants its source changes carry, unless CCSIGHT_MUTANTS=1 runs them here and
 # a survivor stops the push. Last, since a run takes minutes.
 if git rev-parse --verify -q origin/main >/dev/null; then
@@ -132,13 +140,13 @@ if git rev-parse --verify -q origin/main >/dev/null; then
         fi
         echo "[pre-push] note: mutants not counted — src/ has uncommitted changes."
     elif [ "${CCSIGHT_MUTANTS:-}" = "1" ]; then
-        echo "[pre-push] scripts/mutants.sh diff origin/main HEAD ..."
+        echo "[pre-push] scripts/mutants.sh --fresh diff origin/main HEAD ..."
         mutants_status=0
-        bash scripts/mutants.sh diff origin/main HEAD || mutants_status=$?
+        bash scripts/mutants.sh --fresh diff origin/main HEAD || mutants_status=$?
         rm -f "$mutants_diff"
         case "$mutants_status" in
             0) ;;
-            2) echo "[pre-push] FAILED: a mutant survived — add a check, or list an equivalent one in .cargo/mutants.toml."; exit 1 ;;
+            2) echo "[pre-push] FAILED: a mutant survived — add a check, delete code no input reaches, or list an equivalent one in .cargo/mutants.toml."; exit 1 ;;
             3) echo "[pre-push] FAILED: a mutant timed out — see target/mutants/mutants.out/timeout.txt."; exit 1 ;;
             *) echo "[pre-push] FAILED: the mutants run itself failed (status $mutants_status)."; exit 1 ;;
         esac

@@ -6,7 +6,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::aggregator::{CacheStats, CostCalculator, DailyGroup, Stats, TokenStats};
-use crate::infrastructure::{RetentionWarning, SearchIndex};
+use crate::derived::SearchIndex;
+use crate::infrastructure::RetentionWarning;
 use std::collections::HashMap;
 
 use crate::{ConversationMessage, pins, search};
@@ -240,7 +241,7 @@ pub(crate) fn build_project_rows(groups: &[DailyGroup]) -> Vec<ProjectRow> {
             for (model, t) in &s.day_tokens_by_model {
                 *per_model
                     .entry(crate::aggregator::normalize_model_name(model))
-                    .or_insert(0) += t.input_tokens + t.output_tokens;
+                    .or_insert(0) += t.work_tokens();
             }
         }
     }
@@ -258,6 +259,14 @@ pub(crate) fn build_project_rows(groups: &[DailyGroup]) -> Vec<ProjectRow> {
             row
         })
         .collect()
+}
+
+pub struct LivePoll {
+    pub active: Vec<crate::infrastructure::live_sessions::LiveSession>,
+    pub paused: Vec<crate::infrastructure::live_sessions::LiveSession>,
+    pub caches: LiveCaches,
+    pub processes: crate::infrastructure::processes::ProcessUsage,
+    pub scanner: Option<crate::infrastructure::processes::ProcessScanner>,
 }
 
 pub type LiveCaches = std::collections::HashMap<
@@ -322,6 +331,38 @@ impl DashPanel {
     }
 }
 
+/// The Insights tab's panels, in focus and click-area order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InsightsPanel {
+    #[default]
+    Metrics,
+    Weekly,
+    Monthly,
+}
+
+impl InsightsPanel {
+    pub const ALL: [Self; 3] = [Self::Metrics, Self::Weekly, Self::Monthly];
+
+    /// The panel after this one, wrapping; `forward = false` steps back.
+    pub fn step(self, forward: bool) -> Self {
+        let n = Self::ALL.len();
+        let i = self as usize;
+        Self::ALL[if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        }]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Metrics => "Metrics",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+        }
+    }
+}
+
 /// One value per Dashboard panel, indexed by the panel itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PerPanel<T>(pub [T; 7]);
@@ -353,11 +394,11 @@ pub enum LivePaneMode {
 /// Where closing the title editor lands. Not `Box<ActivePopup>`: only
 /// popups that offer `t` are valid return targets, and the closed set
 /// keeps restore trivially correct.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub enum TitleEditReturn {
     #[default]
     Root,
-    Detail(Option<DetailBack>),
+    Detail(DetailPopup),
     Summary,
 }
 
@@ -376,11 +417,31 @@ pub enum DetailBack {
     },
 }
 
+/// The Session Detail popup's per-open state.
+#[derive(Debug, Clone, Default)]
+pub struct DetailPopup {
+    /// Where closing returns: the popup row it was opened from.
+    pub back: Option<DetailBack>,
+    /// The day slice shown when it is not the cursor's: a Live or project
+    /// row can sit outside the filtered list.
+    pub session: Option<Box<crate::aggregator::SessionInfo>>,
+    pub scroll: usize,
+}
+
+impl ActivePopup {
+    pub(crate) fn detail(back: Option<DetailBack>) -> Self {
+        Self::Detail(DetailPopup {
+            back,
+            ..DetailPopup::default()
+        })
+    }
+}
+
 impl TitleEditReturn {
     pub(crate) fn restore(self) -> ActivePopup {
         match self {
             TitleEditReturn::Root => ActivePopup::None,
-            TitleEditReturn::Detail(back) => ActivePopup::Detail { back },
+            TitleEditReturn::Detail(detail) => ActivePopup::Detail(detail),
             TitleEditReturn::Summary => ActivePopup::Summary { scroll: 0 },
         }
     }
@@ -391,7 +452,7 @@ impl TitleEditReturn {
 /// guard sites match exhaustively so a new variant forces a decision.
 /// Per-open state (scroll / input / target) lives IN the variant (close
 /// resets it); cross-open caches and panel-shared state stay on `AppState`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub enum ActivePopup {
     #[default]
     None,
@@ -413,10 +474,7 @@ pub enum ActivePopup {
     Summary {
         scroll: usize,
     },
-    /// `back` is set when the Activity popup opened it: closing returns there.
-    Detail {
-        back: Option<DetailBack>,
-    },
+    Detail(DetailPopup),
     DashboardDetail,
     InsightsDetail {
         scroll: usize,
@@ -426,6 +484,10 @@ pub enum ActivePopup {
     DayActivity {
         scroll: usize,
         cursor: usize,
+    },
+    /// The Daily day's token breakdown by project, model and tool.
+    DailyBreakdown {
+        scroll: usize,
     },
     FilterPopup {
         selected: usize,
@@ -769,6 +831,43 @@ mod view_end_tests {
 }
 
 #[cfg(test)]
+mod view_cover_tests {
+    use super::*;
+    use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+
+    // A day or month the filter leaves out is outside the view, not idle:
+    // counting it as zero spend sinks every average taken across it.
+    #[test]
+    fn a_filtered_out_day_or_month_is_outside_the_view_not_idle() {
+        let d = |m, day| NaiveDate::from_ymd_opt(2026, m, day).unwrap(); // lint-ok: date-literal
+        let mut state = make_test_app_state(vec![make_daily_group(
+            d(9, 10),
+            vec![make_session("p", None, None)],
+        )]);
+        let today = d(10, 26);
+        state.period_filter = PeriodFilter::Custom(d(9, 10), Some(d(9, 30)));
+        assert!(state.view_covers(d(9, 10), today));
+        assert!(!state.view_covers(d(9, 9), today));
+        assert!(!state.view_covers(d(10, 1), today));
+        assert!(state.view_overlaps_month(d(9, 1)));
+        assert!(!state.view_overlaps_month(d(8, 1)));
+        assert!(!state.view_overlaps_month(d(10, 1)));
+        assert!(!state.view_covers_month_to_date(today));
+
+        state.period_filter = PeriodFilter::All;
+        assert!(state.view_covers(d(1, 1), today));
+        assert!(state.view_covers_month_to_date(today));
+        state.period_filter = PeriodFilter::Custom(d(10, 1), None);
+        assert!(state.view_covers_month_to_date(today));
+        state.period_filter = PeriodFilter::Custom(d(10, 5), None);
+        assert!(
+            !state.view_covers_month_to_date(today),
+            "a month cut short has no month-to-date"
+        );
+    }
+}
+
+#[cfg(test)]
 mod project_rows_tests {
     use super::*;
     use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
@@ -1039,6 +1138,47 @@ impl Default for ConversationPane {
 }
 
 impl ConversationPane {
+    /// Post-edit refresh shared by every pane-search text mutation (typing,
+    /// Backspace, paste): consume the selection, recompute matches, restart at
+    /// the first one from where the search began (wrapping), and arm the jump.
+    /// One path so the sites can't drift.
+    pub fn on_search_edit(&mut self) {
+        self.search_select_all = false;
+        self.update_search_matches();
+        let row = self
+            .search_saved_scroll
+            .map_or(self.selected_message, |(_, row)| row);
+        let origin = self.message_lines.get(row).map_or(0, |&(_, m)| m);
+        self.search_current = self
+            .search_matches
+            .iter()
+            .position(|&(m, _)| m >= origin)
+            .unwrap_or(0);
+        self.pending_search_scroll = !self.search_matches.is_empty();
+    }
+
+    /// Recompute `(message_idx, occurrence_idx)` matches over the LOGICAL
+    /// message text — collapsed compact messages stay searchable without
+    /// forcing the pane to full mode. Callers reset `search_current` on text
+    /// change; here we only clamp it into the new bounds.
+    pub fn update_search_matches(&mut self) {
+        let query_lower = self.search_input.text.to_lowercase();
+        self.search_matches.clear();
+        if !query_lower.is_empty() {
+            for (msg_idx, msg) in self.messages.iter().enumerate() {
+                let n = crate::text::count_query_occurrences(&msg.search_text(), &query_lower);
+                for k in 0..n {
+                    self.search_matches.push((msg_idx, k));
+                }
+            }
+        }
+        if self.search_matches.is_empty() {
+            self.search_current = 0;
+        } else if self.search_current >= self.search_matches.len() {
+            self.search_current = self.search_matches.len() - 1;
+        }
+    }
+
     /// Construct a fresh pane wired up to a background load task. Caller is
     /// responsible for polling `load_task`.
     pub(crate) fn load_from(file_path: &std::path::Path) -> Self {
@@ -1054,7 +1194,7 @@ impl ConversationPane {
     pub(crate) fn start_load(&mut self, file_path: &std::path::Path) {
         self.load_read = std::sync::Arc::default();
         self.load_total = std::fs::metadata(file_path).map_or(0, |m| m.len());
-        self.load_task = Some(crate::handlers::pane::spawn_load_conversation(
+        self.load_task = Some(crate::conversation::spawn_load_conversation(
             file_path,
             std::sync::Arc::clone(&self.load_read),
         ));
@@ -1104,6 +1244,35 @@ pub struct LoadedData {
 
 pub(crate) type LoadResult = Result<LoadedData, String>;
 
+/// First shown panel of each stacked tab; see `AppState::stack_start`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StackStart {
+    pub dashboard: usize,
+    pub daily: usize,
+    pub insights: usize,
+    pub conversation: usize,
+}
+
+/// One conversation pane as the last frame drew it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PaneHit {
+    pub area: ratatui::layout::Rect,
+    /// The conversation lines, below the session header; `None` before they render.
+    pub content: Option<ratatui::layout::Rect>,
+    /// The `[i]` button opening the session's detail.
+    pub info_button: Option<ratatui::layout::Rect>,
+}
+
+/// The panel a click on a stacked tab's strip focuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripTarget {
+    Dashboard(DashPanel),
+    Daily(DailyPanel),
+    Insights(InsightsPanel),
+    /// The conversation view's list (`None`) or pane `i`.
+    Conversation(Option<usize>),
+}
+
 /// Per-frame layout scratch: hit-test Rects the render pass writes and the
 /// mouse handlers read. No cross-field invariant — each field is reset by the
 /// draw pass that owns it (some in `draw()`, the trigger Rects in `draw_tabs`).
@@ -1135,17 +1304,27 @@ pub struct LayoutAreas {
     /// Every on-screen `key:action` hint and the key it stands for: a click
     /// presses that key, so anything a footer advertises works by mouse.
     pub hint_areas: Vec<(ratatui::layout::Rect, crossterm::event::KeyEvent)>,
-    pub pane_areas: Vec<ratatui::layout::Rect>,
+    pub pane_areas: Vec<PaneHit>,
+    /// What a popup too wide to centre fills: the body under the header and
+    /// tabs, above the footer row. Set by every draw.
+    pub popup_body: ratatui::layout::Rect,
+    /// The panel strip a stacked tab shows when panels are off screen: each
+    /// name (and the `▲` / `▼` ends) and the panel a click there focuses.
+    pub stack_strip: Vec<(StripTarget, ratatui::layout::Rect)>,
     pub dashboard_panel_areas: Vec<(DashPanel, ratatui::layout::Rect)>,
-    pub insights_panel_areas: Vec<ratatui::layout::Rect>,
+    pub insights_panel_areas: Vec<(InsightsPanel, ratatui::layout::Rect)>,
     pub session_list_area: Option<(ratatui::layout::Rect, usize, usize)>,
-    /// Active-frame row hit-test data. `(inner_rect, scroll, active_count)` so
+    /// The furthest back the last drawn Monthly view (panel or detail) can
+    /// move its window; keys keep `insights_months_back` within it.
+    pub insights_months_max: usize,
+    /// Active-frame row hit-test data. `(inner_rect, scroll, active_count,
+    /// row_height)` so
     /// `handle_mouse_click` can translate row coords into a session index.
     /// The past-snapshot view reuses this single frame.
-    pub live_list_area: Option<(ratatui::layout::Rect, usize, usize)>,
-    /// Paused-frame row hit-test data. `(inner_rect, scroll)`; the global
+    pub live_list_area: Option<(ratatui::layout::Rect, usize, usize, usize)>,
+    /// Paused-frame row hit-test data. `(inner_rect, scroll, row_height)`; the global
     /// session index is `live_active.len() + row`. `None` in past view.
-    pub live_paused_list_area: Option<(ratatui::layout::Rect, usize)>,
+    pub live_paused_list_area: Option<(ratatui::layout::Rect, usize, usize)>,
     pub breakdown_panel_area: Option<ratatui::layout::Rect>,
     pub activity_panel_area: Option<ratatui::layout::Rect>,
     pub summary_popup_area: Option<ratatui::layout::Rect>,
@@ -1162,7 +1341,9 @@ pub struct LayoutAreas {
     pub project_popup_area: Option<ratatui::layout::Rect>,
     /// The picker's list rows, below which its detail lines sit.
     pub project_popup_list_area: Option<ratatui::layout::Rect>,
-    pub search_results_area: Option<ratatui::layout::Rect>,
+    /// The search results as drawn: `(rect, first result shown, rows per
+    /// result)`, so a click maps to the result under it.
+    pub search_results_area: Option<(ratatui::layout::Rect, usize, usize)>,
 }
 
 pub struct AppState {
@@ -1185,15 +1366,6 @@ pub struct AppState {
     pub selected_day: usize,
     pub selected_session: usize,
     pub active_popup: ActivePopup,
-    /// When set, `draw_detail_popup` renders this session instead of the
-    /// daily-filter-driven `(selected_day, selected_session)` pair. Used by
-    /// the Live tab so detail can be inspected even when the session is
-    /// outside the active period/project filter.
-    pub session_detail_override: Option<crate::aggregator::SessionInfo>,
-    /// Live process metadata (PID, status, version) to append to the session
-    /// detail popup. Set alongside `session_detail_override` when the popup
-    /// is opened from the Live tab.
-    pub session_detail_live_extra: Option<(u32, String, String)>,
     /// Live sessions tab data — populated by `live_sessions_task` poller.
     pub live_active: Vec<crate::infrastructure::live_sessions::LiveSession>,
     pub live_paused: Vec<crate::infrastructure::live_sessions::LiveSession>,
@@ -1210,14 +1382,17 @@ pub struct AppState {
     /// time-travel title hint. The live poll recomputes it instead of
     /// re-scanning the snapshot dir on every render frame.
     pub live_has_snapshot_history: bool,
-    pub live_sessions_task: Option<
-        mpsc::Receiver<(
-            Vec<crate::infrastructure::live_sessions::LiveSession>,
-            Vec<crate::infrastructure::live_sessions::LiveSession>,
-            LiveCaches,
-        )>,
-    >,
+    pub live_sessions_task: Option<mpsc::Receiver<LivePoll>>,
+    /// CPU / memory of each live session's processes and of ended sessions'
+    /// leftovers, from the latest poll.
+    pub live_processes: crate::infrastructure::processes::ProcessUsage,
+    /// Moved into each poll thread and handed back with its result, so CPU
+    /// is measured across polls; `None` while a poll holds it.
+    pub process_scanner: Option<crate::infrastructure::processes::ProcessScanner>,
     pub live_last_update: Option<std::time::Instant>,
+    /// When a Live poll last returned a list. A panicked poll stamps
+    /// `live_last_update` too, so "not running" is judged from this alone.
+    pub live_polled_at: Option<std::time::Instant>,
     /// Each Live row's prompt-cache tail by session id, keyed with the
     /// transcript mtime it was read at so an unchanged file is not re-read.
     pub live_cache: LiveCaches,
@@ -1263,10 +1438,7 @@ pub struct AppState {
     pub show_conversation: bool,
     pub summary_content: String,
     pub summary_type: Option<SummaryType>,
-    pub daily_breakdown_open: bool,
     pub daily_panel: DailyPanel,
-    pub daily_breakdown_scroll: usize,
-    pub daily_breakdown_max_scroll: usize,
     pub generating_summary: bool,
     pub summary_task: Option<mpsc::Receiver<String>>,
     pub loading: bool,
@@ -1274,6 +1446,12 @@ pub struct AppState {
     pub cache_stats: Option<CacheStats>,
     pub dashboard_panel: DashPanel,
     pub dashboard_scroll: PerPanel<usize>,
+    /// Weeks the Activity heatmap looks back from this one. The Activity
+    /// detail scrolls by row in `dashboard_scroll`; it draws both onto one date.
+    pub activity_weeks_back: usize,
+    /// The heatmap scrolled since the detail last drew, so the detail moves
+    /// to its week rather than the heatmap to the detail's.
+    pub activity_heatmap_moved: bool,
     /// Viewport (edge-triggered) for cursor-bearing dashboard popups
     /// (Projects). Cursor-less panels keep both in
     /// `dashboard_scroll`. Vim `scrolloff` pattern; mirrors MCP server detail.
@@ -1312,6 +1490,8 @@ pub struct AppState {
     pub search_select_all: bool,
     pub search_results: Vec<search::SearchResult>,
     pub search_selected: usize,
+    /// First search result shown; moves only when the cursor leaves view.
+    pub search_scroll: usize,
     pub search_task: Option<(mpsc::Receiver<Vec<search::SearchResult>>, String)>,
     pub searching: bool,
     pub search_preview_mode: bool,
@@ -1322,7 +1502,7 @@ pub struct AppState {
     /// Persisted query history. ↑/↓ in search mode walks past entries;
     /// Enter (commit) appends the current input.
     pub search_history: crate::search_history::SearchHistory,
-    pub mcp_status: Vec<crate::infrastructure::McpServerStatus>,
+    pub mcp_status: Vec<crate::derived::McpServerStatus>,
     /// Installed Skills / Commands / Subagents from
     /// `~/.claude/{skills,commands,agents}/` + enabled plugin paths.
     /// Names bare; plugin entries namespaced `<plugin>:<resource>` to
@@ -1353,14 +1533,11 @@ pub struct AppState {
     /// Result of the most recent `spawn_clipboard_write`. The main loop
     /// polls this so a failure (no display server, no clipboard daemon)
     /// can overwrite the optimistic "Copied" toast with an error message.
-    pub clipboard_task: Option<crate::handlers::tasks::ClipboardTask>,
+    pub clipboard_task: Option<ClipboardTask>,
     pub data_limit: usize,
     pub animation_frame: usize,
     pub retention_warning: Option<RetentionWarning>,
     pub retention_warning_dismissed: bool,
-    /// Vertical scroll offset for the Session/Conv detail popup (`show_detail`).
-    /// Reset to 0 each time the popup is (re)opened.
-    pub session_detail_scroll: usize,
     /// "Recent conversation" preview for the Session Detail popup: the last few
     /// `(role, one-line text)` messages, loaded once per session in the
     /// background. `None` while loading. `session_detail_recent_for` records
@@ -1376,7 +1553,14 @@ pub struct AppState {
         Option<std::time::SystemTime>,
         Option<crate::session_state::CacheTail>,
     )>,
-    pub insights_panel: usize,
+    pub insights_panel: InsightsPanel,
+    /// How many months the Monthly window sits before the newest; the panel
+    /// and its detail popup share it, and each draw clamps it to the history.
+    pub insights_months_back: usize,
+    /// The first panel a stacked tab shows, per tab. It moves only when the
+    /// focused panel would leave the screen, so focus moving between panels
+    /// already on screen does not scroll.
+    pub stack_start: StackStart,
     pub toast_message: Option<String>,
     pub toast_time: Option<std::time::Instant>,
     /// Painted in the warning color and held longer than a confirmation.
@@ -1490,7 +1674,53 @@ pub(crate) fn build_verified_project_paths(
     map
 }
 
+/// Whether a transcript's session has a `claude` process on this machine.
+pub(crate) enum ProcessState<'a> {
+    /// No Live poll has answered recently, so neither claim is safe.
+    Unknown,
+    NotRunning,
+    /// The live process and, once a poll measured it, its process tree.
+    Running(
+        &'a crate::infrastructure::live_sessions::LiveSession,
+        Option<&'a crate::infrastructure::processes::ProcessGroup>,
+    ),
+}
+
+/// Older than this, the Live list may describe processes long gone or miss
+/// new ones; the poll runs every few seconds when healthy.
+const LIVE_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl AppState {
+    /// The live process holding `session_id`, matched on the id its
+    /// `~/.claude/sessions/<pid>.json` records.
+    pub(crate) fn running_session(
+        &self,
+        session_id: &str,
+    ) -> Option<&crate::infrastructure::live_sessions::LiveSession> {
+        self.live_active
+            .iter()
+            .find(|s| s.is_live && s.session_id == session_id)
+    }
+
+    /// Resuming a running session opens a second copy of it, so every view
+    /// of a transcript asks here rather than reading `live_active` itself.
+    pub(crate) fn process_state(&self, transcript: &std::path::Path) -> ProcessState<'_> {
+        if self
+            .live_polled_at
+            .is_none_or(|t| t.elapsed() > LIVE_STALE_AFTER)
+        {
+            return ProcessState::Unknown;
+        }
+        match transcript
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|id| self.running_session(id))
+        {
+            Some(s) => ProcessState::Running(s, self.live_processes.live.get(&s.session_id)),
+            None => ProcessState::NotRunning,
+        }
+    }
+
     /// The only cd target `claude -r <id>` can resolve for this transcript:
     /// the real path whose official slug equals the parent dir name. `None`
     /// when no witness verified or the dir is gone — callers say so honestly
@@ -1656,6 +1886,17 @@ impl AppState {
             *s = scroll;
         }
     }
+    pub(crate) fn daily_breakdown_scroll(&self) -> usize {
+        match &self.active_popup {
+            ActivePopup::DailyBreakdown { scroll } => *scroll,
+            _ => 0,
+        }
+    }
+    pub(crate) fn set_daily_breakdown_scroll(&mut self, scroll: usize) {
+        if let ActivePopup::DailyBreakdown { scroll: s } = &mut self.active_popup {
+            *s = scroll;
+        }
+    }
     pub(crate) fn day_activity_cursor(&self) -> usize {
         match &self.active_popup {
             ActivePopup::DayActivity { cursor, .. } => *cursor,
@@ -1736,39 +1977,65 @@ impl AppState {
         matches!(self.active_popup, ActivePopup::Summary { .. })
     }
     pub fn show_detail(&self) -> bool {
-        matches!(self.active_popup, ActivePopup::Detail { .. })
+        matches!(self.active_popup, ActivePopup::Detail(_))
     }
     /// Closes the session detail, back to the Activity popup it came from.
     pub(crate) fn close_detail(&mut self) {
         self.active_popup = match std::mem::take(&mut self.active_popup) {
-            ActivePopup::Detail {
+            ActivePopup::Detail(DetailPopup {
                 back: Some(DetailBack::DayActivity { scroll, cursor }),
-            } => ActivePopup::DayActivity { scroll, cursor },
-            ActivePopup::Detail {
+                ..
+            }) => ActivePopup::DayActivity { scroll, cursor },
+            ActivePopup::Detail(DetailPopup {
                 back:
                     Some(DetailBack::ProjectDetail {
                         path,
                         scroll,
                         cursor,
                     }),
-            } => ActivePopup::ProjectDetail {
+                ..
+            }) => ActivePopup::ProjectDetail {
                 path,
                 scroll,
                 cursor,
             },
             _ => ActivePopup::None,
         };
-        self.session_detail_override = None;
-        self.session_detail_live_extra = None;
+    }
+    /// Shows `tab`, closing any popup open over the one it leaves.
+    pub(crate) fn switch_tab(&mut self, tab: Tab) {
+        // Reads `show_summary()`, so it runs before the popup is cleared.
+        if self.show_summary() || self.generating_summary {
+            self.clear_summary();
+        }
+        self.active_popup = ActivePopup::None;
+        self.tab = tab;
+    }
+    pub(crate) fn detail_popup(&self) -> Option<&DetailPopup> {
+        match &self.active_popup {
+            ActivePopup::Detail(d) => Some(d),
+            _ => None,
+        }
+    }
+    pub(crate) fn session_detail_scroll(&self) -> usize {
+        self.detail_popup().map_or(0, |d| d.scroll)
+    }
+    pub(crate) fn set_session_detail_scroll(&mut self, scroll: usize) {
+        if let ActivePopup::Detail(d) = &mut self.active_popup {
+            d.scroll = scroll;
+        }
     }
     pub fn show_dashboard_detail(&self) -> bool {
-        self.active_popup == ActivePopup::DashboardDetail
+        matches!(self.active_popup, ActivePopup::DashboardDetail)
     }
     pub fn show_insights_detail(&self) -> bool {
         matches!(self.active_popup, ActivePopup::InsightsDetail { .. })
     }
     pub fn show_day_activity(&self) -> bool {
         matches!(self.active_popup, ActivePopup::DayActivity { .. })
+    }
+    pub fn show_daily_breakdown(&self) -> bool {
+        matches!(self.active_popup, ActivePopup::DailyBreakdown { .. })
     }
     pub fn show_filter_popup(&self) -> bool {
         matches!(self.active_popup, ActivePopup::FilterPopup { .. })
@@ -1827,7 +2094,7 @@ impl AppState {
 
     /// When the view's MCP servers are judged stale; see `stale_reference`.
     pub(crate) fn stale_reference(&self) -> chrono::DateTime<chrono::Utc> {
-        crate::infrastructure::stale_reference(self.period_filter.date_range().1)
+        crate::derived::stale_reference(self.period_filter.date_range().1)
     }
 
     /// Single source of truth for "active days" — calendar days with at
@@ -1844,6 +2111,31 @@ impl AppState {
             .date_range()
             .1
             .map_or(today, |end| end.min(today))
+    }
+
+    /// Whether `date` lies in the view. A day outside it is not an idle day:
+    /// averaging it in as zero sinks every figure taken across it.
+    pub(crate) fn view_covers(&self, date: NaiveDate, today: NaiveDate) -> bool {
+        let start = self.period_filter.date_range().0;
+        start.is_none_or(|s| date >= s) && date <= self.view_end(today)
+    }
+
+    /// Whether any day of `month_start`'s month lies in the view.
+    pub(crate) fn view_overlaps_month(&self, month_start: NaiveDate) -> bool {
+        use chrono::Datelike;
+        let (start, end) = self.period_filter.date_range();
+        let month_end = month_start
+            .with_day(crate::aggregator::days_in_month(month_start))
+            .unwrap_or(month_start);
+        start.is_none_or(|s| month_end >= s) && end.is_none_or(|e| month_start <= e)
+    }
+
+    /// Whether the view holds today's month from its first day through today,
+    /// which a running month total and its forecast both assume.
+    pub(crate) fn view_covers_month_to_date(&self, today: NaiveDate) -> bool {
+        use chrono::Datelike;
+        let first = today.with_day(1).unwrap_or(today);
+        self.view_covers(first, today) && self.view_covers(today, today)
     }
 
     /// Days from the view's first active day through its last, idle days
@@ -2017,8 +2309,6 @@ impl AppState {
             selected_day: 0,
             selected_session: 0,
             active_popup: ActivePopup::None,
-            session_detail_override: None,
-            session_detail_live_extra: None,
             live_active: Vec::new(),
             live_paused: Vec::new(),
             live_selected: 0,
@@ -2027,7 +2317,10 @@ impl AppState {
             live_paused_scroll: 0,
             live_has_snapshot_history,
             live_sessions_task: None,
+            live_processes: Default::default(),
+            process_scanner: None,
             live_last_update: None,
+            live_polled_at: None,
             live_cache: LiveCaches::new(),
             prior_run_alive,
             live_view_snapshot_offset: 0,
@@ -2040,10 +2333,7 @@ impl AppState {
             show_conversation: false,
             summary_content: String::new(),
             summary_type: None,
-            daily_breakdown_open: false,
             daily_panel: DailyPanel::Sessions,
-            daily_breakdown_scroll: 0,
-            daily_breakdown_max_scroll: 0,
             generating_summary: false,
             summary_task: None,
             loading: true,
@@ -2051,6 +2341,8 @@ impl AppState {
             cache_stats: None,
             dashboard_panel: DashPanel::Costs,
             dashboard_scroll: PerPanel::default(),
+            activity_weeks_back: 0,
+            activity_heatmap_moved: false,
             dashboard_viewport: PerPanel::default(),
             activity_view_weekly: false,
             show_empty_days: false,
@@ -2063,6 +2355,7 @@ impl AppState {
             search_select_all: false,
             search_results: Vec::new(),
             search_selected: 0,
+            search_scroll: 0,
             search_task: None,
             searching: false,
             search_preview_mode: false,
@@ -2091,12 +2384,13 @@ impl AppState {
             animation_frame: 0,
             retention_warning: crate::infrastructure::check_cleanup_period(),
             retention_warning_dismissed: false,
-            session_detail_scroll: 0,
             session_detail_recent: None,
             session_detail_recent_task: None,
             session_detail_recent_for: None,
             session_detail_cache: None,
-            insights_panel: 0,
+            insights_panel: InsightsPanel::Metrics,
+            insights_months_back: 0,
+            stack_start: StackStart::default(),
             toast_message: None,
             toast_time: None,
             toast_warning: false,
@@ -2165,7 +2459,7 @@ impl AppState {
         self.daily_costs = data.daily_costs;
         self.cache_stats = Some(data.cache_stats);
         self.last_data_update = Some(std::time::Instant::now());
-        self.mcp_status = crate::infrastructure::compute_mcp_status(&self.original_daily_groups);
+        self.mcp_status = crate::derived::compute_mcp_status(&self.original_daily_groups);
         self.configured_resources = crate::infrastructure::discover_configured_resources();
         self.tool_last_used = crate::aggregator::compute_tool_last_used(&self.daily_groups);
         self.rebuild_project_list();
@@ -2258,7 +2552,7 @@ impl AppState {
 
         // The view's own calls and last uses; staleness is then judged at the
         // view's end (`stale_reference`), so a past range is not all stale.
-        self.mcp_status = crate::infrastructure::compute_mcp_status(&self.daily_groups);
+        self.mcp_status = crate::derived::compute_mcp_status(&self.daily_groups);
 
         if self.selected_day >= self.daily_groups.len() {
             self.selected_day = self.daily_groups.len().saturating_sub(1);
@@ -2307,13 +2601,13 @@ impl AppState {
             std::collections::HashMap::new();
         for (name, _, _) in &list {
             *basename_counts
-                .entry(crate::ui::shorten_project(name))
+                .entry(crate::text::shorten_project(name))
                 .or_insert(0) += 1;
         }
         self.project_labels = list
             .iter()
             .map(|(name, _, _)| {
-                let basename = crate::ui::shorten_project(name);
+                let basename = crate::text::shorten_project(name);
                 let label = if basename_counts.get(basename).copied().unwrap_or(0) <= 1 {
                     basename.to_string()
                 } else {
@@ -2344,7 +2638,7 @@ impl AppState {
         self.project_labels
             .get(name)
             .cloned()
-            .unwrap_or_else(|| crate::ui::shorten_project(name).to_string())
+            .unwrap_or_else(|| crate::text::shorten_project(name).to_string())
     }
 }
 
@@ -2699,5 +2993,35 @@ mod dash_panel_tests {
         for p in DashPanel::ALL {
             assert_eq!(p.step(true).step(false), p, "{p:?}");
         }
+    }
+}
+
+/// A clipboard write in flight. The text rides along so a failed write can be
+/// resent through the terminal ([`osc52`]) from the main thread.
+pub struct ClipboardTask {
+    pub(crate) rx: mpsc::Receiver<Result<(), String>>,
+    pub(crate) text: String,
+}
+
+pub(crate) fn has_blocking_popup(state: &AppState) -> bool {
+    use crate::ActivePopup::{
+        DailyBreakdown, DashboardDetail, DayActivity, Detail, FilterPopup, Help, InsightsDetail,
+        None, ProjectDetail, ProjectPopup, Summary, TitleEdit,
+    };
+    // Exhaustive so a new ActivePopup variant forces a blocking/non-blocking
+    // decision here. FilterPopup / ProjectPopup are non-blocking (clicks fall
+    // through to the underlying tab); the detail/help overlays and the modal
+    // title editor block.
+    match &state.active_popup {
+        Help { .. }
+        | ProjectDetail { .. }
+        | Summary { .. }
+        | Detail { .. }
+        | DashboardDetail
+        | InsightsDetail { .. }
+        | DayActivity { .. }
+        | DailyBreakdown { .. }
+        | TitleEdit { .. } => true,
+        None | FilterPopup { .. } | ProjectPopup { .. } => false,
     }
 }

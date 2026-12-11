@@ -1,4 +1,4 @@
-//! Mouse-event handlers extracted from `main.rs::run`. Same conventions as
+//! Mouse-event handlers. Same conventions as
 //! `keyboard.rs`: `&mut AppState` only, no return value, callers route by
 //! `MouseEventKind`.
 
@@ -13,7 +13,7 @@ pub(crate) fn in_area(column: u16, row: u16, area: &ratatui::layout::Rect) -> bo
 
 /// Handles a left-click — dispatches to the topmost popup, then to tab/panel
 /// areas, finally to the conversation list. Click outside any handled region
-/// dismisses the topmost overlay (per [`crate::dismiss_overlay`]).
+/// dismisses the topmost overlay (per [`crate::handlers::dispatch::dismiss_overlay`]).
 pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
     // Popups are topmost - check them first
     if state.show_filter_popup() {
@@ -22,7 +22,7 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
         // leaving filter_input_mode orphaned. dismiss_overlay exits input
         // mode first (the popup stays open), matching Esc.
         if state.filter_input_mode() {
-            crate::dismiss_overlay(state);
+            crate::handlers::dispatch::dismiss_overlay(state);
             return;
         }
         if let Some(area) = state.layout.filter_popup_area
@@ -35,7 +35,7 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
             }
             return;
         }
-        crate::dismiss_overlay(state);
+        crate::handlers::dispatch::dismiss_overlay(state);
         return;
     }
 
@@ -54,26 +54,16 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
             }
             return;
         }
-        crate::dismiss_overlay(state);
+        crate::handlers::dispatch::dismiss_overlay(state);
         return;
     }
 
     if state.search_mode
         && !state.search_results.is_empty()
-        && let Some(area) = state.layout.search_results_area
+        && let Some((area, scroll_start, item_height)) = state.layout.search_results_area
         && in_area(column, row, &area)
     {
-        let item_height = 2usize;
-        let visible_items = area.height.saturating_sub(2) as usize / item_height;
-        let scroll_start = if visible_items > 0 && state.search_selected >= visible_items {
-            state.search_selected - visible_items + 1
-        } else {
-            0
-        };
-        // `search_results_area` is the inner sub-rect whose block has no top
-        // border (Borders::LEFT|RIGHT|BOTTOM), so the first result line draws
-        // at `area.y` itself — there is no header row to subtract. Each result
-        // spans `item_height` rows.
+        // The results block has no top border: the first result starts at `area.y`.
         let relative_row = (row - area.y) as usize;
         let clicked_idx = scroll_start + relative_row / item_height;
         if clicked_idx < state.search_results.len() {
@@ -134,7 +124,7 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
         if popup_area.is_some_and(|a| in_area(column, row, &a)) {
             return;
         }
-        crate::dismiss_overlay(state);
+        crate::handlers::dispatch::dismiss_overlay(state);
         return;
     }
 
@@ -174,17 +164,27 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
             }
         });
         if let Some(tab) = clicked_tab {
-            // clear_summary() must run BEFORE the popup is cleared — it reads
-            // show_summary() to decide whether there is summary state to drop.
-            if state.show_summary() || state.generating_summary {
-                state.clear_summary();
-            }
-            state.active_popup = crate::ActivePopup::None;
-            state.daily_breakdown_open = false;
-            state.daily_breakdown_scroll = 0;
-            state.tab = tab;
+            state.switch_tab(tab);
             return;
         }
+    }
+
+    // A stacked tab's panel strip: a name, or an `▲` / `▼` end, focuses its
+    // panel, and the stack scrolls that panel on screen.
+    if let Some((target, _)) = state
+        .layout
+        .stack_strip
+        .iter()
+        .find(|(_, area)| in_area(column, row, area))
+        .copied()
+    {
+        match target {
+            crate::StripTarget::Dashboard(panel) => state.dashboard_panel = panel,
+            crate::StripTarget::Daily(panel) => state.daily_panel = panel,
+            crate::StripTarget::Insights(panel) => state.insights_panel = panel,
+            crate::StripTarget::Conversation(pane) => state.active_pane_index = pane,
+        }
+        return;
     }
 
     // Check if click is on session list title (mode toggle) in conversation view
@@ -206,14 +206,9 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
 
     // Check if click is on session list (in conversation view)
     if state.show_conversation
-        && state.tab == Tab::Daily
-        && let Some((area, scroll, item_height)) = state.layout.session_list_area
-        && in_area(column, row, &area)
+        && let Some(clicked_idx) = session_list_row(state, column, row)
     {
-        let relative_y = (row - area.y) as usize;
-        let clicked_idx = scroll + relative_y / item_height;
-        let session_count = crate::get_conv_session_count(state);
-        if clicked_idx < session_count {
+        if clicked_idx < session_list_len(state) {
             state.selected_session = clicked_idx;
         }
         state.active_pane_index = None;
@@ -225,42 +220,23 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
         // [i] button: per-pane right-aligned indicator on the info-area
         // summary row. Coords must match draw_conversation_pane's info_rect
         // (top-right of pane, occupies 3 cells just inside the right border).
-        for (idx, area) in state.layout.pane_areas.iter().enumerate() {
-            let has_session = state.panes.get(idx).is_some_and(|p| p.file_path.is_some());
-            if !has_session {
-                continue;
-            }
-            let btn_left = area.x + area.width.saturating_sub(4);
-            let btn_right = area.x + area.width.saturating_sub(1);
-            let btn_row = area.y + 1;
-            if row == btn_row && column >= btn_left && column < btn_right {
+        for (idx, hit) in state.layout.pane_areas.iter().enumerate() {
+            if hit.info_button.is_some_and(|b| in_area(column, row, &b)) {
                 state.active_pane_index = Some(idx);
-                state.active_popup = crate::ActivePopup::Detail { back: None };
-                state.session_detail_scroll = 0;
+                state.active_popup = crate::ActivePopup::detail(None);
                 return;
             }
         }
 
-        for (idx, area) in state.layout.pane_areas.iter().enumerate() {
-            if in_area(column, row, area) {
+        for (idx, hit) in state.layout.pane_areas.iter().enumerate() {
+            if in_area(column, row, &hit.area) {
                 state.active_pane_index = Some(idx);
-                // Conversation lines start below the top border AND the
-                // session info header (3 lines when the pane has a loaded
-                // session, 0 otherwise) — mirror `draw_conversation_pane`'s
-                // `inner.y = area.y + 1 + info_height`. Computed before the
-                // `get_mut` below to avoid a borrow conflict.
-                let info_height: u16 =
-                    if state.panes.get(idx).is_some_and(|p| p.file_path.is_some()) {
-                        3
-                    } else {
-                        0
-                    };
-                let content_y = area.y + 1 + info_height;
-                if row >= content_y
+                if let Some(content) = hit.content
+                    && in_area(column, row, &content)
                     && let Some(pane) = state.panes.get_mut(idx)
                     && !pane.message_lines.is_empty()
                 {
-                    let clicked_line = pane.scroll + (row - content_y) as usize;
+                    let clicked_line = pane.scroll + (row - content.y) as usize;
                     if let Some(msg_idx) = pane
                         .message_lines
                         .iter()
@@ -301,9 +277,9 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
 
     // Check if click is on an insights panel
     if state.tab == Tab::Insights && !state.show_conversation {
-        for (idx, area) in state.layout.insights_panel_areas.iter().enumerate() {
-            if in_area(column, row, area) {
-                state.insights_panel = idx;
+        for (panel, area) in state.layout.insights_panel_areas.clone() {
+            if in_area(column, row, &area) {
+                state.insights_panel = panel;
                 return;
             }
         }
@@ -333,58 +309,68 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     // Check if click is on a session in Daily view
-    if state.tab == Tab::Daily
-        && !state.show_conversation
-        && let Some((area, scroll, item_height)) = state.layout.session_list_area
-        && in_area(column, row, &area)
+    if !state.show_conversation
+        && let Some(clicked_idx) = session_list_row(state, column, row)
     {
-        // `session_list_area` records the OUTER bordered chunk (Borders::ALL),
-        // so the first list line draws at `area.y + 1` (inside the top border).
-        // Subtract that border row before dividing by `item_height`, otherwise
-        // a click on a session's line2 resolves to the next session.
-        let relative_y = (row - area.y).saturating_sub(1) as usize;
-        let clicked_idx = scroll + relative_y / item_height;
-        if let Some(group) = state.daily_groups.get(state.selected_day) {
-            let session_count = group.user_sessions().count();
-            if clicked_idx < session_count {
-                state.selected_session = clicked_idx;
-                state.daily_panel = crate::state::DailyPanel::Sessions;
-            }
+        if clicked_idx < session_list_len(state) {
+            state.selected_session = clicked_idx;
+            state.daily_panel = crate::state::DailyPanel::Sessions;
         }
         return;
     }
 
-    // Live tab session click. Active now and Recently paused render as two
-    // separate framed panels (`draw_live`); each panel body is `line 0 =
-    // header, rows at 1 + r*3`. Resolve which panel was clicked, then the
-    // shared per-row math gives the global `live_selected` index. Past view
-    // sets only `live_list_area` (single frame, base 0).
+    // A click focuses a day panel; its popup opens on Enter or a double-click,
+    // matching the session list.
+    if state.tab == Tab::Daily && !state.show_conversation {
+        let panels = [
+            (
+                state.layout.activity_panel_area,
+                crate::state::DailyPanel::Activity,
+            ),
+            (
+                state.layout.breakdown_panel_area,
+                crate::state::DailyPanel::Breakdown,
+            ),
+        ];
+        if let Some((_, panel)) = panels
+            .into_iter()
+            .find(|(area, _)| area.is_some_and(|a| in_area(column, row, &a)))
+        {
+            state.daily_panel = panel;
+            return;
+        }
+    }
+
+    // Live tab session click. Active now and Recently paused are two framed
+    // panels, each body `line 0 = header, rows at 1 + r * row_height` (the
+    // draw records the height: narrow rows wrap to one more line). The panel
+    // clicked gives the global `live_selected` index; past view sets only
+    // `live_list_area` (single frame, base 0).
     if state.tab == Tab::Live {
         let active_count = state.live_active.len();
-        // (frame_inner_rect, scroll, row_count, global_base)
-        let frame = if let Some((area, scroll, count)) = state
+        // (frame_inner_rect, scroll, row_count, row_height, global_base)
+        let frame = if let Some((area, scroll, count, row_h)) = state
             .layout
             .live_list_area
-            .filter(|(a, _, _)| in_area(column, row, a))
+            .filter(|(a, ..)| in_area(column, row, a))
         {
-            Some((area, scroll, count, 0usize))
-        } else if let Some((area, scroll)) = state
+            Some((area, scroll, count, row_h, 0usize))
+        } else if let Some((area, scroll, row_h)) = state
             .layout
             .live_paused_list_area
-            .filter(|(a, _)| in_area(column, row, a))
+            .filter(|(a, ..)| in_area(column, row, a))
         {
-            Some((area, scroll, state.live_paused.len(), active_count))
+            Some((area, scroll, state.live_paused.len(), row_h, active_count))
         } else {
             None
         };
-        if let Some((area, scroll, count, base)) = frame {
-            const ROW_H: usize = 3;
+        if let Some((area, scroll, count, row_h, base)) = frame {
             let line_idx = scroll + (row - area.y) as usize;
             // Line 0 is the panel's info header; rows start at line 1. A click
             // on the header (or on a filler line when the panel is empty)
             // resolves to no session.
             if line_idx >= 1 {
-                let r = (line_idx - 1) / ROW_H;
+                let r = (line_idx - 1) / row_h.max(1);
                 if r < count {
                     state.live_selected = base + r;
                 }
@@ -394,7 +380,7 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     // Click on empty area dismisses topmost overlay
-    crate::dismiss_overlay(state);
+    crate::handlers::dispatch::dismiss_overlay(state);
 }
 
 /// The session row under the pointer in a popup with a session cursor.
@@ -437,7 +423,7 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
         // Same modal rule as single-click: never let a double-click fall
         // through to the UI underneath while date input is active.
         if state.filter_input_mode() {
-            crate::dismiss_overlay(state);
+            crate::handlers::dispatch::dismiss_overlay(state);
             return;
         }
         crate::handlers::keyboard::choose_filter_row(state);
@@ -447,7 +433,7 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
     if state.show_title_edit() {
         // Modal text input: a double-click must never fall through to open a
         // session underneath — absorb it (dismiss, matching Esc).
-        crate::dismiss_overlay(state);
+        crate::handlers::dispatch::dismiss_overlay(state);
         return;
     }
 
@@ -463,7 +449,10 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     if state.search_mode && !state.search_results.is_empty() {
-        crate::handlers::keyboard::open_search_hit(state, crate::open_conversation_in_pane);
+        crate::handlers::keyboard::open_search_hit(
+            state,
+            crate::handlers::pane::open_conversation_in_pane,
+        );
         return;
     }
 
@@ -496,37 +485,21 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     if state.show_conversation
-        && state.tab == Tab::Daily
-        && let Some((area, scroll, item_height)) = state.layout.session_list_area
-        && in_area(column, row, &area)
+        && let Some(clicked_idx) = session_list_row(state, column, row)
     {
-        let relative_y = (row - area.y) as usize;
-        let clicked_idx = scroll + relative_y / item_height;
-        let session_count = crate::get_conv_session_count(state);
-        if clicked_idx < session_count {
+        if clicked_idx < session_list_len(state) {
             state.selected_session = clicked_idx;
-            crate::open_conversation_in_pane(state);
+            crate::handlers::pane::open_conversation_in_pane(state);
         }
         return;
     }
 
     if !state.show_conversation
-        && state.tab == Tab::Daily
-        && let Some((area, scroll, item_height)) = state.layout.session_list_area
-        && in_area(column, row, &area)
+        && let Some(clicked_idx) = session_list_row(state, column, row)
     {
-        // `session_list_area` is the OUTER bordered chunk, so the first row sits
-        // at `area.y + 1`; drop that border row before dividing (mirrors the
-        // single-click handler — without it line2 opens the next session).
-        let relative_y = (row - area.y).saturating_sub(1) as usize;
-        let clicked_idx = scroll + relative_y / item_height;
-        if let Some(group) = state.daily_groups.get(state.selected_day) {
-            let session_count = group.user_sessions().count();
-            if clicked_idx < session_count {
-                state.selected_session = clicked_idx;
-                state.active_popup = crate::ActivePopup::Detail { back: None };
-                state.session_detail_scroll = 0;
-            }
+        if clicked_idx < session_list_len(state) {
+            state.selected_session = clicked_idx;
+            state.active_popup = crate::ActivePopup::detail(None);
         }
         return;
     }
@@ -550,8 +523,7 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
         && in_area(column, row, &area)
     {
         state.daily_panel = crate::state::DailyPanel::Breakdown;
-        state.daily_breakdown_open = true;
-        state.daily_breakdown_scroll = 0;
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 0 };
         return;
     }
 
@@ -560,11 +532,11 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
         let in_list = state
             .layout
             .live_list_area
-            .is_some_and(|(a, _, _)| in_area(column, row, &a))
+            .is_some_and(|(a, ..)| in_area(column, row, &a))
             || state
                 .layout
                 .live_paused_list_area
-                .is_some_and(|(a, _)| in_area(column, row, &a));
+                .is_some_and(|(a, ..)| in_area(column, row, &a));
         if in_list {
             crate::handlers::pane::open_live_session_detail(state);
         }
@@ -582,9 +554,9 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     if !state.show_conversation && state.tab == Tab::Insights {
-        for (idx, area) in state.layout.insights_panel_areas.iter().enumerate() {
-            if in_area(column, row, area) {
-                state.insights_panel = idx;
+        for (panel, area) in state.layout.insights_panel_areas.clone() {
+            if in_area(column, row, &area) {
+                state.insights_panel = panel;
                 state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
                 return;
             }
@@ -665,10 +637,20 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
 
     if state.show_detail() {
         if up {
-            state.session_detail_scroll = state.session_detail_scroll.saturating_sub(1);
+            state.set_session_detail_scroll(state.session_detail_scroll().saturating_sub(1));
         } else {
-            state.session_detail_scroll = state.session_detail_scroll.saturating_add(1);
+            state.set_session_detail_scroll(state.session_detail_scroll().saturating_add(1));
         }
+        return;
+    }
+
+    if state.show_daily_breakdown() {
+        let scroll = state.daily_breakdown_scroll();
+        state.set_daily_breakdown_scroll(if up {
+            scroll.saturating_sub(SCROLL_LINES)
+        } else {
+            scroll.saturating_add(SCROLL_LINES)
+        });
         return;
     }
 
@@ -697,16 +679,7 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
     }
 
     if state.show_dashboard_detail() {
-        if up {
-            state.dashboard_scroll[state.dashboard_panel] =
-                state.dashboard_scroll[state.dashboard_panel].saturating_sub(1);
-        } else {
-            let max_items = crate::dashboard_max_items(state);
-            let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
-            if *scroll + 1 < max_items {
-                *scroll += 1;
-            }
-        }
+        crate::view_model::dashboard::step_dashboard_scroll(state, up);
         return;
     }
 
@@ -714,7 +687,7 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
         if let Some((area, _, _)) = state.layout.session_list_area
             && in_area(column, row, &area)
         {
-            let max = crate::get_conv_session_count(state).saturating_sub(1);
+            let max = crate::view_model::session::get_conv_session_count(state).saturating_sub(1);
             if up {
                 state.selected_session = state.selected_session.saturating_sub(1);
             } else if state.selected_session < max {
@@ -723,8 +696,8 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
             return;
         }
 
-        for (idx, area) in state.layout.pane_areas.iter().enumerate() {
-            if in_area(column, row, area) {
+        for (idx, hit) in state.layout.pane_areas.iter().enumerate() {
+            if in_area(column, row, &hit.area) {
                 if let Some(pane) = state.panes.get_mut(idx) {
                     if up {
                         pane.scroll = pane.scroll.saturating_sub(SCROLL_LINES);
@@ -734,7 +707,8 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
                         // onto the last message, not the visible row.
                         let max_scroll =
                             pane.rendered.as_ref().map_or(usize::MAX, |(lines, _, _)| {
-                                lines.len().saturating_sub(area.height as usize)
+                                let rows = hit.content.unwrap_or(hit.area).height;
+                                lines.len().saturating_sub(usize::from(rows))
                             });
                         pane.scroll = pane.scroll.saturating_add(SCROLL_LINES).min(max_scroll);
                     }
@@ -763,13 +737,22 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
     if state.tab == Tab::Dashboard {
         for (panel, area) in state.layout.dashboard_panel_areas.clone() {
             if in_area(column, row, &area) {
-                let activity = panel == crate::DashPanel::Activity;
-                let (scroll_up, scroll_down) = if activity { (!up, up) } else { (up, !up) };
-                if scroll_up {
+                if panel == crate::DashPanel::Activity {
+                    // Older weeks sit up the wheel, as on ↑; the loop clamps the far end.
+                    state.activity_weeks_back = if up {
+                        state.activity_weeks_back.saturating_add(1)
+                    } else {
+                        state.activity_weeks_back.saturating_sub(1)
+                    };
+                    state.activity_heatmap_moved = true;
+                    return;
+                }
+                if up {
                     state.dashboard_scroll[panel] = state.dashboard_scroll[panel].saturating_sub(1);
-                } else if scroll_down {
+                } else {
                     let today = chrono::Local::now().date_naive();
-                    let max_items = crate::ui::dashboard::panel_item_count(state, panel, today);
+                    let max_items =
+                        crate::view_model::dashboard::panel_item_count(state, panel, today);
                     if state.dashboard_scroll[panel] + 1 < max_items {
                         state.dashboard_scroll[panel] += 1;
                     }
@@ -779,39 +762,93 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
         }
     }
 
+    // The wheel is ↑↓ here too: on Monthly they step the month window.
+    if state.tab == Tab::Insights && state.insights_panel == crate::InsightsPanel::Monthly {
+        super::keyboard::step_months_back(state, !up);
+        return;
+    }
+
     if state.tab == Tab::Live {
         // Scroll = j/k. The draw pass moves `live_scroll` to keep the
         // selection in view, so only `live_selected` needs the nudge.
-        crate::step_live_selection(state, up);
+        crate::view_model::live::step_live_selection(state, up);
         return;
     }
 
     if state.tab == Tab::Daily {
-        if state.daily_breakdown_open {
-            if up {
-                state.daily_breakdown_scroll =
-                    state.daily_breakdown_scroll.saturating_sub(SCROLL_LINES);
-            } else if state.daily_breakdown_scroll < state.daily_breakdown_max_scroll {
-                state.daily_breakdown_scroll = (state.daily_breakdown_scroll + SCROLL_LINES)
-                    .min(state.daily_breakdown_max_scroll);
-            }
-        } else {
-            let max = state
-                .daily_groups
-                .get(state.selected_day)
-                .map_or(0, |g| g.user_sessions().count().saturating_sub(1));
-            if up {
-                state.selected_session = state.selected_session.saturating_sub(1);
-            } else if state.selected_session < max {
-                state.selected_session += 1;
-            }
+        let max = state
+            .daily_groups
+            .get(state.selected_day)
+            .map_or(0, |g| g.user_sessions().count().saturating_sub(1));
+        if up {
+            state.selected_session = state.selected_session.saturating_sub(1);
+        } else if state.selected_session < max {
+            state.selected_session += 1;
         }
+    }
+}
+
+/// The Daily session list's row under the pointer, `None` off the list. The
+/// Daily tab records its bordered outer chunk, so its first row sits one line
+/// below `area.y`; skipping that line keeps a session's second line on it.
+fn session_list_row(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    if state.tab != Tab::Daily {
+        return None;
+    }
+    let (area, scroll, item_height) = state.layout.session_list_area?;
+    if !in_area(column, row, &area) {
+        return None;
+    }
+    let border = u16::from(!state.show_conversation);
+    Some(scroll + (row - area.y).saturating_sub(border) as usize / item_height)
+}
+
+fn session_list_len(state: &AppState) -> usize {
+    if state.show_conversation {
+        crate::view_model::session::get_conv_session_count(state)
+    } else {
+        state
+            .daily_groups
+            .get(state.selected_day)
+            .map_or(0, |g| g.user_sessions().count())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Clicking a tab drops a summary still generating for the tab it leaves,
+    // as the tab keys do.
+    #[test]
+    fn clicking_a_tab_drops_a_summary_in_progress() {
+        let mut state = make_test_app_state(Vec::new());
+        state.layout.tab_areas = vec![(Tab::Daily, Rect::new(10, 0, 8, 1))];
+        state.generating_summary = true;
+        state.summary_content = "partial".to_string();
+        handle_mouse_click(&mut state, 12, 0);
+        assert!(state.tab == Tab::Daily);
+        assert!(!state.generating_summary);
+        assert!(state.summary_content.is_empty());
+    }
+
+    // On Monthly the wheel steps the month window as ↑↓ do; on another
+    // Insights panel it leaves the window alone.
+    #[test]
+    fn the_wheel_steps_the_monthly_window() {
+        let mut state = make_test_app_state(Vec::new());
+        state.tab = Tab::Insights;
+        state.layout.insights_months_max = 5;
+        state.insights_panel = crate::InsightsPanel::Weekly;
+        handle_mouse_scroll(&mut state, 0, 0, false);
+        assert_eq!(state.insights_months_back, 0);
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        handle_mouse_scroll(&mut state, 0, 0, false);
+        handle_mouse_scroll(&mut state, 0, 0, false);
+        assert_eq!(state.insights_months_back, 2, "down steps older");
+        handle_mouse_scroll(&mut state, 0, 0, true);
+        assert_eq!(state.insights_months_back, 1, "up steps newer");
+    }
 
     #[test]
     fn the_wheel_reaches_the_last_project_past_the_all_row() {
@@ -905,6 +942,25 @@ mod tests {
     }
 
     #[test]
+    fn a_day_panel_click_focuses_it_without_opening() {
+        let area = Rect {
+            x: 0,
+            y: 2,
+            width: 70,
+            height: 8,
+        };
+        let mut state = daily_state_for_click();
+        state.layout.activity_panel_area = Some(area);
+        state.layout.breakdown_panel_area = Some(Rect { x: 70, ..area });
+        handle_mouse_click(&mut state, 5, 4);
+        assert_eq!(state.daily_panel, crate::state::DailyPanel::Activity);
+        handle_mouse_click(&mut state, 80, 4);
+        assert_eq!(state.daily_panel, crate::state::DailyPanel::Breakdown);
+        assert!(!state.show_day_activity());
+        assert!(!state.show_daily_breakdown());
+    }
+
+    #[test]
     fn click_on_line2_of_info_column_does_not_open() {
         let mut state = daily_state_for_click();
         // Row 15 = line2 of session 0 (relative_y=2, line_in_session=1).
@@ -923,16 +979,15 @@ mod tests {
         let mut state = make_test_app_state(vec![group]);
         state.tab = Tab::Daily;
         state.show_conversation = true;
-        // One pane occupying right half: x=70, width=70. The info-area [i]
-        // button hits at row=area.y+1=6, cols [70+66, 70+69) = [136, 139).
+        // One pane on the right half, as the draw records it: the `[i]`
+        // button at row 6, cols [136, 139); the lines from row 9.
         let mut pane = crate::state::ConversationPane::default();
         pane.file_path = Some(session.file_path.clone());
         state.panes.push(pane);
-        state.layout.pane_areas = vec![Rect {
-            x: 70,
-            y: 5,
-            width: 70,
-            height: 30,
+        state.layout.pane_areas = vec![crate::state::PaneHit {
+            area: Rect::new(70, 5, 70, 30),
+            content: Some(Rect::new(71, 9, 68, 25)),
+            info_button: Some(Rect::new(136, 6, 3, 1)),
         }];
         state
     }
@@ -964,8 +1019,9 @@ mod tests {
     #[test]
     fn conv_info_button_click_ignored_without_session() {
         let mut state = conv_state_for_click();
-        // Drop the file_path so the pane has no session.
+        // A pane with no session draws no header, so no button.
         state.panes[0].file_path = None;
+        state.layout.pane_areas[0].info_button = None;
         handle_mouse_click(&mut state, 137, 6);
         assert!(
             !state.show_detail(),
@@ -1048,12 +1104,8 @@ mod tests {
         let mut state = make_test_app_state(vec![group]);
         state.search_mode = true;
         state.search_results = vec![mk_search_result(), mk_search_result(), mk_search_result()];
-        state.layout.search_results_area = Some(Rect {
-            x: 0,
-            y: 6,
-            width: 100,
-            height: 20,
-        });
+        let area = Rect::new(0, 6, 100, 20);
+        state.layout.search_results_area = Some((area, 0, 2));
         // No top border: result0 line1=6; result1 line1=8; result2 line1=10.
         handle_mouse_click(&mut state, 10, 8);
         assert_eq!(state.search_selected, 1, "click on result 1 must select 1");
@@ -1064,6 +1116,22 @@ mod tests {
             state.search_selected, 2,
             "click on result 2 line2 must select 2"
         );
+    }
+
+    // A narrow results area stacks each result on three rows.
+    #[test]
+    fn narrow_search_result_click_selects_by_three_row_items() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(); // lint-ok: date-literal
+        let group = make_daily_group(date, vec![make_session("p", None, None)]);
+        let mut state = make_test_app_state(vec![group]);
+        state.search_mode = true;
+        state.search_results = vec![mk_search_result(), mk_search_result(), mk_search_result()];
+        let area = Rect::new(0, 6, 40, 20);
+        state.layout.search_results_area = Some((area, 0, 3));
+        handle_mouse_click(&mut state, 10, 9);
+        assert_eq!(state.search_selected, 1);
+        handle_mouse_click(&mut state, 10, 14);
+        assert_eq!(state.search_selected, 2);
     }
 
     fn paused_live(id: &str) -> crate::infrastructure::live_sessions::LiveSession {
@@ -1105,6 +1173,7 @@ mod tests {
             },
             0,
             1,
+            3,
         ));
         // Paused frame (inner) below: body line 0 = info, rows at 1 + r*3.
         state.layout.live_paused_list_area = Some((
@@ -1115,6 +1184,7 @@ mod tests {
                 height: 20,
             },
             0,
+            3,
         ));
         // Active row 0 body line 1 → screen row 2 → global index 0.
         handle_mouse_click(&mut state, 10, 2);
@@ -1135,6 +1205,16 @@ mod tests {
             state.live_selected, 99,
             "paused info header click must not select a session"
         );
+
+        // Wrapped narrow rows are four lines: the recorded height moves the
+        // boundary, so body line 4 is still paused row 0 and line 5 row 1.
+        if let Some(paused) = &mut state.layout.live_paused_list_area {
+            paused.2 = 4;
+        }
+        handle_mouse_click(&mut state, 10, 11);
+        assert_eq!(state.live_selected, 1, "wrapped row 0 spans lines 1-4");
+        handle_mouse_click(&mut state, 10, 12);
+        assert_eq!(state.live_selected, 2, "wrapped row 1 starts at line 5");
     }
 
     // Conversation lines render below the 3-line session info header, so a
@@ -1202,6 +1282,27 @@ mod tests {
                 "fall-through: {popup:?}"
             );
         }
+    }
+
+    // The wheel on the heatmap steps it by week, older up the wheel.
+    #[test]
+    fn the_wheel_on_the_heatmap_steps_weeks() {
+        let mut state = make_test_app_state(Vec::new());
+        state.tab = Tab::Dashboard;
+        state.layout.dashboard_panel_areas = vec![(
+            crate::DashPanel::Activity,
+            ratatui::layout::Rect::new(0, 0, 20, 10),
+        )];
+        handle_mouse_scroll(&mut state, 5, 5, true);
+        handle_mouse_scroll(&mut state, 5, 5, true);
+        handle_mouse_scroll(&mut state, 5, 5, false);
+        assert_eq!(state.activity_weeks_back, 1);
+        assert!(state.activity_heatmap_moved);
+        assert_eq!(
+            state.dashboard_scroll[crate::DashPanel::Activity],
+            0,
+            "detail rows untouched"
+        );
     }
 
     #[test]

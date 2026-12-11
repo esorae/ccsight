@@ -9,9 +9,8 @@ mod file_discovery;
 pub mod live_diagnostic;
 pub mod live_sessions;
 pub mod live_snapshots;
-pub mod mcp_config;
+pub mod processes;
 pub mod resource_config;
-pub mod search_index;
 
 pub use cache::*;
 pub(crate) use ccsight::infrastructure::{atomic_write, atomic_write_with};
@@ -20,9 +19,9 @@ pub use ccsight::infrastructure::{
     search_history_path,
 };
 pub use cowork_source::{
-    cowork_session_id, is_cowork_audit_path, resolve_cowork_title, resolve_project_name,
+    is_cowork_audit_path, resolve_cowork_title, resolve_project_name, session_id,
 };
-pub use file_discovery::{FileDiscovery, RetentionWarning, check_cleanup_period};
-pub use mcp_config::{McpServerStatus, compute_mcp_status, stale_reference};
+pub use file_discovery::{
+    FileDiscovery, RetentionWarning, check_cleanup_period, claude_projects_dir,
+};
 pub use resource_config::{ConfiguredResources, discover_configured_resources};
-pub use search_index::SearchIndex;

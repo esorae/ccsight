@@ -40,10 +40,18 @@ pub fn discover_configured_resources() -> ConfiguredResources {
     collect_from_root(&home.join(".claude"), None, &mut out);
 
     // (2) Plugin scope.
-    let settings_path = home.join(".claude/settings.json");
-    let installed_path = home.join(".claude/plugins/installed_plugins.json");
+    for (plugin_name, install_path) in enabled_plugin_installs(&home) {
+        collect_from_root(&install_path, Some(&plugin_name), &mut out);
+    }
 
-    let enabled: Vec<String> = fs::read_to_string(&settings_path)
+    out
+}
+
+/// `(plugin name, install path)` of every enabled plugin, one per install
+/// record: side-by-side versions each declare their own resources and servers.
+pub fn enabled_plugin_installs(home: &Path) -> Vec<(String, PathBuf)> {
+    // enabledPlugins is `{ "<plugin>@<marketplace>": true|false }`.
+    let enabled: Vec<String> = fs::read_to_string(home.join(".claude/settings.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("enabledPlugins").cloned())
@@ -56,30 +64,26 @@ pub fn discover_configured_resources() -> ConfiguredResources {
         })
         .unwrap_or_default();
 
-    let installed: serde_json::Map<String, serde_json::Value> = fs::read_to_string(&installed_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("plugins").cloned())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let installed: serde_json::Map<String, serde_json::Value> =
+        fs::read_to_string(home.join(".claude/plugins/installed_plugins.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("plugins").cloned())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
 
-    for plug in &enabled {
-        let plugin_name = plug.split('@').next().unwrap_or(plug).to_string();
-        // A plugin can have multiple install records (different versions
-        // installed side-by-side, marketplace re-syncs). `mcp_config.rs`
-        // walks all of them; mirror that here so a skill / command / agent
-        // declared in any record is discovered.
-        let Some(records) = installed.get(plug).and_then(|v| v.as_array()) else {
+    let mut out = Vec::new();
+    for key in &enabled {
+        let plugin_name = key.split('@').next().unwrap_or(key);
+        let Some(records) = installed.get(key).and_then(|v| v.as_array()) else {
             continue;
         };
         for record in records {
-            let Some(install_path) = record.get("installPath").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            collect_from_root(Path::new(install_path), Some(&plugin_name), &mut out);
+            if let Some(path) = record.get("installPath").and_then(|v| v.as_str()) {
+                out.push((plugin_name.to_string(), PathBuf::from(path)));
+            }
         }
     }
-
     out
 }
 

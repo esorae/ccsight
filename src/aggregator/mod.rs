@@ -1,6 +1,5 @@
 pub(crate) mod buckets;
 pub(crate) mod grouping;
-pub(crate) mod language;
 pub(crate) mod pricing;
 pub(crate) mod stats;
 pub(crate) mod tool_category;
@@ -10,9 +9,10 @@ pub(crate) use buckets::{
     days_in_month, trailing_weeks, weekday_hour_avg,
 };
 
+pub use crate::tokens::TokenStats;
 pub use grouping::*;
 pub use pricing::*;
-pub use stats::{CacheStats, ProjectStats, Stats, TokenStats};
+pub use stats::{CacheStats, ProjectStats, Stats};
 pub use tool_category::*;
 
 /// The first cwd whose official slug matches the transcript's parent dir
@@ -111,6 +111,8 @@ mod tests {
                 usage: None,
                 model: model.map(std::string::ToString::to_string),
                 id: None,
+                stop_reason: None,
+                stop_details: Default::default(),
             }),
             summary: None,
             custom_title: None,

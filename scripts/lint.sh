@@ -59,6 +59,9 @@
 #   44  No bare subtraction inside `.repeat()` (bar fills)
 #   45  Toasts route through state.toast() (not raw toast_message)
 #   48  Credential-shaped literals in tracked files
+#   53  Scoped rule `paths:` that match no tracked file
+#   54  ui views never reach into another view
+#   55  Modules reference only lower layers
 
 set -e
 
@@ -74,7 +77,7 @@ ALL_RUST_FILES=$(find src -name '*.rs' -type f 2>/dev/null | sort | tr '\n' ' ')
 # UI subset — checks that target ratatui rendering patterns.
 UI_FILES=$(find src/ui -name '*.rs' -type f 2>/dev/null | sort | tr '\n' ' ')
 # Top-level docs that may also contain text we want to scrub for leaks.
-DOC_FILES=$(ls CLAUDE.md README.md 2>/dev/null | tr '\n' ' ')
+DOC_FILES=$(ls CLAUDE.md README.md .claude/rules/project/*.md 2>/dev/null | tr '\n' ' ')
 # Scripts carry prose too (demo vocabulary, tape captions) — same leak surface.
 SCRIPT_FILES=$(find scripts examples -type f \( -name '*.py' -o -name '*.sh' -o -name '*.tape' \) 2>/dev/null | sort | tr '\n' ' ')
 
@@ -118,11 +121,12 @@ for fname in '$UI_FILES'.split():
     for i, line in enumerate(lines):
         stripped = line.strip()
         if stripped.startswith('.title(') and 'Span::styled' not in stripped and 'Line::from' not in stripped:
-            content = stripped[7:].rstrip(';').rstrip(')').rstrip(',')
+            content = stripped[7:].rstrip(';,)')
             # Variables whose name ends in _line are by convention pre-built
             # ratatui Lines (carrying their own per-span styling), so a bare
-            # title(x_line) call is the right call. Skip them.
-            if content and not content.startswith('\"') and not content.startswith('Span') and not content.startswith('Line') and not content.endswith('_line'):
+            # title(x_line) call is the right call. Skip them, and fit_title,
+            # which only cuts the styled spans it is handed.
+            if content and not content.startswith('\"') and not content.startswith('Span') and not content.startswith('Line') and not content.endswith('_line') and 'fit_title(' not in content:
                 print(f'  {fname}:L{i+1}: {stripped}')
 " 2>/dev/null || true)
 if [ -n "$PLAIN_VAR_TITLES" ]; then
@@ -657,7 +661,7 @@ fi
 # (`/work/dev/foo` vs `/other/area/foo`), it loses the disambiguating context.
 # Render paths must go through `state.project_label`, which prepends the parent
 # dir on collision. Allowed call sites:
-#   - the `shorten_project` definition itself (`ui/mod.rs`)
+#   - the `shorten_project` definition itself (`text.rs`)
 #   - `unwrap_or_else(|| shorten_project(...))` fallback when `project_labels` is missing
 #   - `summary.rs` (AI prompt generation, single session, no list to disambiguate against)
 SHORTEN_DIRECT=$(python3 -c "
@@ -1415,6 +1419,144 @@ for fname in '$ALL_RUST_FILES'.split():
 if [ -n "$REAL_INDEX_IN_TESTS" ]; then
     echo "ERROR: test writes the real ~/.ccsight state — index: use SearchIndex::build_in with a temp dir; cache: use load_data_with + Cache::read_only:"
     echo "$REAL_INDEX_IN_TESTS"
+    ERRORS=$((ERRORS + 1))
+fi
+
+# 53. A scoped rule whose `paths:` match no tracked file. Claude loads a rule
+# only when it touches a matching file, so a renamed or deleted target makes
+# the rule silently never load again.
+STALE_RULE_PATHS=""
+for rule in .claude/rules/project/*.md; do
+    [ -f "$rule" ] || continue
+    globs=$(awk '/^---$/ { n++; next } n == 1 && /^ *- / { sub(/^ *- */, ""); print }' "$rule")
+    if [ -z "$globs" ]; then
+        STALE_RULE_PATHS="$STALE_RULE_PATHS$rule: no paths: frontmatter"$'\n'
+        continue
+    fi
+    while IFS= read -r glob; do
+        if [ -z "$(git ls-files -c -- ":(glob)$glob" 2>/dev/null | head -n 1)" ]; then
+            STALE_RULE_PATHS="$STALE_RULE_PATHS$rule: $glob"$'\n'
+        fi
+    done <<< "$globs"
+done
+if [ -n "$STALE_RULE_PATHS" ]; then
+    echo "ERROR: scoped rule paths match no tracked file — point them at the renamed file or drop the entry:"
+    printf '%s' "$STALE_RULE_PATHS"
+    ERRORS=$((ERRORS + 1))
+fi
+
+# 54. A ui view reaching into another view. The ui layers one way: views
+# (every `src/ui/*.rs` outside the shared set below) draw from the shared
+# layer, never from each other, so a helper two views need moves down to the
+# shared layer. Views import by name (`use super::{..}`, no glob), which keeps
+# the parent's view imports out of reach; a new ui file is a view by default.
+UI_LAYER=$(python3 -c "
+import os, re
+shared = {'mod', 'responsive', 'highlight', 'pane_search', 'charts'}
+names = sorted(f[:-3] for f in os.listdir('src/ui') if f.endswith('.rs'))
+views = [n for n in names if n not in shared]
+def code(path):
+    text = open(path).read()
+    i = text.find('\nmod tests {')
+    return re.sub(r'//[^\n]*', '', text if i < 0 else text[:i])
+mod = code('src/ui/mod.rs')
+from_views = set()
+for m in re.finditer(r'^(?:pub(?:\([^)]*\))? )?use (\w+)::([^;]+);', mod, re.M):
+    if m.group(1) in views:
+        from_views |= set(re.findall(r'\w+', m.group(2).split(' as ')[-1]))
+for v in views:
+    path = f'src/ui/{v}.rs'
+    body = code(path)
+    if re.search(r'^use super::\*;', body, re.M):
+        print(f'{path}: glob import from the ui root (import by name)')
+    for o in views:
+        if o != v and re.search(r'(?:(?<![\w:])|super::|crate::ui::)' + o + r'::', body):
+            print(f'{path}: reaches into the {o} view')
+    for m in re.finditer(r'^use super::\{?([^;]*)\}?;', body, re.M):
+        for n in sorted(set(re.findall(r'\w+', m.group(1))) & from_views):
+            print(f'{path}: imports {n}, which the ui root takes from a view')
+" 2>&1)
+if [ -n "$UI_LAYER" ]; then
+    echo "ERROR: a ui view depends on another view — move the shared helper into the shared layer (ui/mod.rs, charts, responsive, highlight, pane_search):"
+    echo "$UI_LAYER"
+    ERRORS=$((ERRORS + 1))
+fi
+
+# 55. A module reaching up the crate's layers. Each top-level module sits in
+# one layer below and references only modules in lower layers — never its
+# own layer's siblings, never `main.rs`'s items. A name re-exported at the
+# crate root counts as the module that defines it. A new module must be
+# placed in a layer before it can pass.
+LAYERS=$(python3 -c "
+import glob, os, re
+layers = [
+    ['domain', 'text', 'shell', 'language'],
+    ['parser', 'tokens'],
+    ['infrastructure'],
+    ['pins', 'search_history'],
+    ['aggregator'],
+    ['session_state', 'search', 'conversation', 'summary', 'cli'],
+    ['derived'],
+    ['state'],
+    ['view_model'],
+    ['ui', 'handlers'],
+    ['mcp', 'wait_run'],
+]
+rank = {m: i for i, layer in enumerate(layers) for m in layer}
+rank['main'] = len(layers)
+exempt = {'main', 'main_tests', 'lib', 'test_helpers'}
+def code(path):
+    text = open(path).read()
+    i = text.find('\nmod tests {')
+    return re.sub(r'//[^\n]*', '', text if i < 0 else text[:i])
+def top(path):
+    return path[4:].split('/')[0].removesuffix('.rs')
+for m in sorted({top(p) for p in glob.glob('src/**/*.rs', recursive=True)} - exempt - set(rank)):
+    print(f'src/{m}: not placed in a layer')
+def module_body(m):
+    path = f'src/{m}.rs' if os.path.exists(f'src/{m}.rs') else f'src/{m}/mod.rs'
+    return code(path)
+main = code('src/main.rs')
+root = {n: 'main' for n in re.findall(r'^(?:pub(?:\(crate\))? )?(?:fn|struct|enum|const|static) (\w+)', main, re.M)}
+for m in re.finditer(r'^pub(?:\(crate\))? use (\w+)::([^;]+);', main, re.M):
+    src, tail = m.group(1), m.group(2).strip()
+    if src not in rank:
+        continue
+    if tail == '*':
+        names = re.findall(r'^pub(?:\(crate\))? (?:fn|struct|enum|const|static|type|trait) (\w+)', module_body(src), re.M)
+    else:
+        names = re.findall(r'\w+', tail[tail.find('{'):] if '{' in tail else tail.split('::')[-1])
+    for n in names:
+        root[n] = src
+def targets(body):
+    for m in re.finditer(r'(?<![\w:])crate::(\w+)', body):
+        yield m.group(1)
+    for m in re.finditer(r'(?<![\w:])crate::\{([^;]*)\}', body, re.S):
+        depth, outer = 0, ''
+        for ch in m.group(1):
+            depth += (ch == '{') - (ch == '}')
+            outer += ch if depth == 0 and ch not in '{}' else ''
+        for part in outer.split(','):
+            w = re.match(r'\s*(\w+)', part)
+            if w:
+                yield w.group(1)
+for path in sorted(glob.glob('src/**/*.rs', recursive=True)):
+    me = top(path)
+    if me in exempt or me not in rank:
+        continue
+    seen = set()
+    for t in targets(code(path)):
+        src = t if t in rank else root.get(t)
+        if src is None or src == me or (src, t) in seen:
+            continue
+        seen.add((src, t))
+        if rank[src] >= rank[me]:
+            via = '' if t == src else f' (crate::{t})'
+            print(f'{path}: {me} reaches up to {src}{via}')
+" 2>&1)
+if [ -n "$LAYERS" ]; then
+    echo "ERROR: a module depends on its own layer or one above — move the shared code down (layer list: lint #55 in scripts/lint.sh):"
+    echo "$LAYERS"
     ERRORS=$((ERRORS + 1))
 fi
 

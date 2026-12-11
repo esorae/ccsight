@@ -58,6 +58,11 @@ fn default_captured_at() -> DateTime<Utc> {
 
 impl LiveSnapshot {
     fn snapshot_dir() -> Option<PathBuf> {
+        // A test sees no Live history: the user's real one would make a
+        // key sequence's outcome depend on the machine it runs on.
+        if cfg!(test) {
+            return None;
+        }
         super::state_dir::live_snapshots_dir().ok()
     }
 
@@ -182,30 +187,14 @@ impl LiveSnapshot {
         let Some(dir) = Self::snapshot_dir() else {
             return Vec::new();
         };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Vec::new();
-        };
         let today = Local::now().date_naive();
         let cutoff = today - chrono::Duration::days(SNAPSHOT_RETENTION_DAYS - 1);
         let mut out: Vec<Self> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some((date, _)) = Self::parse_filename(stem) else {
-                continue;
-            };
+        for (path, date) in dated_files(&dir) {
             if date < cutoff {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(snap) = serde_json::from_str::<Self>(&text) else {
+            let Some(snap) = read_snapshot(&path) else {
                 continue;
             };
             // Skip empty snapshots — they carry no alive session and only
@@ -226,9 +215,6 @@ impl LiveSnapshot {
         let Some(dir) = Self::snapshot_dir() else {
             return;
         };
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
         let today = Local::now().date_naive();
         let multi_floor = today - chrono::Duration::days(MULTI_SNAPSHOT_DAYS - 1);
         let retention_floor = today - chrono::Duration::days(SNAPSHOT_RETENTION_DAYS - 1);
@@ -236,17 +222,7 @@ impl LiveSnapshot {
         // First pass: classify every file by (date, captured_at) and the
         // path so we can rank within-date and delete the losers in pass 2.
         let mut by_date: HashMap<NaiveDate, Vec<(PathBuf, DateTime<Utc>)>> = HashMap::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some((date, _)) = Self::parse_filename(stem) else {
-                continue;
-            };
+        for (path, date) in dated_files(&dir) {
             if date < retention_floor {
                 let _ = std::fs::remove_file(&path);
                 continue;
@@ -256,10 +232,7 @@ impl LiveSnapshot {
             if date >= multi_floor {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(snap) = serde_json::from_str::<Self>(&text) else {
+            let Some(snap) = read_snapshot(&path) else {
                 continue;
             };
             by_date
@@ -285,33 +258,33 @@ impl LiveSnapshot {
 /// over `dir` so [`LiveSnapshot::save_if_changed_in`] (and its tests)
 /// can target any directory.
 fn load_for_date_in(dir: &Path, date: NaiveDate) -> Vec<LiveSnapshot> {
+    dated_files(dir)
+        .into_iter()
+        .filter(|(_, file_date)| *file_date == date)
+        .filter_map(|(path, _)| read_snapshot(&path))
+        .collect()
+}
+
+/// Every snapshot file in `dir` with the date its name carries; any other
+/// file is not a snapshot and is skipped.
+fn dated_files(dir: &Path) -> Vec<(PathBuf, NaiveDate)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some((file_date, _)) = LiveSnapshot::parse_filename(stem) else {
-            continue;
-        };
-        if file_date != date {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(snap) = serde_json::from_str::<LiveSnapshot>(&text) else {
-            continue;
-        };
-        out.push(snap);
-    }
-    out
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .filter_map(|path| {
+            let stem = path.file_stem().and_then(|n| n.to_str())?;
+            let (date, _) = LiveSnapshot::parse_filename(stem)?;
+            Some((path, date))
+        })
+        .collect()
+}
+
+fn read_snapshot(path: &Path) -> Option<LiveSnapshot> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 /// Alive-session map from the single most recent snapshot file = the
@@ -357,6 +330,14 @@ mod tests {
         assert_eq!(m2, Some(14 * 60 + 32));
         // Out-of-range hour rejected (avoids silent acceptance of garbage).
         assert!(LiveSnapshot::parse_filename("2026-05-30-2599").is_none()); // lint-ok: date-literal
+    }
+
+    // Every test runs against an empty Live history, whatever this machine
+    // has recorded, and nothing a test does can reach the real one.
+    #[test]
+    fn tests_never_see_the_real_live_history() {
+        assert!(LiveSnapshot::snapshot_dir().is_none());
+        assert!(LiveSnapshot::load_recent().is_empty());
     }
 
     #[test]

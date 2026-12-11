@@ -67,7 +67,7 @@ pub struct SessionInfo {
 /// first prompt; `None` for the user's own work.
 pub(crate) fn generated_label(first_prompt: Option<&str>) -> Option<&'static str> {
     let first = first_prompt?.trim_start();
-    crate::summary::GENERATED_PROMPTS
+    GENERATED_PROMPTS
         .iter()
         .find(|(opening, _)| first.starts_with(opening))
         .map(|(_, kind)| *kind)
@@ -177,6 +177,8 @@ pub struct DailyGroup {
 pub(crate) struct SubagentSpend {
     pub(crate) count: usize,
     pub(crate) work_tokens: u64,
+    /// Work plus cache, the figure a session's `total` sums.
+    pub(crate) all_tokens: u64,
     pub(crate) cost: f64,
     pub(crate) unpriced: bool,
 }
@@ -185,6 +187,7 @@ impl SubagentSpend {
     fn add(&mut self, s: &SessionInfo, calculator: &crate::aggregator::CostCalculator) {
         self.count += 1;
         self.work_tokens += s.work_tokens();
+        self.all_tokens += s.day_token_total().all_tokens();
         self.cost += s.cost(calculator);
         self.unpriced |= s.has_unpriced_model(calculator);
     }
@@ -238,9 +241,7 @@ impl DailyGroup {
         self.sessions
             .iter()
             .flat_map(|s| s.day_tokens_by_model.values())
-            .map(|t| {
-                t.input_tokens + t.output_tokens + t.cache_creation_tokens + t.cache_read_tokens
-            })
+            .map(TokenStats::all_tokens)
             .sum()
     }
 
@@ -592,14 +593,12 @@ impl DailyGrouper {
             .iter()
             .rev()
             .find_map(|e| e.git_branch.clone());
-        let is_subagent_by_entry = entries_with_timestamp
-            .first()
-            .is_some_and(|e| e.is_sidechain);
-        let is_subagent_by_filename = file
+        // The file name, not the first entry: a main transcript can open on a
+        // sidechain entry, while every subagent transcript is `agent-*`.
+        let is_subagent = file
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("agent-"));
-        let is_subagent = is_subagent_by_entry || is_subagent_by_filename;
 
         // One stat() instead of five: each per-field `c.is_valid(file)` was
         // a fresh `fs::metadata` syscall. Hoist the cache lookup to a
@@ -711,16 +710,12 @@ impl DailyGrouper {
                                     let key = crate::aggregator::tool_usage_key(name, input);
                                     *stats.tool_usage.entry(key).or_insert(0) += 1;
                                     let extensions =
-                                        crate::aggregator::language::extensions_from_tool_input(
-                                            name, input,
-                                        );
+                                        crate::language::extensions_from_tool_input(name, input);
                                     if extensions.is_empty() {
                                         // Special filenames (Dockerfile, Makefile, etc.) carry a
                                         // language but no extension — count them under language only.
                                         if let Some(lang) =
-                                            crate::aggregator::language::from_tool_input(
-                                                name, input,
-                                            )
+                                            crate::language::from_tool_input(name, input)
                                         {
                                             *stats
                                                 .language_usage
@@ -729,8 +724,7 @@ impl DailyGrouper {
                                         }
                                     } else {
                                         for ext in extensions {
-                                            let lang =
-                                                crate::aggregator::language::for_extension(&ext);
+                                            let lang = crate::language::for_extension(&ext);
                                             *stats.extension_usage.entry(ext).or_insert(0) += 1;
                                             *stats
                                                 .language_usage
@@ -753,10 +747,10 @@ impl DailyGrouper {
                         }
                     }
 
-                    if let Some(ref usage) = message.usage {
-                        // Global dedup: same (msg_id, requestId) across
-                        // multiple JSONLs (resume / branch) should bill
-                        // once. Skip if another file already credited it.
+                    if message.usage.is_some() {
+                        // Global dedup: one response repeated across lines
+                        // or JSONLs (resume / branch) should bill once.
+                        // Skip if another line already credited it.
                         if let Some(hash) = crate::parser::JsonlParser::entry_hash(entry) {
                             if !global_seen.insert(hash.clone()) {
                                 continue;
@@ -771,9 +765,11 @@ impl DailyGrouper {
                             continue;
                         }
                         let hour = ts.with_timezone(&Local).hour() as u8;
-                        for (key, attempt) in
-                            crate::aggregator::billed_attempts(&model_key, usage, Some(ts))
-                        {
+                        for (key, attempt) in crate::aggregator::billed_message_attempts(
+                            &model_key,
+                            message,
+                            Some(ts),
+                        ) {
                             stats.input_tokens += attempt.input_tokens;
                             stats.output_tokens += attempt.output_tokens;
                             stats.tokens_by_model.entry(key).or_default().add(&attempt);
@@ -1018,6 +1014,24 @@ pub(crate) fn meta_by_path(groups: &[DailyGroup]) -> HashMap<&Path, &SessionInfo
     out
 }
 
+/// Openings of the prompts ccsight hands `claude -p`, with the label its
+/// session shows. Those calls leave transcripts like any session; matching a
+/// session's first prompt against these names it as ccsight's own work.
+pub(crate) const GENERATED_PROMPTS: &[(&str, &str)] = &[
+    (
+        "Generate a VERY SHORT title (max 60 chars) for this Claude Code session",
+        "ccsight · title generation",
+    ),
+    (
+        "Below is a detailed Claude Code work session.",
+        "ccsight · session summary",
+    ),
+    (
+        "Below is a detailed Claude Code work log for one day.",
+        "ccsight · day summary",
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     // The cost surfaces hide a zero-billable day and the Daily view labels it;
@@ -1248,6 +1262,8 @@ mod tests {
                 }]),
                 model: None,
                 usage: None,
+                stop_reason: None,
+                stop_details: Default::default(),
             }),
             summary: None,
             custom_title: None,
@@ -1618,7 +1634,7 @@ mod tests {
         let mut daily_stats = HashMap::new();
         daily_stats.insert("2026-02-25".to_string(), make_cached_daily(1000, 500)); // lint-ok: date-literal
         let mut cached = make_cached_file_stats(daily_stats);
-        cached.first_user_message = Some(format!("{} …", crate::summary::GENERATED_PROMPTS[0].0));
+        cached.first_user_message = Some(format!("{} …", GENERATED_PROMPTS[0].0));
         let sessions =
             DailyGrouper::build_sessions_from_cache(Path::new("/tmp/gen.jsonl"), &cached);
         let (date, session) = sessions[0].clone();
@@ -1941,6 +1957,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Walks `lines` as one fresh transcript: `(date, input, output)` for
+    /// each day that used tokens.
+    fn tokens_by_day(name: &str, lines: &[serde_json::Value]) -> Vec<(String, u64, u64)> {
+        let dir = std::env::temp_dir().join(format!("ccsight-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("s.jsonl");
+        let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        std::fs::write(&file, body).unwrap();
+        let groups = DailyGrouper::group_by_date_with_shared_cache(&[file], &mut None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut days: Vec<(String, u64, u64)> = groups
+            .iter()
+            .map(|g| {
+                let sum = |f: fn(&SessionInfo) -> u64| g.sessions.iter().map(f).sum();
+                let input = sum(|s| s.day_input_tokens);
+                (g.date.to_string(), input, sum(|s| s.day_output_tokens))
+            })
+            .filter(|(_, input, output)| input + output > 0)
+            .collect();
+        days.sort();
+        days
+    }
+
+    fn assistant_line(
+        uuid: &str,
+        request_id: Option<&str>,
+        ts: &str,
+        message: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut line = serde_json::json!({
+            "type": "assistant", "uuid": uuid, "timestamp": ts,
+            "cwd": "/tmp/proj", "sessionId": "s", "message": message,
+        });
+        if let Some(r) = request_id {
+            line["requestId"] = r.into();
+        }
+        line
+    }
+
+    // A response logged as one line per content block repeats its whole
+    // usage on every line; with no request id the message id still names it.
+    #[test]
+    fn a_response_split_per_block_without_a_request_id_bills_once() {
+        let ts = "2026-02-25T10:00:00Z"; // lint-ok: date-literal
+        let block = |uuid: &str, kind: &str| {
+            let message = serde_json::json!({"id": "msg_a", "role": "assistant",
+                "model": "claude-opus-5", "content": [{"type": "text", "text": kind}],
+                "usage": {"input_tokens": 1, "output_tokens": 40}});
+            assistant_line(uuid, None, ts, message)
+        };
+        let lines = [
+            block("u1", "thinking"),
+            block("u2", "text"),
+            block("u3", "tool_use"),
+        ];
+        assert_eq!(
+            tokens_by_day("split-response", &lines),
+            [("2026-02-25".to_string(), 1, 40)] // lint-ok: date-literal
+        );
+    }
+
+    // A replayed history re-stamps old responses with the replay's time;
+    // the response belongs to the day it first ran.
+    #[test]
+    fn a_replayed_response_stays_on_the_day_it_ran() {
+        let message = |output: u64| {
+            serde_json::json!({"id": "m1", "role": "assistant",
+                "model": "claude-opus-5", "content": "hi",
+                "usage": {"input_tokens": 1, "output_tokens": output}})
+        };
+        // The replay copies the streamed line as well as the settled one.
+        let lines = [
+            assistant_line("u1", Some("r1"), "2026-02-25T10:00:00Z", message(0)), // lint-ok: date-literal
+            assistant_line("u2", Some("r1"), "2026-02-25T10:00:05Z", message(40)), // lint-ok: date-literal
+            assistant_line("u3", Some("r1"), "2026-02-27T10:00:00Z", message(0)), // lint-ok: date-literal
+            assistant_line("u4", Some("r1"), "2026-02-27T10:00:00Z", message(40)), // lint-ok: date-literal
+        ];
+        assert_eq!(
+            tokens_by_day("replayed-response", &lines),
+            [("2026-02-25".to_string(), 1, 40)] // lint-ok: date-literal
+        );
+    }
+
+    // A streamed line holds partial counts, so it does not date the
+    // response the settled line completes.
+    #[test]
+    fn a_streamed_partial_line_does_not_date_its_response() {
+        let message = |output: u64| {
+            serde_json::json!({"id": "m1", "role": "assistant",
+                "model": "claude-opus-5", "content": "hi",
+                "usage": {"input_tokens": 1, "output_tokens": output}})
+        };
+        let lines = [
+            assistant_line("u1", Some("r1"), "2026-02-25T10:00:00Z", message(0)), // lint-ok: date-literal
+            assistant_line("u2", Some("r1"), "2026-02-27T10:00:00Z", message(40)), // lint-ok: date-literal
+        ];
+        assert_eq!(
+            tokens_by_day("streamed-response", &lines),
+            [("2026-02-27".to_string(), 1, 40)] // lint-ok: date-literal
+        );
+    }
+
+    // A refusal before any output in an unbilled category costs nothing,
+    // so its prompt tokens are not usage either; a billed category's are.
+    #[test]
+    fn an_unbilled_refusal_adds_no_usage() {
+        let refusal = |id: &str, category: &str| {
+            let message = serde_json::json!({"id": id, "role": "assistant",
+                "model": "claude-opus-5", "content": [], "stop_reason": "refusal",
+                "stop_details": {"type": "refusal", "category": category},
+                "usage": {"input_tokens": 9, "output_tokens": 0}});
+            assistant_line(id, Some(id), "2026-10-20T10:00:00Z", message) // lint-ok: date-literal
+        };
+        let lines = [refusal("m1", "cyber"), refusal("m2", "bio")];
+        assert_eq!(
+            tokens_by_day("refusal", &lines),
+            [("2026-10-20".to_string(), 9, 0)], // lint-ok: date-literal
+            "only the billed category's refusal counts"
+        );
+    }
+
     #[test]
     fn a_cache_entry_rebuilds_the_slices_its_fresh_parse_built() {
         use std::io::Write;
@@ -2201,6 +2338,41 @@ mod tests {
             (day_sum - costs.total).abs() < 1e-9,
             "rows sum to the total"
         );
+    }
+
+    // Claude Code names every subagent transcript `agent-*`; a main
+    // transcript can still open on a sidechain entry and must stay a session.
+    #[test]
+    fn a_main_transcript_opening_on_a_sidechain_entry_is_not_a_subagent() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("ccsight_sidechain_first_main_test.jsonl");
+        let entries = [
+            serde_json::json!({
+                "type": "user", "isSidechain": true,
+                "timestamp": "2026-02-25T10:00:00Z", "sessionId": "main-id",
+                "message": {"role": "user", "content": "warm up"}
+            }),
+            serde_json::json!({
+                "type": "user", "isSidechain": false,
+                "timestamp": "2026-02-25T10:01:00Z", "sessionId": "main-id",
+                "message": {"role": "user", "content": "real prompt"}
+            }),
+        ];
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            for e in &entries {
+                writeln!(f, "{}", serde_json::to_string(e).unwrap()).unwrap();
+            }
+        }
+        let sessions = DailyGrouper::parse_and_build_sessions(
+            &path,
+            &mut None,
+            &mut std::collections::HashSet::new(),
+        );
+        std::fs::remove_file(&path).ok();
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].1.is_subagent);
+        assert_eq!(sessions[0].1.parent_path, None);
     }
 
     #[test]

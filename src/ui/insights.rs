@@ -6,19 +6,63 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph},
 };
 
-use super::cost_total_style;
+use super::charts::render_spark_line;
 use super::theme;
-use crate::AppState;
+use super::{cost_total_style, short_month};
+use crate::{AppState, InsightsPanel};
 
 /// Derived rates shared by Insights preview card and detail popup —
 /// single home so the two surfaces never drift. `total_sessions` /
 /// `calendar_days` are passed in (callers reuse them).
 struct InsightsMetrics {
-    cache_hit_rate: f64,
-    cache_5m_share: f64,
-    tool_success_rate: f64,
+    /// `None` where there is nothing to divide: no input, no cache write, no
+    /// tool call. A zero rate there would claim something about absent data.
+    cache_hit_rate: Option<f64>,
+    cache_5m_share: Option<f64>,
+    tool_success_rate: Option<f64>,
     tokens_per_session: u64,
     tokens_per_day: u64,
+    /// Tokens processed per work token: how often the same context is read
+    /// again, which cache hit (near saturation) cannot show.
+    reread_ratio: Option<f64>,
+}
+
+/// A multiplier, whole above ten where a decimal adds nothing; `—` when
+/// there is no work token to divide by.
+fn fmt_ratio(ratio: Option<f64>) -> String {
+    ratio.map_or_else(
+        || "—".to_string(),
+        |r| {
+            if r >= 10.0 {
+                format!("×{r:.0}")
+            } else {
+                format!("×{r:.1}")
+            }
+        },
+    )
+}
+
+/// A percentage to one decimal, or `—` when there was nothing to divide.
+fn fmt_rate(rate: Option<f64>) -> String {
+    rate.map_or_else(|| "—".to_string(), |r| format!("{r:.1}%"))
+}
+
+fn tool_rate_color(rate: Option<f64>) -> ratatui::style::Color {
+    if rate.is_none_or(|r| r >= 90.0) {
+        theme::SUCCESS
+    } else {
+        theme::WARNING
+    }
+}
+
+/// Two cells to spare, so centring leaves a gap on each side: a card filled
+/// edge to edge runs into the next.
+fn card_label_fits(value: &str, long: &str, width: u16) -> bool {
+    value.chars().count() + 1 + long.chars().count() + 2 <= usize::from(width)
+}
+
+fn rate_bar_fill(rate: Option<f64>, bar_w: usize) -> usize {
+    (rate.unwrap_or(0.0) / 100.0 * bar_w as f64).round() as usize
 }
 
 fn insights_metrics(
@@ -26,26 +70,22 @@ fn insights_metrics(
     total_sessions: usize,
     calendar_days: usize,
 ) -> InsightsMetrics {
-    let cache_hit_rate = state.stats.total_tokens.cache_hit_pct().unwrap_or(0.0);
+    let cache_hit_rate = state.stats.total_tokens.cache_hit_pct();
     // Share of cache writes that landed in the cheaper 5-minute TTL bucket.
     // 5m costs 1.25× base input; 1h costs 2×. Higher = cheaper writes, which
     // matches the "longer bar = better" convention shared by the other rates.
     let cache_5m = state.stats.total_tokens.cache_creation_5m_tokens;
     let cache_1h = state.stats.total_tokens.cache_creation_1h_tokens;
-    let cache_5m_share = if cache_5m + cache_1h > 0 {
-        cache_5m as f64 / (cache_5m + cache_1h) as f64 * 100.0
-    } else {
-        0.0
-    };
+    let cache_5m_share =
+        (cache_5m + cache_1h > 0).then(|| cache_5m as f64 / (cache_5m + cache_1h) as f64 * 100.0);
 
     let total_tool_calls = state.stats.tool_success_count + state.stats.tool_error_count;
-    let tool_success_rate = if total_tool_calls > 0 {
-        state.stats.tool_success_count as f64 / total_tool_calls as f64 * 100.0
-    } else {
-        0.0
-    };
+    let tool_success_rate = (total_tool_calls > 0)
+        .then(|| state.stats.tool_success_count as f64 / total_tool_calls as f64 * 100.0);
 
     let total_work_tokens = state.stats.total_tokens.work_tokens();
+    let reread_ratio = (total_work_tokens > 0)
+        .then(|| state.stats.total_tokens.all_tokens() as f64 / total_work_tokens as f64);
     let tokens_per_session = if total_sessions > 0 {
         total_work_tokens / total_sessions as u64
     } else {
@@ -59,6 +99,7 @@ fn insights_metrics(
         tool_success_rate,
         tokens_per_session,
         tokens_per_day,
+        reread_ratio,
     }
 }
 
@@ -96,6 +137,30 @@ fn trailing_n_months_at(
     result
 }
 
+/// Calendar months from `first` (`YYYY-MM`) through the current one; at
+/// least one, so an empty history still draws the current month.
+fn months_since(first: &str) -> usize {
+    use chrono::Datelike;
+    let now = chrono::Local::now().date_naive();
+    let parsed = chrono::NaiveDate::parse_from_str(&format!("{first}-01"), "%Y-%m-%d");
+    parsed.map_or(1, |f| {
+        let span = (now.year() - f.year()) * 12 + now.month() as i32 - f.month() as i32;
+        usize::try_from(span + 1).unwrap_or(1).max(1)
+    })
+}
+
+/// The months of `window` the view reaches: a month the filter leaves out
+/// is not an idle one, and counting it as zero spend sinks the average.
+fn months_in_view(state: &AppState, window: Vec<(String, f64)>) -> Vec<(String, f64)> {
+    window
+        .into_iter()
+        .filter(|(m, _)| {
+            chrono::NaiveDate::parse_from_str(&format!("{m}-01"), "%Y-%m-%d")
+                .is_ok_and(|first| state.view_overlaps_month(first))
+        })
+        .collect()
+}
+
 fn draw_insights_weekly(
     frame: &mut Frame,
     area: Rect,
@@ -120,7 +185,30 @@ fn draw_insights_weekly(
     let max_weekly = weekday_avg.values().max().copied().unwrap_or(1);
     let total_weekly: u64 = weekday_avg.values().sum();
 
+    // The row's height belongs to Monthly. Where it leaves room, a column
+    // header and the work-week / weekend split come first, then the bars
+    // double in height, then blank rows set off the groups; only what is
+    // left after that pads the panel.
+    let inner_h = usize::from(area.height.saturating_sub(2));
+    let framed = inner_h >= weekdays.len() + 2;
+    let mut spare = inner_h.saturating_sub(weekdays.len() + if framed { 2 } else { 0 });
+    let tall = framed && spare >= weekdays.len();
+    if tall {
+        spare -= weekdays.len();
+    }
+    let gaps = if framed { spare.min(3) } else { 0 };
+    spare -= gaps;
+
     let mut weekly_lines: Vec<Line> = Vec::new();
+    if framed {
+        weekly_lines.push(Line::from(Span::styled(
+            format!("{:w$}{:>6}{:>4}", "", "tok", "%", w = 4 + WEEKLY_BAR_W),
+            Style::default().fg(theme::LABEL),
+        )));
+        if gaps >= 2 {
+            weekly_lines.push(Line::from(""));
+        }
+    }
     for (weekday, label) in &weekdays {
         let avg_tokens = weekday_avg.get(weekday).copied().unwrap_or(0);
         let ratio = avg_tokens as f64 / max_weekly.max(1) as f64;
@@ -145,9 +233,42 @@ fn draw_insights_weekly(
             ),
             Span::styled(format!(" {pct:>3}"), Style::default().fg(theme::META)),
         ]));
+        if tall {
+            weekly_lines.push(Line::from(vec![
+                Span::raw("    "),
+                super::bar_fill(filled, WEEKLY_BAR_W, bar_color),
+                super::bar_empty(filled, WEEKLY_BAR_W),
+                Span::raw(" ".repeat(10)),
+            ]));
+        }
+        if *weekday == Weekday::Fri && gaps >= 1 {
+            weekly_lines.push(Line::from(""));
+        }
     }
-    // The seven rows sit mid-panel; the row's height belongs to Monthly.
-    let top = usize::from(area.height.saturating_sub(2)).saturating_sub(weekly_lines.len()) / 2;
+    if framed {
+        if gaps >= 3 {
+            weekly_lines.push(Line::from(""));
+        }
+        let mean = |days: &[Weekday]| {
+            days.iter()
+                .map(|d| weekday_avg.get(d).copied().unwrap_or(0))
+                .sum::<u64>()
+                / days.len() as u64
+        };
+        use Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+        let label = Style::default().fg(theme::LABEL);
+        let value = Style::default().fg(theme::PRIMARY);
+        weekly_lines.push(Line::from(vec![
+            Span::styled("Mo–Fr ", label),
+            Span::styled(
+                crate::format_number(mean(&[Mon, Tue, Wed, Thu, Fri])),
+                value,
+            ),
+            Span::styled(" Sa–Su ", label),
+            Span::styled(crate::format_number(mean(&[Sat, Sun])), value),
+        ]));
+    }
+    let top = spare / 2;
     weekly_lines.splice(0..0, std::iter::repeat_n(Line::from(""), top));
 
     // Use `total_tokens / calendar_days` so this footer agrees with the
@@ -166,16 +287,18 @@ fn draw_insights_weekly(
     let weekly_block = Paragraph::new(weekly_lines).centered().block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if state.insights_panel == 1 {
-                theme::PRIMARY
-            } else {
-                theme::BORDER
-            }))
+            .border_style(
+                Style::default().fg(if state.insights_panel == InsightsPanel::Weekly {
+                    theme::PRIMARY
+                } else {
+                    theme::BORDER
+                }),
+            )
             .title(Span::styled(
                 " Weekly avg ",
                 Style::default().fg(theme::PRIMARY),
             ))
-            .title_bottom(Line::from(footer)),
+            .title_bottom(super::fit_title(footer, area.width)),
     );
     frame.render_widget(weekly_block, area);
 }
@@ -248,14 +371,20 @@ fn week_trend_lines(
 
 /// Weekday (Monday first) by clock-hour grid of average work tokens, two
 /// columns per hour, shaded against the busiest cell.
-fn weekday_hour_lines(state: &AppState, today: chrono::NaiveDate) -> Vec<Line<'static>> {
-    use super::dashboard::{BLOCK_RAMP, SPARK_CHARS};
+fn weekday_hour_lines(
+    state: &AppState,
+    today: chrono::NaiveDate,
+    width: usize,
+) -> Vec<Line<'static>> {
+    use super::charts::{BLOCK_RAMP, SPARK_CHARS};
     const LABELS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+    // An hour takes one cell when two would push the evening off the edge.
+    let cell = if 5 + 24 * 2 > width { 1 } else { 2 };
     let grid = crate::aggregator::weekday_hour_avg(&state.daily_groups, today);
     let max = grid.iter().flatten().copied().max().unwrap_or(0).max(1);
-    let mut axis = " ".repeat(48);
+    let mut axis = " ".repeat(24 * cell);
     for (hour, label) in [(0, "0"), (6, "6"), (12, "12"), (18, "18")] {
-        axis.replace_range(hour * 2..hour * 2 + label.len(), label);
+        axis.replace_range(hour * cell..hour * cell + label.len(), label);
     }
     let mut lines = vec![Line::from(vec![
         Span::raw("     "),
@@ -268,8 +397,9 @@ fn weekday_hour_lines(state: &AppState, today: chrono::NaiveDate) -> Vec<Line<'s
         )];
         for v in row {
             if v == 0 {
+                let zero = format!("{} ", SPARK_CHARS[0]);
                 spans.push(Span::styled(
-                    format!("{} ", SPARK_CHARS[0]),
+                    zero[..zero.len() - (2 - cell)].to_string(),
                     Style::default().fg(theme::SEPARATOR),
                 ));
                 continue;
@@ -278,7 +408,7 @@ fn weekday_hour_lines(state: &AppState, today: chrono::NaiveDate) -> Vec<Line<'s
             let top = BLOCK_RAMP.len() - 1;
             let c = BLOCK_RAMP[((ratio * top as f64).ceil() as usize).min(top)];
             spans.push(Span::styled(
-                format!("{c}{c}"),
+                c.to_string().repeat(cell),
                 Style::default().fg(theme::primary_with_intensity(theme::bar_intensity(ratio))),
             ));
         }
@@ -361,6 +491,23 @@ fn share_heights(costs: &[f64], tokens: &[u64]) -> Vec<(f64, f64)> {
 }
 
 /// Names the two bars of [`month_bar_pair`] in their colors.
+/// The Monthly title: name, legend, then the window's place in the history.
+/// Cramped, the legend goes first; the cost and token rows under the bars
+/// still tell the colors apart, while the window note says what is shown.
+fn monthly_title_line(width: u16, window_note: Option<String>) -> Line<'static> {
+    let name = Span::styled(" Monthly ", Style::default().fg(theme::PRIMARY));
+    let note = window_note.map(|n| Span::styled(n, Style::default().fg(theme::META)));
+    let full: Vec<Span> = std::iter::once(name.clone())
+        .chain(month_legend())
+        .chain(note.clone())
+        .collect();
+    if super::spans_width(&full) <= usize::from(width.saturating_sub(2)) {
+        Line::from(full)
+    } else {
+        Line::from(std::iter::once(name).chain(note).collect::<Vec<_>>())
+    }
+}
+
 fn month_legend() -> [Span<'static>; 4] {
     [
         Span::styled("██", Style::default().fg(theme::COST_TOTAL)),
@@ -368,14 +515,6 @@ fn month_legend() -> [Span<'static>; 4] {
         Span::styled("██", Style::default().fg(theme::TOKENS)),
         Span::styled(" tokens ", Style::default().fg(theme::LABEL)),
     ]
-}
-
-/// `YYYY-MM` → `YY-MM`: the year stays, so a year boundary is unambiguous.
-pub(super) fn short_month(month: &str) -> String {
-    month.split_once('-').map_or_else(
-        || "??".to_string(),
-        |(y, m)| format!("{}-{m}", y.get(2..).unwrap_or(y)),
-    )
 }
 
 /// A month's cost centred in `width`, marked when one of its models is unpriced.
@@ -391,10 +530,11 @@ fn month_cost_span(state: &AppState, month: &str, cost: f64, width: usize) -> Sp
 /// so the panel, the detail popup and each month's `vs avg` share one figure
 /// however much older history the popup can scroll to.
 fn trailing_year_average(
+    state: &AppState,
     monthly_costs: &std::collections::BTreeMap<String, f64>,
     monthly_tokens: &std::collections::BTreeMap<String, u64>,
 ) -> (f64, u64) {
-    let window = trailing_n_months(monthly_costs, 12);
+    let window = months_in_view(state, trailing_n_months(monthly_costs, 12));
     if window.is_empty() {
         return (0.0, 0);
     }
@@ -458,6 +598,9 @@ fn this_month_spans(
 ) -> Vec<Span<'static>> {
     use chrono::Datelike;
     let today = chrono::Local::now().date_naive();
+    if !state.view_covers_month_to_date(today) {
+        return Vec::new();
+    }
     let key = today.format("%Y-%m").to_string();
     let Some(&current) = monthly_costs.get(&key) else {
         return Vec::new();
@@ -486,31 +629,44 @@ fn this_month_spans(
     spans
 }
 
-fn draw_insights_monthly(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_insights_monthly(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let monthly_costs = super::aggregate_monthly_costs(&state.daily_costs);
-    // Trailing 12 months including zero-cost months so the range mirrors the
-    // dashboard heatmap's trailing-year window. Avg divides by 12 (the
-    // window size, not just months that happen to have data).
-    let trailing_window = trailing_n_months(&monthly_costs, 12);
     let monthly_tokens = super::aggregate_monthly_tokens(&state.daily_groups);
-    let (avg_monthly, avg_monthly_tokens) = trailing_year_average(&monthly_costs, &monthly_tokens);
+    // The average stays the trailing year's (divided by 12, idle months too),
+    // however many months the panel shows.
+    let (avg_monthly, avg_monthly_tokens) =
+        trailing_year_average(state, &monthly_costs, &monthly_tokens);
     let col_width = 7usize;
-    let max_months = ((area.width.saturating_sub(3)) as usize / col_width).max(1);
-    // Show the most recent `max_months` of the trailing window so a narrow
-    // panel keeps the right edge anchored at "this month".
-    let months: Vec<(String, f64)> = trailing_window
-        .iter()
-        .rev()
-        .take(max_months)
-        .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let max_months = (area.width.saturating_sub(3) as usize) / col_width;
+    let max_months = max_months.max(1);
+    // As many months as the panel fits, back to the first with data: a wide
+    // panel shows more history instead of a margin. ↓/↑ move the window
+    // through the rest.
+    let first_month = monthly_costs.keys().next().cloned().unwrap_or_default();
+    let history: Vec<(String, f64)> = months_in_view(
+        state,
+        trailing_n_months(&monthly_costs, months_since(&first_month)),
+    )
+    .into_iter()
+    .filter(|(m, _)| *m >= first_month)
+    .collect();
+    let max_back = history.len().saturating_sub(max_months);
+    state.layout.insights_months_max = max_back;
+    let end = history.len() - state.insights_months_back.min(max_back);
+    let months = &history[end.saturating_sub(max_months)..end];
+    let window_note = (max_back > 0).then(|| {
+        format!(
+            " {}-{} of {} ",
+            end.saturating_sub(max_months) + 1,
+            end,
+            history.len()
+        )
+    });
     let months_view: Vec<(&String, &f64)> = months.iter().map(|(k, v)| (k, v)).collect();
 
     let mut monthly_lines: Vec<Line> = Vec::new();
-    // The bars take what the four text rows (month, cost, tokens, vs avg) leave.
+    // The bars take what the four text rows (month, cost, tokens, share of the
+    // average) leave.
     let bar_height = (area.height.saturating_sub(2) as usize)
         .saturating_sub(4)
         .max(2);
@@ -576,24 +732,19 @@ fn draw_insights_monthly(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     bottom_spans.push(Span::raw(" "));
 
+    let title_line = monthly_title_line(area.width, window_note);
     let monthly_block = Paragraph::new(monthly_lines).centered().block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if state.insights_panel == 2 {
-                theme::PRIMARY
-            } else {
-                theme::BORDER
-            }))
-            .title(Line::from(
-                [Span::styled(
-                    " Monthly ",
-                    Style::default().fg(theme::PRIMARY),
-                )]
-                .into_iter()
-                .chain(month_legend())
-                .collect::<Vec<_>>(),
-            ))
-            .title_bottom(Line::from(bottom_spans)),
+            .border_style(
+                Style::default().fg(if state.insights_panel == InsightsPanel::Monthly {
+                    theme::PRIMARY
+                } else {
+                    theme::BORDER
+                }),
+            )
+            .title(title_line)
+            .title_bottom(super::fit_title(bottom_spans, area.width)),
     );
     frame.render_widget(monthly_block, area);
 }
@@ -610,11 +761,13 @@ fn draw_insights_metrics(
     // Unified metrics block
     let metrics_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(if state.insights_panel == 0 {
-            theme::PRIMARY
-        } else {
-            theme::BORDER
-        }))
+        .border_style(
+            Style::default().fg(if state.insights_panel == InsightsPanel::Metrics {
+                theme::PRIMARY
+            } else {
+                theme::BORDER
+            }),
+        )
         .title(Span::styled(
             " Metrics ",
             Style::default().fg(theme::PRIMARY),
@@ -626,94 +779,13 @@ fn draw_insights_metrics(
         Layout::vertical([Constraint::Length(card_rows), Constraint::Fill(1)]).areas(inner);
     frame.render_widget(Paragraph::new(extra), trend_area);
 
-    let avg_cost_per_day = state.total_cost / calendar_days as f64;
-
-    let InsightsMetrics {
-        cache_hit_rate,
-        cache_5m_share,
-        tool_success_rate,
-        tokens_per_session,
-        tokens_per_day,
-    } = insights_metrics(state, total_sessions, calendar_days);
-    // Raw cache-write split is also shown verbatim on the card below.
-    let cache_5m = state.stats.total_tokens.cache_creation_5m_tokens;
-    let cache_1h = state.stats.total_tokens.cache_creation_1h_tokens;
-
-    // Row layout: 2 metric cards rows + MCP activation + Adoption [+ Pricing gap]
-    // Pricing gap row is rendered only when at least one model lacks pricing (see
-    // `metrics_height` above). Extra `Length(1)` below is harmless if unused.
-    let row_constraints: Vec<Constraint> = (0..card_rows).map(|_| Constraint::Length(1)).collect();
-    let row_chunks = Layout::vertical(row_constraints).split(metrics_inner);
-    let row1_chunks = Layout::horizontal([
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
-        Constraint::Ratio(1, 3),
-    ])
-    .split(row_chunks[0]);
-    let row2_chunks = Layout::horizontal([
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-        Constraint::Ratio(1, 4),
-    ])
-    .split(row_chunks[1]);
-
-    // Each card names its figure in words; a card too narrow for that falls
-    // back to the short label.
-    let row1_items: [(String, &str, &str, ratatui::style::Color); 3] = [
-        (
-            format!("{cache_hit_rate:.1}%"),
-            "cache hit",
-            "cache",
-            theme::SUCCESS,
-        ),
-        (
-            format!("{tool_success_rate:.1}%"),
-            "tool calls succeeded",
-            "ok",
-            if tool_success_rate >= 90.0 {
-                theme::SUCCESS
-            } else {
-                theme::WARNING
-            },
-        ),
-        (
-            format!("${:.2}", avg_cost_per_day.max(0.0)),
-            "per day",
-            "/day",
-            theme::VALUE,
-        ),
-    ];
-    let row2_items: [(String, &str, &str, ratatui::style::Color); 4] = [
-        (
-            crate::format_number(tokens_per_day),
-            "tokens per day",
-            "tok/day",
-            theme::PRIMARY,
-        ),
-        (
-            crate::format_number(tokens_per_session),
-            "tokens per session",
-            "tok/ses",
-            theme::VALUE,
-        ),
-        (
-            // Distinct tools, skills, commands, subagents and MCP tools
-            // invoked in this view: a count of kinds, not of calls.
-            format!("{}", state.stats.tool_usage.len()),
-            "different tools used",
-            "tools",
-            theme::VALUE,
-        ),
-        (
-            format!("{total_sessions}"),
-            "sessions",
-            "sessions",
-            theme::PRIMARY,
-        ),
-    ];
+    let (row1_items, row2_items, cache_5m_share) =
+        metric_cards(state, total_sessions, calendar_days);
+    let row_chunks =
+        Layout::vertical(vec![Constraint::Length(1); usize::from(card_rows)]).split(metrics_inner);
+    let mut rows = row_chunks.iter().copied();
     let card_spans = |value: &str, long: &str, short: &str, color, width: u16| {
-        let fits = value.chars().count() + 1 + long.chars().count() <= usize::from(width);
+        let fits = card_label_fits(value, long, width);
         vec![
             Span::styled(value.to_string(), Style::default().fg(color).bold()),
             Span::styled(
@@ -722,25 +794,31 @@ fn draw_insights_metrics(
             ),
         ]
     };
-
-    for (i, (value, long, short, color)) in row1_items.iter().enumerate() {
-        let width = row1_chunks[i].width;
-        let mut spans = card_spans(value, long, short, *color, width);
-        // The cache card adds how its writes split by lifetime, so "how much
-        // hits" and "how long it lasts" read as one unit. Skipped when nothing
-        // was written to cache, or the card has no room for it.
-        if i == 0 && (cache_5m + cache_1h) > 0 {
-            let split = format!(" (5-min writes {cache_5m_share:.0}%)");
-            if super::spans_width(&spans) + split.chars().count() <= usize::from(width) {
-                spans.push(Span::styled(split, Style::default().fg(theme::META)));
+    // One grid for both card rows so every card sits over the one below;
+    // two columns when four would cut a card's short label.
+    let cols = card_cols(&row1_items, &row2_items, metrics_inner.width);
+    for (row_no, items) in [&row1_items, &row2_items].into_iter().enumerate() {
+        for (part, cards) in items.chunks(cols).enumerate() {
+            let Some(row) = rows.next() else { break };
+            let cells =
+                Layout::horizontal(vec![Constraint::Ratio(1, cols as u32); cols]).split(row);
+            for ((value, long, short, color), cell) in cards.iter().zip(cells.iter()) {
+                let mut spans = card_spans(value, long, short, *color, cell.width);
+                // The cache card adds how its writes split by lifetime, so "how
+                // much hits" and "how long it lasts" read as one unit. Skipped
+                // when nothing was written to cache, or the card has no room.
+                if let ((0, 0, "cache hit"), Some(share)) = ((row_no, part, *long), cache_5m_share)
+                {
+                    let split = format!(" (5-min writes {share:.0}%)");
+                    if super::spans_width(&spans) + split.chars().count() + 2
+                        <= usize::from(cell.width)
+                    {
+                        spans.push(Span::styled(split, Style::default().fg(theme::META)));
+                    }
+                }
+                frame.render_widget(Paragraph::new(Line::from(spans)).centered(), *cell);
             }
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)).centered(), row1_chunks[i]);
-    }
-
-    for (i, (value, long, short, color)) in row2_items.iter().enumerate() {
-        let spans = card_spans(value, long, short, *color, row2_chunks[i].width);
-        frame.render_widget(Paragraph::new(Line::from(spans)).centered(), row2_chunks[i]);
     }
 
     // Ecosystem row — `N/M MCP active · K stale  ·  Used: MCP X · Skills Y · Subagents Z`.
@@ -748,43 +826,17 @@ fn draw_insights_metrics(
     // The Used counts are absolute (not %) because the three categories have different
     // invocation semantics (1 Skill = context load; 1 Subagent = child session; 1 MCP
     // call = external request) so cross-category percentages would mislead.
-    let stale_at = state.stale_reference();
-    let configured_count = state.mcp_status.iter().filter(|s| s.configured).count();
-    let active_count = state
-        .mcp_status
-        .iter()
-        .filter(|s| s.configured && !s.is_underutilized(stale_at, 30))
-        .count();
-    let stale_count = state
-        .mcp_status
-        .iter()
-        .filter(|s| s.is_underutilized(stale_at, 30))
-        .count();
-    let row_width = row_chunks[2].width as usize;
-    let counts = EcoRowCounts {
-        active: active_count,
-        configured: configured_count,
-        stale: stale_count,
-        mcp: state.stats.sessions_using_mcp,
-        skills: state.stats.sessions_using_skills,
-        commands: state.stats.sessions_using_commands,
-        subagents: state.stats.sessions_using_subagents,
-    };
-    let eco_spans = [EcoWording::Explained, EcoWording::Long]
-        .into_iter()
-        .map(|w| eco_row(&counts, w))
-        .find(|spans| super::spans_width(spans) <= row_width)
-        .unwrap_or_else(|| eco_row(&counts, EcoWording::Short));
-    frame.render_widget(
-        Paragraph::new(Line::from(eco_spans)).centered(),
-        row_chunks[2],
-    );
+    for spans in eco_lines(&eco_counts(state), usize::from(metrics_inner.width)) {
+        if let Some(row) = rows.next() {
+            frame.render_widget(Paragraph::new(Line::from(spans)).centered(), row);
+        }
+    }
 
     // Pricing gap row (conditional) — shown only when one or more models used
     // in the view lack a pricing entry. Surfaces the silent-$0 condition that
     // would otherwise hide inside the Models detail popup.
     if !state.models_without_pricing.is_empty()
-        && let Some(gap_row) = row_chunks.get(3)
+        && let Some(gap_row) = rows.next()
     {
         let count = state.models_without_pricing.len();
         let mut names: Vec<&String> = state.models_without_pricing.iter().collect();
@@ -813,8 +865,151 @@ fn draw_insights_metrics(
             Span::styled(preview, Style::default().fg(theme::LABEL)),
             Span::styled(suffix, Style::default().fg(theme::LABEL)),
         ];
-        frame.render_widget(Paragraph::new(Line::from(gap_spans)).centered(), *gap_row);
+        frame.render_widget(Paragraph::new(Line::from(gap_spans)).centered(), gap_row);
     }
+}
+
+/// A metric card: value, long label, short label, value color.
+type Card = (String, &'static str, &'static str, ratatui::style::Color);
+
+/// The two card rows, with the cache-write split the cache card may append.
+/// The top row is how well work runs, the bottom row how much of it there is.
+fn metric_cards(
+    state: &AppState,
+    total_sessions: usize,
+    calendar_days: usize,
+) -> ([Card; 4], [Card; 4], Option<f64>) {
+    let avg_cost_per_day = state.total_cost / calendar_days as f64;
+    let InsightsMetrics {
+        cache_hit_rate,
+        cache_5m_share,
+        tool_success_rate,
+        tokens_per_session,
+        tokens_per_day,
+        reread_ratio,
+    } = insights_metrics(state, total_sessions, calendar_days);
+    let row1: [Card; 4] = [
+        (
+            fmt_rate(cache_hit_rate),
+            "cache hit",
+            "cache",
+            theme::SUCCESS,
+        ),
+        (
+            fmt_ratio(reread_ratio),
+            "read per work token",
+            "re-read",
+            theme::ACCENT,
+        ),
+        (
+            fmt_rate(tool_success_rate),
+            "tool success",
+            "ok",
+            tool_rate_color(tool_success_rate),
+        ),
+        (
+            // Distinct tools, skills, commands, subagents and MCP tools
+            // invoked in this view: a count of kinds, not of calls.
+            format!("{}", state.stats.tool_usage.len()),
+            "tools used",
+            "tools",
+            theme::VALUE,
+        ),
+    ];
+    let row2: [Card; 4] = [
+        (
+            format!("${:.2}", avg_cost_per_day.max(0.0)),
+            "per day",
+            "/day",
+            theme::VALUE,
+        ),
+        (
+            crate::format_number(tokens_per_day),
+            "tokens per day",
+            "tok/day",
+            theme::PRIMARY,
+        ),
+        (
+            crate::format_number(tokens_per_session),
+            "tokens per session",
+            "tok/ses",
+            theme::VALUE,
+        ),
+        (
+            format!("{total_sessions}"),
+            "sessions",
+            "sessions",
+            theme::PRIMARY,
+        ),
+    ];
+    (row1, row2, cache_5m_share)
+}
+
+/// Cards per row: four while every card's short label fits a quarter.
+fn card_cols(row1: &[Card; 4], row2: &[Card; 4], width: u16) -> usize {
+    let fits = row1
+        .iter()
+        .chain(row2)
+        .all(|(value, _, short, _)| card_label_fits(value, short, width / 4));
+    if fits { 4 } else { 2 }
+}
+
+fn eco_counts(state: &AppState) -> EcoRowCounts {
+    let stale_at = state.stale_reference();
+    EcoRowCounts {
+        active: state
+            .mcp_status
+            .iter()
+            .filter(|s| s.configured && !s.is_underutilized(stale_at, 30))
+            .count(),
+        configured: state.mcp_status.iter().filter(|s| s.configured).count(),
+        stale: state
+            .mcp_status
+            .iter()
+            .filter(|s| s.is_underutilized(stale_at, 30))
+            .count(),
+        mcp: state.stats.sessions_using_mcp,
+        skills: state.stats.sessions_using_skills,
+        commands: state.stats.sessions_using_commands,
+        subagents: state.stats.sessions_using_subagents,
+    }
+}
+
+/// The Ecosystem row in the widest wording that fits, or the short wording
+/// split before its session counts when even that runs past `width`.
+fn eco_lines(counts: &EcoRowCounts, width: usize) -> Vec<Vec<Span<'static>>> {
+    if let Some(spans) = [EcoWording::Explained, EcoWording::Long, EcoWording::Short]
+        .into_iter()
+        .map(|w| eco_row(counts, w))
+        .find(|spans| super::spans_width(spans) <= width)
+    {
+        return vec![spans];
+    }
+    let mut first = eco_row(counts, EcoWording::Short);
+    let at = first
+        .iter()
+        .position(|sp| sp.content == ECO_SESSIONS_SHORT)
+        .unwrap_or(first.len());
+    let mut second = first.split_off(at);
+    if let Some(head) = second.first_mut() {
+        head.content = ECO_SESSIONS_SHORT.trim_start().to_string().into();
+    }
+    vec![first, second]
+}
+
+/// Rows the Metrics cards take: the card rows, the Ecosystem row (or two),
+/// the pricing-gap row when a model lacks pricing, and the borders.
+fn metrics_card_height(
+    state: &AppState,
+    total_sessions: usize,
+    calendar_days: usize,
+    inner_width: u16,
+) -> u16 {
+    let (row1, row2, _) = metric_cards(state, total_sessions, calendar_days);
+    let card_rows = 8 / card_cols(&row1, &row2, inner_width) as u16;
+    let eco_rows = eco_lines(&eco_counts(state), usize::from(inner_width)).len() as u16;
+    let gap = u16::from(!state.models_without_pricing.is_empty());
+    card_rows + eco_rows + gap + 2
 }
 
 /// Counts behind the Insights Ecosystem row.
@@ -836,6 +1031,9 @@ enum EcoWording {
     Long,
     Short,
 }
+
+/// The short wording's lead-in to the session counts, where a split row breaks.
+const ECO_SESSIONS_SHORT: &str = "  ses: ";
 
 /// Ecosystem summary row. The short form drops label words but keeps every
 /// number, so a narrow terminal shows the Subagent count instead of clipping
@@ -866,7 +1064,7 @@ fn eco_row(c: &EcoRowCounts, wording: EcoWording) -> Vec<Span<'static>> {
         spans.push(Span::styled(" · ", label_style));
         spans.push(Span::styled(
             if explained {
-                format!("{} stale (unused 30d+)", c.stale)
+                format!("{} stale (unused ≥30d)", c.stale)
             } else if long {
                 format!("{} stale", c.stale)
             } else {
@@ -877,9 +1075,9 @@ fn eco_row(c: &EcoRowCounts, wording: EcoWording) -> Vec<Span<'static>> {
     }
     spans.push(Span::styled(
         if long {
-            "    Sessions using  "
+            "    Sessions using "
         } else {
-            "  ses: "
+            ECO_SESSIONS_SHORT
         },
         label_style,
     ));
@@ -915,10 +1113,6 @@ fn eco_row(c: &EcoRowCounts, wording: EcoWording) -> Vec<Span<'static>> {
     spans
 }
 
-/// Panels on the Insights tab, in `insights_panel` order: Metrics, Weekly,
-/// Monthly. The detail popup's label table is sized by it.
-pub(crate) const INSIGHTS_PANELS: usize = 3;
-
 /// Cells in a Weekly row's bar.
 const WEEKLY_BAR_W: usize = 8;
 /// The Weekly panel's width: a row (`▶Fr `, bar, average, share), a margin
@@ -929,76 +1123,106 @@ pub(super) const WEEKLY_W: u16 = (4 + WEEKLY_BAR_W + 6 + 4) as u16 + 4;
 /// above and below, inside borders.
 const BOTTOM_ROW_H: u16 = 7 + 2 + 2;
 
+/// Monthly's narrowest useful width: six month columns and its margin.
+const MONTHLY_MIN_W: u16 = 3 + 6 * 7;
+/// Monthly's least height once stacked: its four label rows, five bar rows
+/// and borders. It takes the spare rows, so asking more would push Metrics
+/// off a screen all three fit once Monthly gives way.
+const MONTHLY_STACK_H: u16 = 4 + 5 + 2;
+
+fn bottom_row(r: Rect) -> Option<std::rc::Rc<[Rect]>> {
+    super::responsive::side_by_side(
+        r,
+        &[Constraint::Length(WEEKLY_W), Constraint::Fill(1)],
+        &[WEEKLY_W, MONTHLY_MIN_W],
+    )
+}
+
 pub(super) fn draw_insights(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    // Card rows: 2 KPI rows + 1 ecosystem row, plus 1 when any model lacks
-    // pricing.
-    let card_height: u16 = if state.models_without_pricing.is_empty() {
-        5
+    let today = state.view_end(chrono::Local::now().date_naive());
+    let total_sessions = state.stats.total_sessions_count;
+    let calendar_days = state.calendar_days(today);
+    // ↑↓ only move the Monthly panel's month window; nothing else scrolls.
+    let months_hint: &[(&str, &str)] = if state.insights_panel == InsightsPanel::Monthly {
+        &[("↑↓", "months")]
     } else {
-        6
+        &[]
     };
+    let hints: Vec<(&str, &str)> = [("?", "help"), ("q", "quit"), ("←→", "panel")]
+        .into_iter()
+        .chain(months_hint.iter().copied())
+        .chain([("Enter", "detail"), ("/", "search"), ("m", "pins")])
+        .collect();
+    let help_h = super::tab_help_height(state, area.width, &hints);
+    let [body, help] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(help_h)]).areas(area);
+    let card_height = metrics_card_height(
+        state,
+        total_sessions,
+        calendar_days,
+        body.width.saturating_sub(2),
+    );
     // Metrics is sized to its content, so rows its steps cannot use go to
     // Weekly / Monthly instead of a blank band inside Metrics.
-    let today = state.view_end(chrono::Local::now().date_naive());
-    let room = area.height.saturating_sub(BOTTOM_ROW_H + 1 + card_height);
+    let room = body.height.saturating_sub(BOTTOM_ROW_H + card_height);
     let extra = metrics_extra_lines(
         state,
         today,
-        area.width.saturating_sub(2),
+        body.width.saturating_sub(2),
         usize::from(room),
     );
     let metrics_height = card_height + extra.len() as u16;
-    let chunks = Layout::vertical([
-        Constraint::Length(metrics_height), // Cards [+ Pricing gap], then trends / work / totals
-        Constraint::Min(BOTTOM_ROW_H),      // Weekly + Monthly, taking any rows left
-        Constraint::Length(1),              // Help
-    ])
-    .split(area);
 
-    let total_sessions = state.stats.total_sessions_count;
-    let calendar_days = state.calendar_days(today);
+    let panels = if bottom_row(body).is_some() {
+        let [metrics, bottom] = Layout::vertical([
+            Constraint::Length(metrics_height), // Cards [+ Pricing gap], then trends / work / totals
+            Constraint::Min(BOTTOM_ROW_H),      // Weekly + Monthly, taking any rows left
+        ])
+        .areas(body);
+        let row = bottom_row(bottom).expect("the body-wide check held");
+        [metrics, row[0], row[1]]
+    } else {
+        let parts: Vec<_> = InsightsPanel::ALL
+            .into_iter()
+            .zip([metrics_height, BOTTOM_ROW_H, MONTHLY_STACK_H])
+            .map(|(panel, height)| super::responsive::Part {
+                height,
+                panels: vec![super::responsive::Named {
+                    full: panel.label(),
+                    short: panel.label(),
+                    target: crate::StripTarget::Insights(panel),
+                }],
+            })
+            .collect();
+        let (rects, hits) = super::responsive::stack_panels(
+            frame,
+            body,
+            &parts,
+            crate::StripTarget::Insights(state.insights_panel),
+            2,
+            &mut state.stack_start.insights,
+        );
+        state.layout.stack_strip = hits;
+        // Off screen is a zero-height rect, so the panel index still lines up.
+        let at = |i: usize| rects[i].unwrap_or_default();
+        [at(0), at(1), at(2)]
+    };
+    let [metrics, weekly, monthly] = panels;
+    state.layout.insights_panel_areas = InsightsPanel::ALL.into_iter().zip(panels).collect();
 
     draw_insights_metrics(
         frame,
-        chunks[0],
+        metrics,
         state,
         total_sessions,
         calendar_days,
         card_height,
         extra,
     );
+    draw_insights_monthly(frame, monthly, state);
+    draw_insights_weekly(frame, weekly, state, today, calendar_days);
 
-    // Bottom section: Weekly and Monthly side by side
-    let bottom_chunks =
-        Layout::horizontal([Constraint::Length(WEEKLY_W), Constraint::Fill(1)]).split(chunks[1]);
-
-    state.layout.insights_panel_areas = vec![
-        chunks[0],        // 0: Metrics
-        bottom_chunks[0], // 1: Weekly
-        bottom_chunks[1], // 2: Monthly
-    ];
-
-    // Monthly trend (compact)
-    draw_insights_monthly(frame, bottom_chunks[1], state);
-
-    // Weekly activity (all-time average by weekday)
-    draw_insights_weekly(frame, bottom_chunks[0], state, today, calendar_days);
-
-    // No ↑↓ entry: the Insights main view has nothing to scroll — reading
-    // depth lives in the detail popup (Enter), which has full scroll keys.
-    super::draw_tab_help_bar(
-        frame,
-        state,
-        chunks[2],
-        &[
-            ("?", "help"),
-            ("q", "quit"),
-            ("←→", "panel"),
-            ("Enter", "detail"),
-            ("/", "search"),
-            ("m", "pins"),
-        ],
-    );
+    super::draw_tab_help_bar(frame, state, help, &hints);
 }
 
 /// Columns an MCP row keeps after the name: its indent, the gap and the
@@ -1041,6 +1265,7 @@ fn insights_detail_metrics(
         tool_success_rate,
         tokens_per_session,
         tokens_per_day,
+        reread_ratio,
     } = insights_metrics(state, total_sessions, calendar_days);
     // Raw input / cache-read totals are also shown verbatim in this popup.
     let cache_read = state.stats.total_tokens.cache_read_tokens;
@@ -1050,8 +1275,9 @@ fn insights_detail_metrics(
     let mut lines: Vec<Line> = Vec::new();
 
     let w = inner_width.saturating_sub(2);
+    // From where the text starts to the right edge every row keeps.
     let sep = Line::from(Span::styled(
-        "─".repeat(w),
+        format!(" {}", "─".repeat(inner_width.saturating_sub(1))),
         Style::default().fg(theme::BORDER),
     ));
     let bar_w = (w / 3).min(16);
@@ -1153,7 +1379,7 @@ fn insights_detail_metrics(
     lines.push(sep.clone());
 
     // Rates with descriptive labels
-    let rates: [(f64, &str, ratatui::style::Color); 3] = [
+    let rates: [(Option<f64>, &str, ratatui::style::Color); 3] = [
         (cache_hit_rate, "Cache Hit Rate   ", theme::SUCCESS),
         // Formula label, not prose: numerator and denominator are
         // both explicit so neither "which TTL" nor "vs reads or only
@@ -1163,18 +1389,17 @@ fn insights_detail_metrics(
         (
             tool_success_rate,
             "Tool Success Rate",
-            if tool_success_rate >= 90.0 {
-                theme::SUCCESS
-            } else {
-                theme::WARNING
-            },
+            tool_rate_color(tool_success_rate),
         ),
     ];
     for (rate, label, color) in &rates {
-        let filled = (*rate / 100.0 * bar_w as f64).round() as usize;
+        let filled = rate_bar_fill(*rate, bar_w);
         lines.push(Line::from(vec![
             Span::styled(format!(" {label} "), Style::default().fg(theme::LABEL)),
-            Span::styled(format!("{rate:>5.1}%"), Style::default().fg(*color).bold()),
+            Span::styled(
+                format!("{:>6}", fmt_rate(*rate)),
+                Style::default().fg(*color).bold(),
+            ),
             Span::raw(" "),
             super::bar_fill(filled, bar_w, *color),
             super::bar_empty(filled, bar_w),
@@ -1209,6 +1434,33 @@ fn insights_detail_metrics(
             Style::default().fg(theme::TEXT_BRIGHT),
         ),
     ]));
+    lines.push(Line::from(vec![
+        Span::styled(" Work   ", Style::default().fg(theme::LABEL)),
+        Span::styled(
+            format!(
+                "{:<10}",
+                crate::format_number(state.stats.total_tokens.work_tokens())
+            ),
+            Style::default().fg(theme::TOKENS),
+        ),
+        Span::styled("  Total   ", Style::default().fg(theme::LABEL)),
+        Span::styled(
+            crate::format_number(state.stats.total_tokens.all_tokens()),
+            Style::default().fg(theme::TOKENS),
+        ),
+        Span::styled(
+            "  Work = Input+Output, Total adds the cache",
+            Style::default().fg(theme::META),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" Re-read ", Style::default().fg(theme::LABEL)),
+        Span::styled(
+            fmt_ratio(reread_ratio),
+            Style::default().fg(theme::TEXT_BRIGHT),
+        ),
+        Span::styled("  Total / Work", Style::default().fg(theme::META)),
+    ]));
     // How much of the Input+Output above ran in subagents. Skipped when
     // there are no subagent invocations at all.
     let work_tokens = state.stats.total_tokens.work_tokens();
@@ -1231,11 +1483,13 @@ fn insights_detail_metrics(
     // sparkline per metric.
     let today = state.view_end(chrono::Local::now().date_naive());
     if trend_charts_fit(w) {
+        // Flush with the text above, out to the right edge every row keeps.
         lines.extend(metrics_trend_charts(
             state,
             today,
-            u16::try_from(w).unwrap_or(u16::MAX),
+            u16::try_from(inner_width).unwrap_or(u16::MAX),
             DETAIL_TREND_ROWS,
+            (1, 0),
         ));
     } else {
         let trend_days = w.saturating_sub(46).clamp(7, 30);
@@ -1243,7 +1497,7 @@ fn insights_detail_metrics(
         for t in &trends {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!(" {:<12} ", t.label),
+                    format!(" {:<12}  ", t.label),
                     Style::default().fg(theme::LABEL),
                 ),
                 Span::styled(t.spark.clone(), Style::default().fg(theme::PRIMARY)),
@@ -1311,7 +1565,8 @@ fn insights_detail_metrics(
     // Projects (purple gradient, matching dashboard detail)
     if !state.stats.project_stats.is_empty() {
         let name_w = w.saturating_sub(22).min(24);
-        let bar_max = 12;
+        // The bar gives way first so the session and token figures stay whole.
+        let bar_max = w.saturating_sub(name_w + 16).clamp(3, 12);
         let mut projects: Vec<_> = state.stats.project_stats.iter().collect();
         projects.sort_by_key(|p| std::cmp::Reverse(p.1.work_tokens));
         let max_tokens = projects.first().map_or(1, |(_, s)| s.work_tokens);
@@ -1344,32 +1599,15 @@ fn insights_detail_metrics(
 
     // Tools (Top N per section: Built-in / Skill / Agent / MCP)
     if !state.stats.tool_usage.is_empty() {
-        use crate::aggregator::{ToolCategory, classify_tool, format_tool_short};
+        use crate::aggregator::format_tool_short;
 
-        let tools: Vec<_> = state.stats.tool_usage.iter().collect();
-        let (mut builtin, mut skill, mut agent, mut mcp, mut command): (
-            Vec<&(&String, &usize)>,
-            Vec<&(&String, &usize)>,
-            Vec<&(&String, &usize)>,
-            Vec<&(&String, &usize)>,
-            Vec<&(&String, &usize)>,
-        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for t in tools.iter() {
-            match classify_tool(t.0) {
-                ToolCategory::BuiltIn => builtin.push(t),
-                ToolCategory::Skill { .. } => skill.push(t),
-                ToolCategory::Agent { .. } => agent.push(t),
-                ToolCategory::Mcp { .. } => mcp.push(t),
-                ToolCategory::Command { .. } => command.push(t),
-            }
-        }
-        // Stable tiebreak by name so equal-count rows don't shuffle on redraw
-        // (HashMap iteration order is non-deterministic across rebuilds).
-        builtin.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        skill.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        agent.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        mcp.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        command.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let crate::view_model::dashboard::ToolSections {
+            builtin,
+            skill,
+            agent,
+            mcp,
+            command,
+        } = crate::view_model::dashboard::tool_sections(&state.stats.tool_usage);
 
         // Bar widths normalize against the per-category top entry, so
         // the `%` column has to use the **same** denominator (category
@@ -1589,7 +1827,7 @@ fn insights_detail_metrics(
             ),
             Span::styled(" active", Style::default().fg(theme::LABEL)),
             Span::styled(
-                format!(" · {} stale (unused 30d+)", underutilized.len()),
+                format!(" · {} stale (unused ≥30d)", underutilized.len()),
                 Style::default().fg(if underutilized.is_empty() {
                     theme::LABEL
                 } else {
@@ -1667,7 +1905,8 @@ fn insights_detail_metrics(
 pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
     // Shared size with the Session / Dashboard detail popups (see
     // `super::detail_popup_area`) so the three present identically.
-    let popup_area = super::detail_popup_area(area);
+    let placement = super::detail_popup_area(area, state.layout.popup_body);
+    let popup_area = placement.rect();
     let popup_width = popup_area.width;
     let popup_height = popup_area.height;
 
@@ -1680,17 +1919,18 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
     // Title-cased to match the Dashboard popup convention (`Daily Costs`,
     // `Languages`, `Hourly Average`, etc.) — lowercase abbreviations were
     // an inconsistency that made these popups look like internal/debug labels.
-    let panel_labels: [&str; INSIGHTS_PANELS] = ["Metrics", "Weekly", "Monthly"];
-    let current_panel = state.insights_panel.min(panel_labels.len() - 1);
-    let panel_label = panel_labels[current_panel];
+    let current_panel = state.insights_panel;
+    let panel_label = current_panel.label();
 
     let inner_width = popup_width.saturating_sub(4) as usize;
 
     let mut lines: Vec<Line> = Vec::new();
 
     match current_panel {
-        0 => lines = insights_detail_metrics(state, calendar_days, inner_width),
-        1 => {
+        InsightsPanel::Metrics => {
+            lines = insights_detail_metrics(state, calendar_days, inner_width)
+        }
+        InsightsPanel::Weekly => {
             use chrono::{Datelike, Weekday};
             let weekdays = [
                 (Weekday::Mon, "Monday"),
@@ -1784,9 +2024,13 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
                 " By hour (avg per day)",
                 Style::default().fg(theme::HEADER),
             )));
-            lines.extend(weekday_hour_lines(state, today_date));
+            lines.extend(weekday_hour_lines(
+                state,
+                today_date,
+                popup_width.saturating_sub(3) as usize,
+            ));
         }
-        2 => {
+        InsightsPanel::Monthly => {
             let monthly_costs = super::aggregate_monthly_costs(&state.daily_costs);
             let monthly_tokens = super::aggregate_monthly_tokens(&state.daily_groups);
 
@@ -1795,7 +2039,8 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             // when data is sparse) and still surfaces older history when the
             // user has more than 12 months of data.
             let window_size = monthly_costs.len().max(12);
-            let trailing_window = trailing_n_months(&monthly_costs, window_size);
+            let trailing_window =
+                months_in_view(state, trailing_n_months(&monthly_costs, window_size));
             let all_months: Vec<(&String, &f64)> =
                 trailing_window.iter().rev().map(|(k, v)| (k, v)).collect();
             let total_months = all_months.len();
@@ -1806,20 +2051,23 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             let avail = inner_width.saturating_sub(2);
             // Pick the widest column that still fits every month — falls back
             // to the default 8 only when the popup is too narrow to fit them
-            // all. Floor of 6 keeps the labels (`YY-MM`) readable.
+            // all. The floor keeps `YY-MM` readable and a gap between costs,
+            // measured over every month so scrolling never resizes columns.
+            let widest_cost = all_months
+                .iter()
+                .map(|(m, c)| month_cost_span(state, m, **c, 0).width())
+                .max()
+                .unwrap_or(0);
+            let floor = (widest_cost + 1).clamp(6, 10);
             let col_width = if total_months > 0 {
-                (avail / total_months.max(1)).clamp(6, 10)
+                (avail / total_months.max(1)).clamp(floor, 10)
             } else {
                 8
             };
             let visible_months = (avail / col_width).max(1);
-            let max_scroll = total_months.saturating_sub(visible_months);
-            if state.insights_detail_scroll() > max_scroll {
-                state.set_insights_detail_scroll(max_scroll);
-            }
-            let skip = total_months
-                .saturating_sub(visible_months)
-                .saturating_sub(state.insights_detail_scroll());
+            let max_back = total_months.saturating_sub(visible_months);
+            state.layout.insights_months_max = max_back;
+            let skip = max_back.saturating_sub(state.insights_months_back.min(max_back));
             let months: Vec<_> = all_months
                 .into_iter()
                 .rev()
@@ -1827,7 +2075,7 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
                 .take(visible_months)
                 .collect();
             let (avg_monthly, avg_monthly_tokens) =
-                trailing_year_average(&monthly_costs, &monthly_tokens);
+                trailing_year_average(state, &monthly_costs, &monthly_tokens);
 
             let bar_height = 6usize;
             let heights = share_heights(
@@ -1917,7 +2165,10 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             lines.push(Line::from(summary_spans));
             if total_months > visible_months {
                 lines.push(Line::from(vec![
-                    Span::styled("  ↑↓: scroll months  ", Style::default().fg(theme::LABEL)),
+                    Span::styled(
+                        "  ↓/↑: older / newer months  ",
+                        Style::default().fg(theme::LABEL),
+                    ),
                     Span::styled(
                         format!(
                             "{}-{} of {}",
@@ -1930,11 +2181,21 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
                 ]));
             }
         }
-        _ => {}
     }
 
+    // One column clear of the border, matching the leading space.
+    let wrap_w = popup_width.saturating_sub(3) as usize;
+    // Weekly is charts throughout, sized to fit; a wrapped chart row would
+    // tear the chart apart.
+    let mut lines: Vec<Line> = if current_panel == InsightsPanel::Weekly {
+        lines
+    } else {
+        super::wrap_hanging(lines, wrap_w)
+    };
     let visible_height = popup_height.saturating_sub(2) as usize;
-    if lines.len() < visible_height {
+    // A popup filling the body sits under the tab bar; padding it would
+    // open a gap there instead of centring anything.
+    if lines.len() < visible_height && matches!(placement, super::Placement::Centered(_)) {
         let pad = (visible_height - lines.len()) / 2;
         let mut padded = vec![Line::from(""); pad];
         padded.append(&mut lines);
@@ -1943,19 +2204,20 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
     let max_scroll = lines.len().saturating_sub(visible_height);
     state.set_insights_detail_scroll(state.insights_detail_scroll().min(max_scroll));
 
-    let mut footer = super::popup_hints(
+    let footer = super::popup_hints(
         &mut state.layout,
         popup_area,
         &[("←→", "switch"), ("↑↓", "scroll"), ("Enter/i/q", "close")],
+        vec![Span::styled(
+            format!(
+                " [{}/{}] {} ",
+                current_panel as usize + 1,
+                InsightsPanel::ALL.len(),
+                panel_label
+            ),
+            Style::default().fg(theme::PRIMARY),
+        )],
     );
-    footer.spans.push(Span::styled(
-        format!(
-            " [{}/{INSIGHTS_PANELS}] {} ",
-            current_panel + 1,
-            panel_label
-        ),
-        Style::default().fg(theme::PRIMARY),
-    ));
     let popup = Paragraph::new(lines)
         .scroll((state.insights_detail_scroll() as u16, 0))
         .block(super::popup_block(&format!(" {panel_label} ")).title_bottom(footer));
@@ -1980,7 +2242,7 @@ fn metrics_extra_lines(
     rows: usize,
 ) -> Vec<Line<'static>> {
     let charts_fit = trend_charts_fit(usize::from(width));
-    let work = metrics_work_lines(state);
+    let work = metrics_work_lines(state, width);
     let totals = metrics_total_lines(state, width);
     // Legend, then per trend: header, `r` bar rows, date axis.
     let chart_h = |r: usize| 1 + 3 * (r + 2);
@@ -2003,7 +2265,13 @@ fn metrics_extra_lines(
     };
     let mut lines = Vec::new();
     if let Some(r) = chart {
-        lines.extend(metrics_trend_charts(state, today, width, r));
+        lines.extend(metrics_trend_charts(
+            state,
+            today,
+            width,
+            r,
+            (TREND_INDENT, TREND_INDENT),
+        ));
     }
     lines.extend(work);
     if with_totals {
@@ -2033,11 +2301,12 @@ fn metrics_trend_charts(
     today: chrono::NaiveDate,
     width: u16,
     rows: usize,
+    (left, right): (usize, usize),
 ) -> Vec<Line<'static>> {
-    // Columns widen with the panel so the chart spans it.
-    let col_w = (usize::from(width).saturating_sub(TREND_INDENT * 2 + TREND_AXIS_W) / TREND_DAYS)
-        .clamp(2, 4);
-    let indent = " ".repeat(TREND_INDENT);
+    // Columns widen with the space between the margins so the chart spans it.
+    let col_w =
+        (usize::from(width).saturating_sub(left + right + TREND_AXIS_W) / TREND_DAYS).clamp(2, 4);
+    let indent = " ".repeat(left);
     let mut lines = vec![Line::from(Span::styled(
         format!("{indent}Last 30 days · bright = last 7 days · \u{b7} = no activity"),
         Style::default().fg(theme::LABEL),
@@ -2045,7 +2314,7 @@ fn metrics_trend_charts(
     for t in metric_trends(state, today, TREND_DAYS) {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{indent}{:<20}", t.name),
+                format!("{indent}{:<23}", t.name),
                 Style::default().fg(theme::HEADER),
             ),
             Span::styled("last 7 days avg ", Style::default().fg(theme::LABEL)),
@@ -2110,7 +2379,13 @@ fn trend_date_axis(today: chrono::NaiveDate, col_w: usize, indent: &str) -> Line
     } else {
         today.format("%m-%d").to_string()
     };
-    put(TREND_DAYS - 1, &last);
+    // Ends where the bars end: from the last column it would run past them.
+    let end = TREND_DAYS * col_w;
+    for (k, ch) in last.chars().enumerate() {
+        if let Some(cell) = axis.get_mut(end.saturating_sub(last.chars().count()) + k) {
+            *cell = ch;
+        }
+    }
     Line::from(Span::styled(
         format!(
             "{indent}{}{}",
@@ -2121,8 +2396,9 @@ fn trend_date_axis(today: chrono::NaiveDate, col_w: usize, indent: &str) -> Line
     ))
 }
 
-/// One line: lines edited and the share of work run by subagents.
-fn metrics_work_lines(state: &AppState) -> Vec<Line<'static>> {
+/// One line: lines edited and the share of work run by subagents. The share
+/// goes in whole or shortened, else not at all.
+fn metrics_work_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
     let mut work = super::churn_line(
         "   Lines edited  ",
         state.stats.line_churn,
@@ -2132,34 +2408,58 @@ fn metrics_work_lines(state: &AppState) -> Vec<Line<'static>> {
     let total = state.stats.total_tokens.work_tokens();
     if sub > 0 {
         let pct = crate::text::format_pct(sub, total);
-        work.spans.extend([
-            Span::styled(
-                "        Subagents' share of work tokens  ",
-                Style::default().fg(theme::LABEL),
-            ),
-            Span::styled(pct, Style::default().fg(theme::TOKENS)),
-            Span::styled(
-                format!(
-                    "  ({} of {} in+out)",
-                    crate::format_number(sub),
-                    crate::format_number(total)
-                ),
-                Style::default().fg(theme::LABEL),
-            ),
-        ]);
+        let label = |s: String| Span::styled(s, Style::default().fg(theme::LABEL));
+        let share = Span::styled(pct, Style::default().fg(theme::TOKENS));
+        let detail = format!(
+            "  ({} of {})",
+            crate::format_number(sub),
+            crate::format_number(total)
+        );
+        let forms = [
+            vec![
+                label("        Subagents' share of work tokens  ".into()),
+                share.clone(),
+                label(detail),
+            ],
+            vec![
+                label("        Subagents' share of work tokens  ".into()),
+                share.clone(),
+            ],
+            vec![label("   Subagents ".into()), share],
+        ];
+        let room = usize::from(width).saturating_sub(super::spans_width(&work.spans));
+        if let Some(form) = forms.into_iter().find(|f| super::spans_width(f) <= room) {
+            work.spans.extend(form);
+        }
     }
     vec![work]
 }
 
-/// The detail popup's totals in one line each: top built-in tools,
-/// cost by model, token kinds. Items past the width are dropped whole.
+/// The detail popup's totals in one line each, or a label line over an
+/// items line when narrow: top built-in tools, cost by model, token kinds.
+/// Items past the width are dropped whole.
 fn metrics_total_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
     use crate::aggregator::{ToolCategory, classify_tool};
-    let fit = |label: &'static str, items: Vec<(String, String)>| {
-        let mut spans = vec![Span::styled(
-            format!("{}{label:<34}", " ".repeat(TREND_INDENT)),
+    // Too narrow to follow the label column with even one item, the items
+    // go on a line of their own under the label.
+    let stacked = usize::from(width) < TREND_INDENT + TOTALS_LABEL_W + TOTALS_ITEM_MIN_W;
+    let fit = |label: &'static str, items: Vec<(String, String)>| -> Vec<Line<'static>> {
+        let indent = " ".repeat(TREND_INDENT);
+        let label_span = Span::styled(
+            if stacked {
+                format!("{indent}{label}")
+            } else {
+                format!("{indent}{label:<TOTALS_LABEL_W$}")
+            },
             Style::default().fg(theme::LABEL),
-        )];
+        );
+        let mut head = Vec::new();
+        let mut spans = if stacked {
+            head.push(Line::from(label_span));
+            vec![Span::raw(format!("{indent}  "))]
+        } else {
+            vec![label_span]
+        };
         for (i, (name, value)) in items.into_iter().enumerate() {
             let piece = [
                 Span::styled(
@@ -2174,7 +2474,8 @@ fn metrics_total_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
             }
             spans.extend(piece);
         }
-        Line::from(spans)
+        head.push(Line::from(spans));
+        head
     };
     let mut builtin: Vec<(&String, &usize)> = state
         .stats
@@ -2216,12 +2517,17 @@ fn metrics_total_lines(state: &AppState, width: u16) -> Vec<Line<'static>> {
     .into_iter()
     .map(|(k, v)| (k.to_string(), crate::format_number(v)))
     .collect();
-    vec![
+    [
         fit("Built-in tools (share of calls)", tools),
         fit("Cost by model (share of cost)", models),
         fit("Tokens by kind", tokens),
     ]
+    .concat()
 }
+
+/// The totals' label column, and the least room left after it for one item.
+const TOTALS_LABEL_W: usize = 34;
+const TOTALS_ITEM_MIN_W: usize = 20;
 
 /// One trend row: the last `days` as a sparkline, the 7-day and whole-window
 /// averages, and the change between them.
@@ -2259,7 +2565,7 @@ pub(crate) fn metric_trends(
     ) -> MetricTrend {
         let series = metric_per_day(state, today, days, missing, sampler);
         let (recent, baseline) = summarise_series(&series);
-        let spark = super::dashboard::render_spark_line(today, days, |d| {
+        let spark = render_spark_line(today, days, |d| {
             series
                 .iter()
                 .find(|(dd, _)| *dd == d)
@@ -2295,8 +2601,8 @@ pub(crate) fn metric_trends(
             state,
             today,
             days,
-            "Tokens/ses",
-            "Tokens per session",
+            "Tok/ses-day",
+            "Tokens per session-day",
             MissingDay::Skip,
             tokens_per_session_value,
             |v| crate::format_number(v as u64),
@@ -2363,6 +2669,7 @@ pub(crate) fn metric_per_day(
             // A zero denominator is "not computable", never zero — it stays
             // `None` regardless of how absent days are treated.
             let value = match by_date.get(&date) {
+                _ if !state.view_covers(date, today) => None,
                 Some(g) => {
                     let v = sample(g);
                     (v.den > 0.0).then(|| v.num / v.den)
@@ -2441,6 +2748,99 @@ pub(crate) fn fmt_delta_pct(recent: Option<f64>, baseline: Option<f64>) -> Strin
 mod tests {
     use super::trailing_n_months_at;
     use super::{month_bar_cell, month_bar_pair, month_vs_average, share_heights, vs_average};
+
+    #[test]
+    fn the_5m_share_is_of_all_cache_writes_and_absent_without_any() {
+        let share = |m5, h1| {
+            let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+            state.stats.total_tokens.cache_creation_5m_tokens = m5;
+            state.stats.total_tokens.cache_creation_1h_tokens = h1;
+            super::insights_metrics(&state, 0, 1).cache_5m_share
+        };
+        assert_eq!(share(30, 10), Some(75.0));
+        assert_eq!(share(0, 10), Some(0.0));
+        assert_eq!(share(0, 0), None);
+    }
+
+    #[test]
+    fn a_tool_rate_under_ninety_percent_warns() {
+        use super::{theme, tool_rate_color};
+        assert_eq!(tool_rate_color(Some(90.0)), theme::SUCCESS);
+        assert_eq!(tool_rate_color(Some(89.9)), theme::WARNING);
+        assert_eq!(tool_rate_color(None), theme::SUCCESS);
+    }
+
+    // `12` + space + `tokens` is 9 cells; the card needs two more to spare.
+    #[test]
+    fn a_card_keeps_its_long_label_only_with_two_cells_to_spare() {
+        assert!(super::card_label_fits("12", "tokens", 11));
+        assert!(!super::card_label_fits("12", "tokens", 10));
+    }
+
+    #[test]
+    fn a_rate_bar_fills_its_share_of_the_width() {
+        assert_eq!(super::rate_bar_fill(Some(50.0), 20), 10);
+        assert_eq!(super::rate_bar_fill(Some(100.0), 20), 20);
+        assert_eq!(super::rate_bar_fill(None, 20), 0);
+    }
+
+    // A view that does not hold the month to date has no `this mo` to show:
+    // its running figure and forecast would count only the filtered days.
+    #[test]
+    fn this_month_needs_the_view_to_hold_the_month_to_date() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let today = chrono::Local::now().date_naive();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![make_daily_group(
+            today,
+            vec![make_session_with_tokens("p", 1000, 1000, "claude-opus-4-8")],
+        )]);
+        let costs = super::super::aggregate_monthly_costs(&state.daily_costs);
+        assert!(!super::this_month_spans(&state, &costs).is_empty());
+        state.period_filter = crate::state::PeriodFilter::Custom(
+            today - chrono::Duration::days(400),
+            Some(today - chrono::Duration::days(370)),
+        );
+        assert!(super::this_month_spans(&state, &costs).is_empty());
+        let (avg, _) = super::trailing_year_average(&state, &costs, &Default::default());
+        assert_eq!(avg, 0.0, "no month of the view falls in the trailing year");
+    }
+
+    // A share that cannot fit whole is shortened, then dropped — a cut
+    // "40%" reading as "4" is a different number.
+    #[test]
+    fn the_subagent_share_shrinks_or_goes_whole_never_cut() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let mut sub = make_session_with_tokens("p", 400, 0, "claude-opus-4-8");
+        sub.is_subagent = true;
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![make_daily_group(
+            chrono::Local::now().date_naive(),
+            vec![
+                make_session_with_tokens("p", 600, 0, "claude-opus-4-8"),
+                sub,
+            ],
+        )]);
+        state.stats = crate::aggregator::Stats::from_groups(&state.daily_groups);
+        for width in [60u16, 70, 80, 100, 140, 200] {
+            let line = &super::metrics_work_lines(&state, width)[0];
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                super::super::spans_width(&line.spans) <= usize::from(width),
+                "{width}: {text}"
+            );
+            if text.contains("ubagent") {
+                assert!(text.contains("40%"), "{width}: {text}");
+            }
+        }
+        let wide: String = super::metrics_work_lines(&state, 200)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            wide.contains("Subagents' share of work tokens  40%"),
+            "{wide}"
+        );
+    }
 
     // The month under way reads `so far`, not a share of a full month.
     #[test]
@@ -2583,7 +2983,7 @@ mod tests {
             .models_without_pricing
             .insert("unpriced-model".to_string());
         state.stats.tool_usage.insert("Bash".to_string(), 1);
-        state.mcp_status = vec![crate::infrastructure::McpServerStatus {
+        state.mcp_status = vec![crate::derived::McpServerStatus {
             name: "a-server-name-longer-than-its-column".to_string(),
             configured: true,
             last_used: None,
@@ -2601,12 +3001,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let panel = text(super::metrics_work_lines(&state));
+        let panel = text(super::metrics_work_lines(&state, 200));
         let detail = text(super::insights_detail_metrics(&state, 10, 100));
 
         let tools = format!("{} different used", state.stats.tool_usage.len());
         assert!(detail.contains(&tools), "{detail}");
-        assert!(detail.contains("1 stale (unused 30d+)"), "{detail}");
+        assert!(detail.contains("1 stale (unused ≥30d)"), "{detail}");
         assert!(detail.contains("Pricing gap") && detail.contains("unpriced-model"));
         assert!(
             detail.contains("Cost per day") && detail.contains(" ┤ "),
@@ -2655,12 +3055,8 @@ mod tests {
         state.stats.total_tokens.input_tokens = 2_460_000;
         state.stats.total_tokens.output_tokens = 2_460_000;
 
-        let popup = super::super::detail_popup_area(ratatui::layout::Rect {
-            x: 0,
-            y: 0,
-            width: 140,
-            height: 45,
-        });
+        let area = ratatui::layout::Rect::new(0, 0, 140, 45);
+        let popup = super::super::detail_popup_area(area, area).rect();
         let inner = popup.width.saturating_sub(2) as usize;
         for line in super::insights_detail_metrics(&state, 4000, inner) {
             let w = spans_width(&line.spans);

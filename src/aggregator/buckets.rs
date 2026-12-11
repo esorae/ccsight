@@ -139,7 +139,8 @@ pub(crate) fn trailing_weeks(
     weeks
 }
 
-fn week_start(date: NaiveDate) -> NaiveDate {
+/// Monday of `date`'s week: every weekly figure buckets on this one boundary.
+pub(crate) fn week_start(date: NaiveDate) -> NaiveDate {
     date - chrono::Duration::days(i64::from(date.weekday().num_days_from_monday()))
 }
 

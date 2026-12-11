@@ -1,48 +1,46 @@
+mod charts;
+mod chrome;
+mod conversation;
+mod daily;
 pub(crate) mod dashboard;
+mod highlight;
 mod insights;
-pub(crate) use insights::INSIGHTS_PANELS;
+mod live;
+mod pane_search;
+mod popups;
+mod responsive;
+mod session_detail;
+pub use crate::text::{TextSegment, parse_text_with_code_blocks};
+pub(crate) use crate::text::{format_cost, shorten_project};
+use crate::view_model::live::live_session_last_activity;
+use charts::*;
+use chrome::{draw_header, draw_retention_warning, draw_tabs, tab_bar_height};
+use conversation::{draw_conversation_pane, draw_split_session_list, stacked_conversation_layout};
+use daily::{draw_daily, draw_day_activity_popup};
+pub(crate) use highlight::*;
+use live::draw_live;
+use pane_search::*;
+use popups::{
+    draw_filter_popup, draw_help_popup, draw_project_detail_popup, draw_project_popup,
+    draw_search_popup, draw_summary, draw_title_edit_popup,
+};
+use session_detail::draw_detail_popup;
 
 use std::sync::OnceLock;
 
-use chrono::Local;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 
 use crate::aggregator::{CostCalculator, SessionInfo};
-use crate::search;
-use crate::{
-    AppState, ConversationBlock, ConversationMessage, ConversationPane, LivePaneMode, SummaryType,
-    Tab,
-};
-
-/// A session's displayed title: the shared `session_titles` cache (single
-/// source, updated on rename) first, else the slice's own `display_title` for a
-/// session not yet in the cache. Takes the map (not `&AppState`) so it borrows
-/// one field and composes inside closures that also iterate the groups.
-fn resolved_title<'a>(
-    titles: &'a std::collections::HashMap<std::path::PathBuf, String>,
-    s: &'a SessionInfo,
-) -> Option<&'a str> {
-    let cached = titles.get(&s.file_path).map(String::as_str);
-    // A title the user set wins: on disk (`custom_title`), or a rename only the
-    // cache holds so far (it then differs from the slice's own title).
-    let user_named =
-        s.custom_title.is_some() || cached.is_some_and(|t| Some(t) != s.display_title());
-    // Otherwise ccsight's own generation calls keep their row but not their
-    // prompt: the prompt text as a title reads like the user's work.
-    if !user_named && let Some(label) = s.ccsight_generated() {
-        return Some(label);
-    }
-    cached.or_else(|| s.display_title())
-}
+use crate::{AppState, Tab};
 
 pub mod theme {
     use ratatui::style::Color;
@@ -85,6 +83,9 @@ pub mod theme {
 
     /// Clock times, dates, durations and "N ago".
     pub const TIME: Color = GRAY_META;
+    /// The `Mon` of a dated row (`dated_spans`): one step off the date gray,
+    /// enough to find each week without pulling the eye.
+    pub const WEEK_START: Color = GRAY_VALUE;
     /// A time inside the last few minutes.
     pub const TIME_RECENT: Color = ACCENT;
     pub const TOKENS: Color = PRIMARY;
@@ -277,17 +278,6 @@ fn highlight_terms(text: &str, query: &str, base: Style, hit: Style) -> Vec<Span
     spans
 }
 
-/// Strip a project path down to its basename. Reserved for AI prompt
-/// generation (`summary.rs`) and for the `state.project_label` fallback —
-/// render paths must call `state.project_label(name)` instead so two
-/// projects that share a basename stay distinguishable. Lint #24 enforces.
-pub(crate) fn shorten_project(name: &str) -> &str {
-    std::path::Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(name)
-}
-
 pub(crate) use crate::aggregator::{
     aggregate_monthly_costs, aggregate_monthly_tokens, aggregate_weekday_avg,
 };
@@ -385,24 +375,47 @@ pub(crate) fn format_cost_marked(cost: f64, unpriced: bool, precision: usize) ->
     }
 }
 
-/// Bottom bar for a tab. A blocking popup owns every key, so its bar shows
-/// only `Esc`. Hints that do not fit `width` drop from the right, so a narrow
-/// terminal never cuts one mid-word; the first two always stay.
-pub(crate) fn tab_help_bar(state: &AppState, width: u16, pairs: &[(&str, &str)]) -> Line<'static> {
+/// Bottom bar for a tab, one line or two. A blocking popup owns every key,
+/// so its bar shows only `Esc`. Hints that do not fit `width` carry on to a
+/// second line, and only past that drop from the right, so a narrow terminal
+/// never cuts one mid-word; the first two always stay.
+pub(crate) fn tab_help_lines(
+    state: &AppState,
+    width: u16,
+    pairs: &[(&str, &str)],
+) -> Vec<Line<'static>> {
     // Search mode lives outside `ActivePopup`, so the blocking check below
     // cannot see it — yet every printable key goes into the query, which makes
     // a tab's own bar the most misleading thing on screen.
     if state.search_mode {
-        return help_bar(&[("Enter", "open"), ("↑↓", "results"), ("Esc", "close")]);
+        return vec![help_bar(&[
+            ("Enter", "open"),
+            ("↑↓", "results"),
+            ("Esc", "close"),
+        ])];
     }
     if crate::has_blocking_popup(state) {
-        return help_bar(&[("Esc", "close")]);
+        return vec![help_bar(&[("Esc", "close")])];
     }
-    let mut keep = pairs.len();
-    while keep > 2 && help_bar(&pairs[..keep]).width() > usize::from(width) {
-        keep -= 1;
+    let fitting = |pairs: &[(&str, &str)], least: usize| {
+        let mut keep = pairs.len();
+        while keep > least && help_bar(&pairs[..keep]).width() > usize::from(width) {
+            keep -= 1;
+        }
+        keep
+    };
+    let first = fitting(pairs, 2.min(pairs.len()));
+    let mut lines = vec![help_bar(&pairs[..first])];
+    let rest = &pairs[first..];
+    if !rest.is_empty() {
+        lines.push(help_bar(&rest[..fitting(rest, 1)]));
     }
-    help_bar(&pairs[..keep])
+    lines
+}
+
+/// Rows a tab's bottom bar takes at `width`.
+pub(crate) fn tab_help_height(state: &AppState, width: u16, pairs: &[(&str, &str)]) -> u16 {
+    tab_help_lines(state, width, pairs).len() as u16
 }
 
 /// Draw a tab's bottom bar into `rect` and make each hint on it clickable.
@@ -412,9 +425,17 @@ pub(crate) fn draw_tab_help_bar(
     rect: Rect,
     pairs: &[(&str, &str)],
 ) {
-    let line = tab_help_bar(state, rect.width, pairs);
-    record_hint_areas(&mut state.layout, rect, &line);
-    frame.render_widget(Paragraph::new(line), rect);
+    for (i, line) in tab_help_lines(state, rect.width, pairs)
+        .into_iter()
+        .enumerate()
+    {
+        let row = Rect::new(rect.x, rect.y + i as u16, rect.width, 1);
+        if row.y >= rect.bottom() {
+            break;
+        }
+        record_hint_areas(&mut state.layout, row, &line);
+        frame.render_widget(Paragraph::new(line), row);
+    }
 }
 
 /// Bottom help bar from `(key, action)` pairs, in the documented format:
@@ -461,17 +482,53 @@ pub(crate) fn popup_footer(pairs: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
-/// [`popup_footer`] for the bottom border of `popup`, its hints made
-/// clickable. Spans appended after it (a scroll indicator) are not hints.
+/// [`popup_footer`] of as many leading `pairs` as fit a border `width` wide
+/// beside `tail` (a scroll indicator, a position chip). A hint drops whole,
+/// never cut: the tab bar keeps `Esc:close` on screen while a popup is up.
+pub(crate) fn fit_footer(
+    pairs: &[(&str, &str)],
+    tail: Vec<Span<'static>>,
+    width: u16,
+) -> Line<'static> {
+    let room = usize::from(width.saturating_sub(2));
+    let tail_w = spans_width(&tail);
+    let mut keep = pairs.len();
+    while keep > 1 && popup_footer(&pairs[..keep]).width() + tail_w > room {
+        keep -= 1;
+    }
+    let mut line = popup_footer(&pairs[..keep]);
+    line.spans.extend(tail);
+    fit_title(line, width)
+}
+
+/// [`fit_footer`] for the bottom border of `popup`, its hints made
+/// clickable; `tail` holds no hints.
 pub(crate) fn popup_hints(
     layout: &mut crate::LayoutAreas,
     popup: Rect,
     pairs: &[(&str, &str)],
+    tail: Vec<Span<'static>>,
 ) -> Line<'static> {
-    let line = popup_footer(pairs);
-    record_hint_areas(layout, bottom_border(popup), &line);
+    let tail_len = tail.len();
+    let line = fit_footer(pairs, tail, popup.width);
+    let hints = line.spans.len().saturating_sub(tail_len) & !1;
+    record_hint_areas(
+        layout,
+        bottom_border(popup),
+        &Line::from(line.spans[..hints].to_vec()),
+    );
     line
 }
+
+/// Rows one search result takes in a results area `width` wide: a narrow one
+/// gives `project#branch · date` its own row, so the title keeps the width.
+fn search_item_height(width: u16) -> usize {
+    if width < SEARCH_STACK_BELOW { 3 } else { 2 }
+}
+
+/// Below this width a title beside its `project#branch · date` gets too few
+/// columns to read.
+const SEARCH_STACK_BELOW: u16 = 64;
 
 /// The row a block's `title_bottom` is drawn on, inside the corners.
 pub(crate) fn bottom_border(r: Rect) -> Rect {
@@ -553,6 +610,30 @@ pub(crate) fn record_hint_areas(layout: &mut crate::LayoutAreas, rect: Rect, lin
     }
 }
 
+/// `line` cut to the border of a block `block_width` wide, ending in `…`:
+/// the renderer clips a longer title at the corner without a mark.
+pub(crate) fn fit_title<'a>(line: impl Into<Line<'a>>, block_width: u16) -> Line<'a> {
+    let line = line.into();
+    let room = usize::from(block_width.saturating_sub(2));
+    if spans_width(&line.spans) <= room {
+        return line;
+    }
+    let mut out = Vec::new();
+    let mut used = 0;
+    for span in line.spans {
+        let w = span.width();
+        if used + w < room {
+            used += w;
+            out.push(span);
+            continue;
+        }
+        let cut = crate::text::truncate_with_ellipsis(&span.content, room - used);
+        out.push(Span::styled(cut, span.style));
+        break;
+    }
+    Line::from(out)
+}
+
 /// The key of the hint under `(col, row)`, if any.
 pub(crate) fn hint_at(
     layout: &crate::LayoutAreas,
@@ -577,25 +658,35 @@ pub(super) fn popup_block(title: &str) -> Block<'static> {
     frame.title(Span::styled(title.to_owned(), accent.bold()))
 }
 
-pub(crate) fn format_cost(cost: f64, precision: usize) -> String {
-    let c = cost.max(0.0);
-    // Compact callers pass `precision = 0`. To preserve two significant
-    // figures across magnitudes, decimal digits scale down as the value
-    // grows: sub-dollar → 2 decimals, single-digit dollars → 1 decimal,
-    // ≥10 dollars → integer. Detailed callers (`precision = 2`) always
-    // get two decimals.
-    if precision == 0 && c > 0.0 {
-        if c < 1.0 {
-            return format!("${c:.2}");
-        }
-        if c < 10.0 {
-            return format!("${c:.1}");
-        }
-    }
-    match precision {
-        0 => format!("${c:.0}"),
-        _ => format!("${c:.2}"),
-    }
+/// Labelled, since bare figures beside a row's cost and cache mark read as
+/// neither. CPU is a share of one core (`—` until measured).
+pub(crate) fn usage_label(rss_bytes: u64, cpu_percent: Option<f32>) -> String {
+    let cpu = cpu_percent.map_or_else(
+        || "—".to_string(),
+        |c| crate::text::format_pct_f64(f64::from(c), 100.0),
+    );
+    format!("mem {} cpu {cpu}", crate::text::format_bytes(rss_bytes))
+}
+
+/// `<date> (<weekday>)` for a list of days, the date in `style` and the
+/// weekday too, except `Mon` in `WEEK_START` (idle Mondays included), so
+/// every week's first day shows whether or not work ran on it.
+pub(crate) fn dated_spans(
+    date: chrono::NaiveDate,
+    date_format: &str,
+    style: Style,
+) -> [Span<'static>; 3] {
+    use chrono::Datelike;
+    let weekday = if date.weekday() == chrono::Weekday::Mon {
+        style.fg(theme::WEEK_START)
+    } else {
+        style
+    };
+    [
+        Span::styled(format!("{} (", date.format(date_format)), style),
+        Span::styled(date.format("%a").to_string(), weekday),
+        Span::styled(")", style),
+    ]
 }
 
 pub(crate) fn calc_scroll(
@@ -605,31 +696,9 @@ pub(crate) fn calc_scroll(
     header: u16,
 ) -> (usize, usize, usize) {
     let visible = area_height.saturating_sub(header) as usize;
-    let max_scroll = item_count.saturating_sub(visible);
+    // At least one row deep: with none visible, scroll stays a row index.
+    let max_scroll = item_count.saturating_sub(visible.max(1));
     (visible, max_scroll, scroll.min(max_scroll))
-}
-
-/// The first line to show so a cursor row (`top`, `height` lines) stays whole
-/// in a `visible`-line view, moving `scroll` only when the row leaves it — a
-/// list cursor's Vim `scrolloff`. With `at_head`, a first row that fits under
-/// the content above it shows that content too.
-pub(crate) fn follow_row(
-    scroll: usize,
-    top: usize,
-    height: usize,
-    visible: usize,
-    at_head: bool,
-) -> usize {
-    let bottom = top + height;
-    if at_head && bottom <= visible {
-        0
-    } else if top < scroll {
-        top
-    } else if bottom > scroll + visible {
-        bottom.saturating_sub(visible)
-    } else {
-        scroll
-    }
 }
 
 pub fn model_color(model: &str) -> Color {
@@ -683,32 +752,6 @@ fn draw_scrollbar(frame: &mut Frame, area: Rect, scroll: usize, total: usize, vi
         let span = Span::styled(ch, Style::default().fg(theme::LABEL));
         frame.render_widget(Paragraph::new(span), Rect::new(scrollbar_x, y, 1, 1));
     }
-}
-
-fn get_cat_n_pattern() -> &'static regex::Regex {
-    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| regex::Regex::new(r"^\s*\d+[→\t]").unwrap())
-}
-
-fn get_syntax_set() -> &'static SyntaxSet {
-    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
-}
-
-fn get_theme_set() -> &'static ThemeSet {
-    static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
-    THEME_SET.get_or_init(ThemeSet::load_defaults)
-}
-
-pub fn warmup_syntax_highlighting() {
-    let _ = get_syntax_set();
-    let _ = get_theme_set();
-}
-
-pub use crate::text::{TextSegment, parse_text_with_code_blocks};
-
-fn syntect_to_ratatui_color(color: syntect::highlighting::Color) -> Color {
-    Color::Rgb(color.r, color.g, color.b) // lint-ok: raw-rgb — syntect conversion
 }
 
 /// Turn counts split by who produced them. Claude Code files every tool
@@ -770,470 +813,6 @@ fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'stat
     result
 }
 
-fn highlight_xml_tags(line: &str) -> Line<'static> {
-    if !line.contains('<') {
-        return Line::from(line.to_string());
-    }
-    let mut spans = Vec::new();
-    let mut last = 0;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(end) = line[i..].find('>')
-        {
-            let tag = &line[i..i + end + 1];
-            if tag.len() >= 3
-                && (tag.as_bytes()[1].is_ascii_alphabetic() || tag.as_bytes()[1] == b'/')
-            {
-                if last < i {
-                    spans.push(Span::raw(line[last..i].to_string()));
-                }
-                spans.push(Span::styled(
-                    tag.to_string(),
-                    Style::default().fg(theme::LABEL),
-                ));
-                last = i + end + 1;
-                i = last;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if last < line.len() {
-        spans.push(Span::raw(line[last..].to_string()));
-    }
-    if spans.is_empty() {
-        Line::from(line.to_string())
-    } else {
-        Line::from(spans)
-    }
-}
-
-fn highlight_code_line(
-    line: &str,
-    highlighter: &mut HighlightLines,
-    syntax_set: &SyntaxSet,
-) -> Vec<Span<'static>> {
-    let cat_n_pattern = get_cat_n_pattern();
-
-    let (prefix, code_part) = if let Some(mat) = cat_n_pattern.find(line) {
-        let prefix = &line[..mat.end()];
-        let code = &line[mat.end()..];
-        (
-            Some(Span::styled(
-                prefix.to_string(),
-                Style::default().fg(theme::LABEL),
-            )),
-            code,
-        )
-    } else {
-        (None, line)
-    };
-
-    let mut spans = Vec::new();
-    if let Some(p) = prefix {
-        spans.push(p);
-    }
-
-    if let Ok(highlighted) = highlighter.highlight_line(code_part, syntax_set) {
-        for (style, text) in highlighted {
-            spans.push(Span::styled(
-                text.to_string(),
-                Style::default().fg(syntect_to_ratatui_color(style.foreground)),
-            ));
-        }
-    } else {
-        spans.push(Span::raw(code_part.to_string()));
-    }
-
-    spans
-}
-
-pub fn render_tool_result_with_highlighting(
-    content: &str,
-    max_width: usize,
-) -> (Vec<Line<'static>>, Vec<bool>) {
-    use crate::text::wrap_text_with_continuation;
-
-    let syntax_set = get_syntax_set();
-    let theme_set = get_theme_set();
-    let theme = &theme_set.themes["base16-ocean.dark"];
-
-    let mut lines = Vec::new();
-    let mut wrap_flags = Vec::new();
-    let cat_n_pattern = get_cat_n_pattern();
-
-    let has_line_numbers = content.lines().take(3).any(|l| cat_n_pattern.is_match(l));
-
-    if has_line_numbers {
-        let extension = content
-            .lines()
-            .find_map(|l| {
-                if let Some(mat) = cat_n_pattern.find(l) {
-                    let after = &l[mat.end()..];
-                    if after.contains("fn ") || after.contains("let ") || after.contains("impl ") {
-                        return Some("rs");
-                    }
-                    if after.contains("function") || after.contains("const ") {
-                        return Some("js");
-                    }
-                    if after.contains("def ") || after.contains("import ") {
-                        return Some("py");
-                    }
-                }
-                None
-            })
-            .unwrap_or("txt");
-
-        let syntax = syntax_set
-            .find_syntax_by_extension(extension)
-            .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
-        let mut highlighter = HighlightLines::new(syntax, theme);
-
-        for line in content.lines().take(50) {
-            let spans = highlight_code_line(line, &mut highlighter, syntax_set);
-            lines.push(Line::from(spans));
-            wrap_flags.push(false);
-        }
-        if content.lines().count() > 50 {
-            lines.push(Line::from(Span::styled(
-                format!("... ({} more lines)", content.lines().count() - 50),
-                Style::default().fg(theme::PLACEHOLDER),
-            )));
-            wrap_flags.push(false);
-        }
-    } else {
-        // Only the first rows show; wrapping the rest of a long result is waste.
-        let head = content.lines().take(30).collect::<Vec<_>>().join("\n");
-        let (wrapped, flags) = wrap_text_with_continuation(&head, max_width);
-        for line in wrapped.into_iter().take(30) {
-            lines.push(Line::from(Span::styled(
-                line,
-                Style::default().fg(theme::VALUE),
-            )));
-        }
-        wrap_flags.extend(flags.into_iter().take(30));
-    }
-
-    (lines, wrap_flags)
-}
-
-/// Renders at most `max_lines` lines: callers show only a message's head, and
-/// highlighting the tail of a long text is most of the cost.
-pub fn render_text_with_highlighting(
-    text: &str,
-    max_width: usize,
-    max_lines: usize,
-) -> (Vec<Line<'static>>, Vec<bool>) {
-    use crate::text::wrap_text_with_continuation;
-
-    let syntax_set = get_syntax_set();
-    let theme_set = get_theme_set();
-    let theme = &theme_set.themes["base16-ocean.dark"];
-
-    let segments = parse_text_with_code_blocks(text);
-    let mut lines = Vec::new();
-    let mut wrap_flags = Vec::new();
-
-    for segment in segments {
-        if lines.len() >= max_lines {
-            break;
-        }
-        match segment {
-            TextSegment::Plain(plain) => {
-                let (wrapped, flags) = wrap_text_with_continuation(&plain, max_width);
-                let room = max_lines - lines.len();
-                for (line, flag) in wrapped.iter().zip(flags).take(room) {
-                    lines.push(highlight_xml_tags(line));
-                    wrap_flags.push(flag);
-                }
-            }
-            TextSegment::Code { lang, content } => {
-                lines.push(Line::from(Span::styled(
-                    format!("```{}", lang.as_deref().unwrap_or("")),
-                    Style::default().fg(theme::LABEL),
-                )));
-                wrap_flags.push(false);
-
-                let ext = lang.as_deref().unwrap_or("txt");
-                let syntax = syntax_set
-                    .find_syntax_by_extension(ext)
-                    .or_else(|| syntax_set.find_syntax_by_name(ext))
-                    .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
-                let mut highlighter = HighlightLines::new(syntax, theme);
-
-                let room = max_lines.saturating_sub(lines.len());
-                for code_line in content.lines().take(room.min(30)) {
-                    let spans = highlight_code_line(code_line, &mut highlighter, syntax_set);
-                    lines.push(Line::from(spans));
-                    wrap_flags.push(false);
-                }
-                if content.lines().count() > 30 {
-                    lines.push(Line::from(Span::styled(
-                        format!("... ({} more lines)", content.lines().count() - 30),
-                        Style::default().fg(theme::PLACEHOLDER),
-                    )));
-                    wrap_flags.push(false);
-                }
-
-                lines.push(Line::from(Span::styled(
-                    "```",
-                    Style::default().fg(theme::LABEL),
-                )));
-                wrap_flags.push(false);
-            }
-        }
-    }
-    lines.truncate(max_lines);
-    wrap_flags.truncate(max_lines);
-
-    (lines, wrap_flags)
-}
-
-pub fn is_tool_only_message(msg: &ConversationMessage) -> bool {
-    !msg.blocks.is_empty()
-        && msg.blocks.iter().all(|b| {
-            matches!(
-                b,
-                ConversationBlock::ToolUse { .. } | ConversationBlock::ToolResult { .. }
-            )
-        })
-}
-
-pub fn is_thinking_only_message(msg: &ConversationMessage) -> bool {
-    !msg.blocks.is_empty()
-        && msg
-            .blocks
-            .iter()
-            .all(|b| matches!(b, ConversationBlock::Thinking(_)))
-}
-
-pub fn extract_message_text(msg: &ConversationMessage) -> String {
-    let mut parts: Vec<String> = Vec::new();
-
-    for block in &msg.blocks {
-        match block {
-            ConversationBlock::Text(text) => {
-                parts.push(text.clone());
-            }
-            ConversationBlock::ToolUse {
-                name,
-                input_summary,
-                ..
-            } => {
-                parts.push(format!("[Tool: {name}] {input_summary}"));
-            }
-            ConversationBlock::ToolResult {
-                content, is_error, ..
-            } => {
-                let prefix = if *is_error { "[Error] " } else { "" };
-                parts.push(format!("{prefix}{content}"));
-            }
-            ConversationBlock::Thinking(text) => {
-                parts.push(format!("[Thinking] {text}"));
-            }
-        }
-    }
-
-    parts.join("\n\n")
-}
-
-/// Case-insensitive occurrence count of `query_lower` in `text`.
-/// Char-based (not byte) so CJK / accented text can't split a hit.
-fn count_query_occurrences(text: &str, query_lower: &str) -> usize {
-    query_char_ranges(text, query_lower).len()
-}
-
-/// Char-index ranges of every `query_lower` occurrence in `text`,
-/// lowercase-folded per char so non-ASCII input matches too.
-fn query_char_ranges(text: &str, query_lower: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    if query_lower.is_empty() {
-        return out;
-    }
-    let hay: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-    // Lowercase folding can expand a char (e.g. 'İ'); map folded positions
-    // back to original char indices so span splitting stays aligned.
-    let mut fold_to_orig = Vec::with_capacity(hay.len());
-    for (i, ch) in text.chars().enumerate() {
-        for _ in ch.to_lowercase() {
-            fold_to_orig.push(i);
-        }
-    }
-    let needle: Vec<char> = query_lower.chars().collect();
-    if needle.is_empty() || hay.len() < needle.len() {
-        return out;
-    }
-    let mut i = 0;
-    while i + needle.len() <= hay.len() {
-        if hay[i..i + needle.len()] == needle[..] {
-            let start = fold_to_orig[i];
-            let end = fold_to_orig[i + needle.len() - 1] + 1;
-            out.push((start, end));
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn first_match_from_day(
-    messages: &[crate::conversation::ConversationMessage],
-    matches: &[(usize, usize)],
-    day: chrono::NaiveDate,
-) -> Option<usize> {
-    matches.iter().position(|&(m, _)| {
-        messages[m]
-            .timestamp_utc
-            .is_some_and(|t| t.with_timezone(&chrono::Local).date_naive() >= day)
-    })
-}
-
-/// Post-edit refresh shared by every pane-search text mutation (typing,
-/// Backspace, paste): consume the selection, recompute matches, restart at
-/// the first one from where the search began (wrapping), and arm the jump.
-/// One path so the sites can't drift.
-pub fn on_pane_search_edit(pane: &mut ConversationPane) {
-    pane.search_select_all = false;
-    update_pane_search_matches(pane);
-    let row = pane
-        .search_saved_scroll
-        .map_or(pane.selected_message, |(_, row)| row);
-    let origin = pane.message_lines.get(row).map_or(0, |&(_, m)| m);
-    pane.search_current = pane
-        .search_matches
-        .iter()
-        .position(|&(m, _)| m >= origin)
-        .unwrap_or(0);
-    pane.pending_search_scroll = !pane.search_matches.is_empty();
-}
-
-/// Recompute `(message_idx, occurrence_idx)` matches over the LOGICAL
-/// message text — collapsed compact messages stay searchable without
-/// forcing the pane to full mode. Callers reset `search_current` on text
-/// change; here we only clamp it into the new bounds.
-pub fn update_pane_search_matches(pane: &mut ConversationPane) {
-    let query_lower = pane.search_input.text.to_lowercase();
-    pane.search_matches.clear();
-    if !query_lower.is_empty() {
-        for (msg_idx, msg) in pane.messages.iter().enumerate() {
-            let n = count_query_occurrences(&msg.search_text(), &query_lower);
-            for k in 0..n {
-                pane.search_matches.push((msg_idx, k));
-            }
-        }
-    }
-    if pane.search_matches.is_empty() {
-        pane.search_current = 0;
-    } else if pane.search_current >= pane.search_matches.len() {
-        pane.search_current = pane.search_matches.len() - 1;
-    }
-}
-
-/// The `expanded`-set key that opens the compact row holding message `m`:
-/// consecutive tool-only messages fold into one row keyed by the run's
-/// FIRST message, so peeking any member must insert the run head.
-fn compact_expand_key(messages: &[crate::ConversationMessage], m: usize) -> usize {
-    if messages.get(m).is_none_or(|msg| !is_tool_only_message(msg)) {
-        return m;
-    }
-    let mut start = m;
-    while start > 0 && is_tool_only_message(&messages[start - 1]) {
-        start -= 1;
-    }
-    start
-}
-
-/// Rendered position of message `m`'s `k`-th query occurrence:
-/// `(line_idx, Some(occ_within_line))`, or `(first_line_of_m, None)` when
-/// the occurrence isn't in the rendered text (collapsed summary /
-/// renderer truncation) so the jump still lands on the message.
-fn resolve_match_line(
-    lines: &[ratatui::text::Line<'_>],
-    message_lines: &[(usize, usize)],
-    total_lines: usize,
-    m: usize,
-    k: usize,
-    query_lower: &str,
-) -> Option<(usize, Option<usize>)> {
-    // Rows fold tool runs, so the row holding `m` is the last row whose
-    // msg_idx <= m; its line span ends where the next row starts.
-    let row = message_lines.iter().rposition(|&(_, idx)| idx <= m)?;
-    let start = message_lines[row].0;
-    let end = message_lines
-        .get(row + 1)
-        .map_or(total_lines, |&(line, _)| line);
-    let mut seen = 0usize;
-    let mut last_hit: Option<(usize, usize)> = None;
-    for (li, line) in lines.iter().enumerate().take(end).skip(start) {
-        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        let n = query_char_ranges(&text, query_lower).len();
-        if n > 0 {
-            last_hit = Some((li, n - 1));
-        }
-        if seen + n > k {
-            return Some((li, Some(k - seen)));
-        }
-        seen += n;
-    }
-    // Occurrence `k` isn't in the rendered text (truncated preview or a
-    // wrap-split hit): clamp the current-match highlight to the message's
-    // last rendered occurrence so navigation never goes visually dark.
-    if last_hit.is_some() {
-        return last_hit.map(|(li, occ)| (li, Some(occ)));
-    }
-    Some((start, None))
-}
-
-/// Split styled spans at the char positions in `ranges` and paint match
-/// backgrounds: every range dim, the `strong`-th range as the current
-/// match. Splitting preserves each span's own fg styling.
-fn apply_bg_ranges(
-    spans: &[Span<'_>],
-    ranges: &[(usize, usize)],
-    strong: Option<usize>,
-) -> Vec<Span<'static>> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    for span in spans {
-        let chars: Vec<char> = span.content.chars().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            let abs = pos + i;
-            match ranges.iter().position(|&(s, e)| abs >= s && abs < e) {
-                Some(ri) => {
-                    let (_, e) = ranges[ri];
-                    let take = (e - abs).min(chars.len() - i);
-                    let seg: String = chars[i..i + take].iter().collect();
-                    let bg = if strong == Some(ri) {
-                        theme::SEARCH_CURRENT
-                    } else {
-                        theme::SEARCH_MATCH
-                    };
-                    out.push(Span::styled(seg, span.style.bg(bg)));
-                    i += take;
-                }
-                None => {
-                    let next = ranges
-                        .iter()
-                        .filter(|&&(s, _)| s > abs)
-                        .map(|&(s, _)| s)
-                        .min()
-                        .unwrap_or(usize::MAX);
-                    let take = next.saturating_sub(abs).min(chars.len() - i);
-                    let seg: String = chars[i..i + take].iter().collect();
-                    out.push(Span::styled(seg, span.style));
-                    i += take;
-                }
-            }
-        }
-        pos += chars.len();
-    }
-    out
-}
-
 /// Columns the loading logo walks across, split between its two sides.
 const LOGO_WALK_SPAN: usize = 8;
 /// Animation cycle by which every logo character has locked in.
@@ -1273,18 +852,29 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     state.layout.project_detail_row_areas.clear();
     state.layout.cursor_row_areas.clear();
     state.layout.hint_areas.clear();
+    state.layout.stack_strip.clear();
 
     let show_warning =
         state.retention_warning.is_some() && !state.retention_warning_dismissed && !state.loading;
     let warning_height = if show_warning { 4 } else { 0 };
 
+    let tabs_height = if state.loading || state.show_conversation {
+        1
+    } else {
+        tab_bar_height(state, area.width)
+    };
     let chunks = Layout::vertical([
         Constraint::Length(1),              // Header
         Constraint::Length(warning_height), // Warning banner
-        Constraint::Length(1),              // Tabs
+        Constraint::Length(tabs_height),    // Tabs [+ chips row]
         Constraint::Min(0),                 // Content
     ])
     .split(area);
+
+    state.layout.popup_body = Rect {
+        height: chunks[3].height.saturating_sub(1),
+        ..chunks[3]
+    };
 
     // Only the header renders during the initial load; the splash owns the
     // rest. The tab bar is suppressed because Daily / Insights are empty
@@ -1644,80 +1234,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         state.layout.project_popup_area_trigger = None;
         state.layout.pin_view_trigger = None;
 
-        let conv_layout = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-        let conv_area = conv_layout[0];
-        let help_area = conv_layout[1];
-
-        if !state.panes.is_empty() {
-            let pane_count = state.panes.len();
-
-            // Dynamic session list width based on available space
-            let session_list_width = if conv_area.width >= 100 {
-                36
-            } else if conv_area.width >= 80 {
-                30
-            } else if conv_area.width >= 68 {
-                26
-            } else {
-                0
-            };
-
-            let show_session_list = !state.session_list_hidden && session_list_width > 0;
-
-            let mut constraints = Vec::new();
-            if show_session_list {
-                constraints.push(Constraint::Length(session_list_width));
-            }
-            let pane_percentage = 100 / pane_count as u16;
-            for _ in 0..pane_count {
-                constraints.push(Constraint::Percentage(pane_percentage));
-            }
-            let layout = Layout::horizontal(constraints).split(conv_area);
-
-            let layout_offset = if show_session_list { 1 } else { 0 };
-
-            if show_session_list {
-                draw_split_session_list(frame, layout[0], state, state.active_pane_index.is_none());
-            } else {
-                state.layout.session_list_area = None;
-            }
-
-            // Store pane areas for click detection
-            state.layout.pane_areas.clear();
-            for i in 0..pane_count {
-                state.layout.pane_areas.push(layout[i + layout_offset]);
-            }
-
-            let sessions: &[SessionInfo] = state
-                .daily_groups
-                .get(state.selected_day)
-                .map_or(&[], |g| g.sessions.as_slice());
-            let selecting = state.selecting;
-            let active_pane_index = state.active_pane_index;
-            for i in 0..state.panes.len() {
-                let is_active = active_pane_index == Some(i);
-                let pane_area = layout[i + layout_offset];
-                let ca = draw_conversation_pane(
-                    frame,
-                    pane_area,
-                    &mut state.panes[i],
-                    is_active,
-                    selecting,
-                    sessions,
-                    &state.original_daily_groups,
-                    &state.pins,
-                    &state.project_labels,
-                    &state.session_titles,
-                    state.animation_frame,
-                );
-                if is_active {
-                    state.layout.conversation_content_area = ca;
-                }
-            }
-        } else {
-            state.layout.pane_areas.clear();
-        }
-
         // Footer adapts to the focused pane's mode: in compact mode Enter expands
         // an accordion row and `c` switches to full; in full mode Enter is a no-op
         // (dropped) and `c` switches back to compact; with no pane focused (list
@@ -1754,7 +1270,115 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
             ("Q", "close-all"),
             ("?", "help"),
         ]);
-        // Least-essential hints sit rightmost: they drop first on a narrow bar.
+        // Least-essential hints sit rightmost: they go to the second line,
+        // then drop, first on a narrow bar.
+        let help_h = tab_help_height(state, area.width, &pairs);
+        let conv_layout =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(help_h)]).split(area);
+        let conv_area = conv_layout[0];
+        let help_area = conv_layout[1];
+
+        if !state.panes.is_empty() {
+            let pane_count = state.panes.len();
+
+            // Dynamic session list width based on available space
+            let session_list_width = if conv_area.width >= 100 {
+                36
+            } else if conv_area.width >= 80 {
+                30
+            } else if conv_area.width >= 68 {
+                26
+            } else {
+                0
+            };
+
+            let show_session_list = !state.session_list_hidden;
+            // `None` = off screen in the stacked layout.
+            let (list_rect, pane_rects): (Option<Rect>, Vec<Option<Rect>>) =
+                if session_list_width == 0 {
+                    stacked_conversation_layout(frame, state, conv_area, show_session_list)
+                } else {
+                    let mut constraints = Vec::new();
+                    if show_session_list {
+                        constraints.push(Constraint::Length(session_list_width));
+                    }
+                    let pane_percentage = 100 / pane_count as u16;
+                    for _ in 0..pane_count {
+                        constraints.push(Constraint::Percentage(pane_percentage));
+                    }
+                    let layout = Layout::horizontal(constraints).split(conv_area);
+                    let offset = usize::from(show_session_list);
+                    (
+                        show_session_list.then(|| layout[0]),
+                        (0..pane_count).map(|i| Some(layout[i + offset])).collect(),
+                    )
+                };
+
+            if let Some(rect) = list_rect {
+                draw_split_session_list(frame, rect, state, state.active_pane_index.is_none());
+            } else {
+                state.layout.session_list_area = None;
+            }
+
+            state.layout.pane_areas = pane_rects
+                .iter()
+                .map(|r| crate::state::PaneHit {
+                    area: r.unwrap_or_default(),
+                    ..Default::default()
+                })
+                .collect();
+
+            let sessions: &[SessionInfo] = state
+                .daily_groups
+                .get(state.selected_day)
+                .map_or(&[], |g| g.sessions.as_slice());
+            let selecting = state.selecting;
+            let active_pane_index = state.active_pane_index;
+            let now = chrono::Utc::now();
+            let live_marks: Vec<_> = state
+                .panes
+                .iter()
+                .map(
+                    |p| match p.file_path.as_deref().map(|fp| state.process_state(fp)) {
+                        Some(crate::state::ProcessState::Running(s, _)) => Some(live_glyph(
+                            s,
+                            true,
+                            live_session_last_activity(state, s, now),
+                            now,
+                        )),
+                        _ => None,
+                    },
+                )
+                .collect();
+            for i in 0..state.panes.len() {
+                let is_active = active_pane_index == Some(i);
+                let Some(pane_area) = pane_rects[i] else {
+                    continue;
+                };
+                let drawn = draw_conversation_pane(
+                    frame,
+                    pane_area,
+                    &mut state.panes[i],
+                    is_active,
+                    selecting,
+                    sessions,
+                    &state.original_daily_groups,
+                    &state.pins,
+                    &state.project_labels,
+                    &state.session_titles,
+                    state.animation_frame,
+                    live_marks[i],
+                );
+                let hit = &mut state.layout.pane_areas[i];
+                (hit.content, hit.info_button) = drawn;
+                if is_active {
+                    state.layout.conversation_content_area = drawn.0;
+                }
+            }
+        } else {
+            state.layout.pane_areas.clear();
+        }
+
         draw_tab_help_bar(frame, state, help_area, &pairs);
 
         if state.show_detail() {
@@ -1871,4357 +1495,6 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
     }
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
-    let soft = theme::WARM;
-    let dim = theme::LABEL;
-
-    let mut spans = vec![
-        Span::styled("  ◈  ", Style::default().fg(theme::PRIMARY)),
-        Span::styled(
-            "C C S I G H T",
-            Style::default().fg(soft).add_modifier(Modifier::BOLD),
-        ),
-    ];
-
-    // Suppress during the initial load — `0 sessions` next to the splash
-    // reads as "no data / load failed". Once loaded, always render it
-    // (including 0): a real `0` means the active filter matched nothing,
-    // which users mistook for a load failure when the span was hidden. The
-    // cache / index spans below stay visible while loading.
-    if !state.loading {
-        let session_count = state.stats.total_sessions_count;
-        spans.push(Span::styled(
-            format!("  ·  {}", crate::text::count_noun(session_count, "session")),
-            Style::default().fg(dim),
-        ));
-    }
-
-    if let Some(ref cache) = state.cache_stats
-        && cache.cached_files > 0
-    {
-        // `files`, not `sessions`: one JSONL can span multiple days,
-        // so the file count is smaller than the session-day count.
-        spans.push(Span::styled(
-            format!(
-                "  ·  cache {}/{} files",
-                cache.cached_files,
-                cache.cached_files + cache.parsed_files
-            ),
-            Style::default().fg(theme::META),
-        ));
-    }
-
-    if state.index_build_task.is_some() {
-        spans.push(Span::styled(
-            "  ·  building search index...",
-            Style::default().fg(theme::PLACEHOLDER),
-        ));
-    }
-
-    // Sits beside the cache count because both answer "is what I'm looking at
-    // complete". A truncated parse drops the newest entries, so the totals and
-    // the last-activity times on screen are understated.
-    let truncated = crate::parser::truncated_file_count();
-    if truncated > 0 {
-        spans.push(Span::styled(
-            format!(
-                "  ·  ⚠ {truncated} file{} truncated (entry cap)",
-                if truncated == 1 { "" } else { "s" }
-            ),
-            Style::default().fg(theme::WARNING),
-        ));
-    }
-
-    let title = Paragraph::new(Line::from(spans));
-    frame.render_widget(title, area);
-}
-
-fn draw_retention_warning(frame: &mut Frame, area: Rect, state: &AppState) {
-    if let Some(ref warning) = state.retention_warning {
-        let line1 = if warning.is_default {
-            "⚠ Log retention period is not set (default: 30 days). Setting a longer period is recommended for ccsight.".to_string()
-        } else {
-            format!(
-                "⚠ Log retention period is set to {} days. A longer period is recommended for ccsight.",
-                warning.days
-            )
-        };
-        let line2 = if warning.is_default {
-            "  → Add { \"cleanupPeriodDays\": 36500 } to ~/.claude/settings.json"
-        } else {
-            "  → Increase cleanupPeriodDays in ~/.claude/settings.json (e.g., 36500)"
-        };
-
-        let content = vec![
-            Line::from(Span::styled(line1, Style::default().fg(theme::WARNING))),
-            Line::from(Span::styled(line2, Style::default().fg(theme::LABEL))),
-            Line::from(vec![
-                Span::styled("  Docs: ", Style::default().fg(theme::LABEL)),
-                Span::styled(
-                    "https://code.claude.com/docs/en/settings",
-                    Style::default().fg(theme::LINK),
-                ),
-                Span::styled("  |  x to dismiss", Style::default().fg(theme::LABEL)),
-            ]),
-        ];
-
-        let banner = Paragraph::new(content).block(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(theme::SEPARATOR)),
-        );
-        frame.render_widget(banner, area);
-    }
-}
-
-fn draw_tabs(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let dim = theme::LABEL;
-
-    // Tab label count = latest day in the current view (= today, or the
-    // latest day inside an active date filter). Counted the way the Daily
-    // tab's own `Sessions (n/N)` header counts, so the two agree on the same
-    // glass; a subagent-inclusive badge read as a different day's figure.
-    let latest_group = state.daily_groups.iter().max_by_key(|g| g.date);
-    let today_sessions = latest_group.map_or(0, |g| g.user_sessions().count());
-    let today_tokens: u64 = latest_group.map_or(0, |g| {
-        g.sessions
-            .iter()
-            .flat_map(|s| s.day_tokens_by_model.values())
-            .map(super::aggregator::stats::TokenStats::work_tokens)
-            .sum()
-    });
-
-    // No count until the first live poll lands — a hardcoded "(0)" that
-    // flips to the real number a moment later reads as a glitch.
-    let live_label = if state.live_last_update.is_some() {
-        format!("Live ({})", state.live_active.len())
-    } else {
-        "Live".to_string()
-    };
-    // Order: Dashboard (landing / overview) → Live (current activity) →
-    // Daily (today drill-down) → Insights (deep analysis).
-    // A past period's latest day is not today: the badge says which day.
-    let day = latest_group
-        .map(|g| g.date)
-        .filter(|d| *d != chrono::Local::now().date_naive())
-        .map_or_else(String::new, |d| format!("{} · ", d.format("%m-%d")));
-    let full_tabs = [
-        (Tab::Dashboard, "1", "Dashboard".to_string()),
-        (Tab::Live, "2", live_label),
-        (Tab::Daily, "3", format!("Daily ({day}{today_sessions})")),
-        (
-            Tab::Insights,
-            "4",
-            format!("Insights ({day}{})", crate::format_number(today_tokens)),
-        ),
-    ];
-    let compact_tabs = [
-        (Tab::Dashboard, "1", "Dashboard".to_string()),
-        (Tab::Live, "2", "Live".to_string()),
-        (Tab::Daily, "3", "Daily".to_string()),
-        (Tab::Insights, "4", "Insights".to_string()),
-    ];
-    // The narrowest bar abbreviates the tabs it is not on; the current one
-    // keeps its name.
-    let tiny_tabs = compact_tabs.clone().map(|(tab, key, label)| {
-        let short = match tab {
-            _ if tab == state.tab => label,
-            Tab::Dashboard => "Dash".to_string(),
-            Tab::Daily => "Day".to_string(),
-            Tab::Insights => "Ins".to_string(),
-            Tab::Live => label,
-        };
-        (tab, key, short)
-    });
-    let width = |s: &str| unicode_width::UnicodeWidthStr::width(s);
-    let tabs_width = |tabs: &[(Tab, &str, String)]| -> usize {
-        1 + tabs
-            .iter()
-            .map(|(tab, key, label)| {
-                if state.tab == *tab {
-                    width(label) + 2
-                } else {
-                    key.len() + width(label) + 2
-                }
-            })
-            .sum::<usize>()
-            + 2 * tabs.len().saturating_sub(1)
-    };
-
-    // The chip keeps the `f:` / `p:` prefix while a filter is on: it replaces
-    // the hint in the same slot, and losing the key exactly when the user
-    // wants to change or clear the filter is the worst moment for it.
-    let filtered = state.period_filter != crate::PeriodFilter::All;
-    // A custom range has no name worth its slot: its short form is its dates.
-    let filter_short = match state.period_filter {
-        crate::PeriodFilter::Custom(start, Some(end)) if start == end => {
-            format!(" f:{} ", start.format("%m-%d"))
-        }
-        crate::PeriodFilter::Custom(start, end) => format!(
-            " f:{}–{} ",
-            start.format("%m-%d"),
-            end.map_or_else(|| "now".to_string(), |e| e.format("%m-%d").to_string())
-        ),
-        _ if filtered => format!(" f:{} ", state.period_filter.label()),
-        _ => " f:Filter ".to_string(),
-    };
-    let range = state.period_filter.date_range_label();
-    let filter_full = if filtered && !range.is_empty() {
-        format!(" f:{} {range} ", state.period_filter.label())
-    } else {
-        filter_short.clone()
-    };
-    let project_name = state
-        .project_filter
-        .as_ref()
-        .map(|p| state.project_label(p));
-    let project_full = project_name
-        .as_ref()
-        .map_or_else(|| " p:Project ".to_string(), |n| format!(" p:{n} "));
-    let project_short = project_name.as_ref().map_or_else(
-        || project_full.clone(),
-        |n| format!(" p:{} ", crate::text::truncate_with_ellipsis(n, 12)),
-    );
-    // A pin whose transcript is gone opens nothing; it is not counted.
-    let pin_count = state
-        .pins
-        .entries()
-        .iter()
-        .filter(|e| e.path.exists())
-        .count();
-    let pin_full = if pin_count > 0 {
-        format!(" *{pin_count} ")
-    } else {
-        String::new()
-    };
-    // A narrow bar sheds in this order, so an active filter always shows:
-    // tab counts, the filter's dates, the pin count, the project's tail.
-    let fits = |tabs: &[(Tab, &str, String)], chips: &[&str]| {
-        tabs_width(tabs) + chips.iter().map(|c| width(c)).sum::<usize>() + 2 <= area.width as usize
-    };
-    let (tabs_data, filter_label, project_label, pin_label) = [
-        (&full_tabs, &filter_full, &project_full, &pin_full),
-        (&compact_tabs, &filter_full, &project_full, &pin_full),
-        (&compact_tabs, &filter_short, &project_full, &pin_full),
-        (&compact_tabs, &filter_short, &project_full, &String::new()),
-        (&compact_tabs, &filter_short, &project_short, &String::new()),
-        (&tiny_tabs, &filter_short, &project_short, &String::new()),
-    ]
-    .into_iter()
-    .find(|(tabs, f, p, pin)| fits(&tabs[..], &[f.as_str(), p.as_str(), pin.as_str()]))
-    .map_or((&tiny_tabs, None, None, None), |(tabs, f, p, pin)| {
-        (tabs, Some(f.clone()), Some(p.clone()), Some(pin.clone()))
-    });
-
-    // Clear and rebuild tab areas
-    state.layout.tab_areas.clear();
-    let mut current_x = area.x + 1; // Start after initial space
-
-    let mut all_spans = vec![Span::styled(" ", Style::default())];
-    for (i, (tab, key, label)) in tabs_data.iter().enumerate() {
-        let is_selected = state.tab == *tab;
-        let tab_width = if is_selected {
-            unicode_width::UnicodeWidthStr::width(label.as_str()) + 2 // " label "
-        } else {
-            key.len() + 1 + unicode_width::UnicodeWidthStr::width(label.as_str()) + 1 // "N:label "
-        };
-
-        // Store clickable area for this tab
-        state
-            .layout
-            .tab_areas
-            .push((*tab, Rect::new(current_x, area.y, tab_width as u16, 1)));
-
-        if is_selected {
-            all_spans.push(Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(theme::TEXT_DARK)
-                    .bg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            all_spans.push(Span::styled(
-                format!("{key}:"),
-                Style::default().fg(theme::FAINT),
-            ));
-            all_spans.push(Span::styled(format!("{label} "), Style::default().fg(dim)));
-        }
-
-        current_x += tab_width as u16;
-
-        // Inter-tab gap: 2 spaces after every tab except the last so all
-        // adjacent tabs share the same rhythm.
-        if i + 1 < tabs_data.len() {
-            all_spans.push(Span::styled("  ", Style::default()));
-            current_x += 2;
-        }
-    }
-
-    if let (Some(filter_label), Some(project_label), Some(pin_label)) =
-        (filter_label, project_label, pin_label)
-    {
-        let filter_width = width(&filter_label) as u16;
-        let project_width = width(&project_label) as u16;
-        let pin_width = width(&pin_label) as u16;
-        let right_x = area.x + area.width - (filter_width + project_width + pin_width + 1);
-        let gap = right_x.saturating_sub(current_x) as usize;
-        state.layout.filter_popup_area_trigger = Some(Rect::new(right_x, area.y, filter_width, 1));
-        let active = Style::default()
-            .fg(theme::TEXT_DARK)
-            .bg(theme::PRIMARY)
-            .add_modifier(Modifier::BOLD);
-        let idle = Style::default().fg(theme::LABEL);
-        all_spans.push(Span::raw(" ".repeat(gap)));
-        all_spans.push(Span::styled(
-            filter_label,
-            if filtered { active } else { idle },
-        ));
-        state.layout.project_popup_area_trigger =
-            Some(Rect::new(right_x + filter_width, area.y, project_width, 1));
-        all_spans.push(Span::styled(
-            project_label,
-            if state.project_filter.is_some() {
-                active
-            } else {
-                idle
-            },
-        ));
-        if pin_width > 0 {
-            state.layout.pin_view_trigger = Some(Rect::new(
-                right_x + filter_width + project_width,
-                area.y,
-                pin_width,
-                1,
-            ));
-            all_spans.push(Span::styled(pin_label, Style::default().fg(theme::WARNING)));
-        } else {
-            state.layout.pin_view_trigger = None;
-        }
-    } else {
-        state.layout.filter_popup_area_trigger = None;
-        state.layout.project_popup_area_trigger = None;
-        state.layout.pin_view_trigger = None;
-    }
-
-    let tab_line = Paragraph::new(Line::from(all_spans));
-    frame.render_widget(tab_line, area);
-}
-
-/// Render the Live tab — active sessions on top, recently-paused below.
-/// `live_view_snapshot_offset > 0` delegates to `draw_live_past` (single
-/// "Alive at <date>" list from frozen snapshot).
-fn draw_live(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use chrono::Utc;
-
-    if state.live_view_snapshot_offset > 0 {
-        draw_live_past(frame, area, state);
-        return;
-    }
-
-    let chunks = ratatui::layout::Layout::vertical([
-        ratatui::layout::Constraint::Min(0),
-        ratatui::layout::Constraint::Length(1),
-    ])
-    .split(area);
-
-    let active_visible: Vec<&crate::infrastructure::live_sessions::LiveSession> =
-        state.live_active.iter().collect();
-    let paused_visible: Vec<&crate::infrastructure::live_sessions::LiveSession> =
-        state.live_paused.iter().collect();
-    let active_count = active_visible.len();
-    let paused_count = paused_visible.len();
-
-    let now = Utc::now();
-    // Assemble the per-row map from the memoized cumulative cache (rebuilt only
-    // on data load) — no per-frame re-fold / pricing lookups.
-    let meta_map = crate::aggregator::meta_by_path(&state.original_daily_groups);
-    // Summary on line 2 sits behind a 5-col indent (rank + marker) plus a
-    // small right margin for border legibility.
-    let inner_width = chunks[0].width.saturating_sub(2) as usize;
-    let max_summary_chars = inner_width.saturating_sub(7).max(20);
-    let row_height = 3usize;
-
-    // Active now and Recently paused render as two separate framed panels.
-    // Both bodies share the `line 0 = info header, rows at 1 + r*3` shape so
-    // the scroll and mouse hit-test math is identical. `live_selected` flows
-    // continuously across the boundary: active panel while `< active_count`,
-    // paused panel otherwise — j/k crosses frames without a jump.
-
-    // ---- Active panel body ----
-    // Status breakdown mirrors `render_live_row` glyph precedence
-    // (busy → today → older) so the header counts and row glyphs agree.
-    let mut busy_n = 0usize;
-    let mut today_n = 0usize;
-    let mut older_n = 0usize;
-    for s in &active_visible {
-        if s.status.as_deref() == Some("busy") {
-            busy_n += 1;
-        } else {
-            let last = live_session_last_activity(state, s, now);
-            if crate::infrastructure::live_sessions::is_today(last, now) {
-                today_n += 1;
-            } else {
-                older_n += 1;
-            }
-        }
-    }
-    let mut active_lines: Vec<Line> = Vec::new();
-    if active_count == 0 {
-        let placeholder = if state.live_sessions_task.is_some() {
-            "  Loading…".to_string()
-        } else {
-            "  No active sessions".to_string()
-        };
-        active_lines.push(Line::from(Span::styled(
-            placeholder,
-            Style::default().fg(theme::PLACEHOLDER),
-        )));
-    } else {
-        active_lines.push(Line::from(Span::styled(
-            format!("  🟢 {busy_n} busy · ◉ {today_n} today · ○ {older_n} older"),
-            Style::default().fg(theme::META),
-        )));
-        for (display_rank, s) in active_visible.iter().enumerate() {
-            let selected = display_rank == state.live_selected;
-            active_lines.extend(render_live_row(
-                s,
-                now,
-                state,
-                true,
-                selected,
-                max_summary_chars,
-                inner_width,
-                display_rank,
-                &meta_map,
-                None,
-            ));
-        }
-    }
-
-    // ---- Paused panel body ----
-    // `⟳` count comes from snapshot matches (sessions alive in a past
-    // snapshot but not alive now). Split yesterday vs older so the user can
-    // tell at a glance whether the pause is a fresh continuation point or
-    // older context.
-    let today = now.with_timezone(&chrono::Local).date_naive();
-    let yesterday = today - chrono::Duration::days(1);
-    let mut restorable_yesterday = 0usize;
-    let mut restorable_older = 0usize;
-    for s in &paused_visible {
-        if !s.was_recently_live {
-            continue;
-        }
-        let last = s.jsonl_mtime.or(s.updated_at);
-        let bucket_date = last.map(|t| t.with_timezone(&chrono::Local).date_naive());
-        match bucket_date {
-            Some(d) if d >= yesterday => restorable_yesterday += 1,
-            _ => restorable_older += 1,
-        }
-    }
-    let restorable_count = restorable_yesterday + restorable_older;
-    let mut paused_lines: Vec<Line> = Vec::new();
-    if paused_count == 0 {
-        paused_lines.push(Line::from(Span::styled(
-            "  No paused sessions",
-            Style::default().fg(theme::PLACEHOLDER),
-        )));
-    } else {
-        let mut info_spans = Vec::new();
-        if restorable_count > 0 {
-            info_spans.push(Span::styled(
-                format!(
-                    "  ⟳ {restorable_count} restorable (yesterday:{restorable_yesterday} \
-                     older:{restorable_older})  "
-                ),
-                Style::default().fg(theme::ACCENT),
-            ));
-        }
-        info_spans.push(Span::styled(
-            "last 24h + prior-run snapshot",
-            Style::default().fg(theme::LABEL),
-        ));
-        paused_lines.push(Line::from(info_spans));
-        for (display_rank, s) in paused_visible.iter().enumerate() {
-            let selected = active_count + display_rank == state.live_selected;
-            paused_lines.extend(render_live_row(
-                s,
-                now,
-                state,
-                false,
-                selected,
-                max_summary_chars,
-                inner_width,
-                display_rank,
-                &meta_map,
-                None,
-            ));
-        }
-    }
-
-    // ---- Split the body into two stacked frames (pane-mode aware) ----
-    // Full-screen modes give one list the whole body; the other frame gets a
-    // zero-height rect (rendered as a no-op, layout area cleared below). Split:
-    // active is content-sized capped at 3/5 so paused stays on screen; with no
-    // paused it shrinks to its placeholder and active claims the rest.
-    let full = chunks[0];
-    let hidden = ratatui::layout::Rect {
-        x: full.x,
-        y: full.y,
-        width: full.width,
-        height: 0,
-    };
-    let (active_area, paused_area) = match state.live_pane_mode {
-        LivePaneMode::ActiveOnly => (full, hidden),
-        LivePaneMode::PausedOnly => (hidden, full),
-        LivePaneMode::Split => {
-            let frames = if paused_count == 0 {
-                let paused_h = (paused_lines.len() as u16 + 2).min(full.height);
-                ratatui::layout::Layout::vertical([
-                    ratatui::layout::Constraint::Min(0),
-                    ratatui::layout::Constraint::Length(paused_h),
-                ])
-                .split(full)
-            } else {
-                let active_needed = (active_lines.len() + 2).max(3) as u16;
-                let cap = ((full.height as usize * 3 / 5).max(4) as u16).max(3);
-                let active_h = active_needed.min(cap).min(full.height);
-                ratatui::layout::Layout::vertical([
-                    ratatui::layout::Constraint::Length(active_h),
-                    ratatui::layout::Constraint::Min(0),
-                ])
-                .split(full)
-            };
-            (frames[0], frames[1])
-        }
-    };
-
-    // `inner_h` is the true viewport — used for the scroll clamp + scrollbar
-    // so the last row stays reachable. `snap_h` floors it to one full row for
-    // the cursor-follow comparison only, which would otherwise misbehave on a
-    // frame too short to hold a 3-line row. Flooring the clamp to `inner_h`
-    // instead would understate max-scroll and strand the bottom row.
-    let active_inner_h = (active_area.height as usize).saturating_sub(2);
-    let active_view_h = active_inner_h.max(1);
-    let active_snap_h = active_inner_h.max(row_height);
-
-    // ---- Active frame scroll (cursor-following only while selection here) ----
-    if state.live_selected < active_count {
-        let first = 1 + state.live_selected * row_height;
-        state.live_scroll = follow_row(
-            state.live_scroll,
-            first,
-            row_height,
-            active_snap_h,
-            state.live_selected == 0,
-        );
-    }
-    let active_total = active_lines.len();
-    state.live_scroll = state
-        .live_scroll
-        .min(active_total.saturating_sub(active_view_h));
-
-    // ---- Paused frame scroll ----
-    let paused_inner_h = (paused_area.height as usize).saturating_sub(2);
-    let paused_view_h = paused_inner_h.max(1);
-    let paused_snap_h = paused_inner_h.max(row_height);
-    if state.live_selected >= active_count {
-        let pidx = state.live_selected - active_count;
-        let first = 1 + pidx * row_height;
-        state.live_paused_scroll = follow_row(
-            state.live_paused_scroll,
-            first,
-            row_height,
-            paused_snap_h,
-            pidx == 0,
-        );
-    }
-    let paused_total = paused_lines.len();
-    state.live_paused_scroll = state
-        .live_paused_scroll
-        .min(paused_total.saturating_sub(paused_view_h));
-
-    // ---- Render active frame ----
-    // Advertise `←/→` time-travel in the active title so it's discoverable
-    // without reading the footer. Shown only when a snapshot exists; the
-    // flag is refreshed per-poll (not re-scanned each render frame).
-    let has_history = state.live_has_snapshot_history;
-    let active_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::BORDER));
-    let active_block = if has_history {
-        active_block.title(Line::from(vec![
-            Span::styled(
-                format!(" Active now ({active_count}) "),
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled(" ← earlier snapshots ", Style::default().fg(theme::LABEL)),
-        ]))
-    } else {
-        active_block.title(Span::styled(
-            format!(" Active now ({active_count}) "),
-            Style::default().fg(theme::PRIMARY),
-        ))
-    };
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(active_lines)
-            .scroll((state.live_scroll as u16, 0))
-            .block(active_block),
-        active_area,
-    );
-    draw_scrollbar(
-        frame,
-        active_area,
-        state.live_scroll,
-        active_total,
-        active_view_h,
-    );
-
-    // ---- Render paused frame ----
-    let paused_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::BORDER))
-        .title(Span::styled(
-            format!(" Recently paused ({paused_count}) "),
-            Style::default().fg(theme::PRIMARY),
-        ));
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(paused_lines)
-            .scroll((state.live_paused_scroll as u16, 0))
-            .block(paused_block),
-        paused_area,
-    );
-    draw_scrollbar(
-        frame,
-        paused_area,
-        state.live_paused_scroll,
-        paused_total,
-        paused_view_h,
-    );
-
-    // Stash each frame's inner rect + scroll so mouse clicks resolve to a
-    // session index. Active = rows 0..active_count; paused = global index
-    // active_count + row.
-    let active_inner = active_area.inner(ratatui::layout::Margin::new(1, 1));
-    let paused_inner = paused_area.inner(ratatui::layout::Margin::new(1, 1));
-    // Only the visible pane(s) accept mouse hits — a hidden (zero-height) frame
-    // must not resolve clicks to a row it isn't showing.
-    state.layout.live_list_area =
-        (active_area.height > 0).then_some((active_inner, state.live_scroll, active_count));
-    state.layout.live_paused_list_area =
-        (paused_area.height > 0).then_some((paused_inner, state.live_paused_scroll));
-
-    // Vocab matches Daily's session-list footer (:session for ↑↓, :info for
-    // Enter) so the same keys read the same way across tabs.
-    draw_tab_help_bar(
-        frame,
-        state,
-        chunks[1],
-        &[
-            ("?", "help"),
-            ("q", "quit"),
-            ("↑↓", "session"),
-            ("Enter", "info"),
-            ("s", "summary"),
-            ("Space", "pin"),
-            ("y", "copy-resume"),
-            ("t", "title"),
-            ("←→", "snapshot"),
-            ("v", "layout"),
-            ("/", "search"),
-            ("m", "pins"),
-        ],
-    );
-}
-
-/// Past view: a single section listing the frozen alive set from one
-/// snapshot file under `~/.ccsight/live_snapshots/`. Rendering convention
-/// mirrors `draw_live` (3-line rows, same column layout) so the user feels
-/// the same screen, just time-shifted. No Recently paused section — a
-/// snapshot only captures "alive at that poll", not the paused tail.
-fn draw_live_past(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use chrono::Utc;
-
-    let chunks = ratatui::layout::Layout::vertical([
-        ratatui::layout::Constraint::Min(0),
-        ratatui::layout::Constraint::Length(1),
-    ])
-    .split(area);
-
-    let inner_width = chunks[0].width.saturating_sub(2) as usize;
-    let max_summary_chars = inner_width.saturating_sub(7).max(20);
-    let now = Utc::now();
-    let offset = state.live_view_snapshot_offset;
-    let total = state.live_past_snapshot_total.max(offset);
-    let meta_map = crate::aggregator::meta_by_path(&state.original_daily_groups);
-    let past_visible: Vec<&crate::infrastructure::live_sessions::LiveSession> =
-        state.live_past_sessions.iter().collect();
-    // Diff vs the current alive set (live_active is preserved across time-travel)
-    // so each frozen row shows whether it's still live now and the header
-    // summarizes the delta. Matched by session_id.
-    let now_active: std::collections::HashSet<&str> = state
-        .live_active
-        .iter()
-        .map(|s| s.session_id.as_str())
-        .collect();
-    let past_ids: std::collections::HashSet<&str> =
-        past_visible.iter().map(|s| s.session_id.as_str()).collect();
-    let still_live_n = past_visible
-        .iter()
-        .filter(|s| now_active.contains(s.session_id.as_str()))
-        .count();
-    let ended_n = past_visible.len() - still_live_n;
-    let new_since_n = now_active
-        .iter()
-        .filter(|id| !past_ids.contains(*id))
-        .count();
-    // Header derives its date / wall-clock label from the snapshot's
-    // captured_at, not from offset×24h: snapshots within the same day
-    // share a date but different times, and only the file knows which.
-    let (snap_local_dt, snap_date) = state.live_past_snapshot_meta.map_or_else(
-        || {
-            // Fallback when meta is missing: derive the date from offset
-            // and pin time at midnight so the header still renders. The
-            // empty sessions vec triggers the "No snapshot" placeholder
-            // below, so the 00:00 fallback is never the headline.
-            let d = chrono::Local::now().date_naive() - chrono::Duration::days(offset as i64);
-            (
-                d.and_hms_opt(0, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(chrono::Local)
-                    .unwrap(),
-                d,
-            )
-        },
-        |(t, d)| (t.with_timezone(&chrono::Local), d),
-    );
-    let mut lines: Vec<Line> = Vec::new();
-    // Position `(offset/total)` lives in the block title next to the
-    // `← older / → newer` nav hints; here show only the alive count to
-    // avoid rendering the same N/M twice in one view.
-    let title = format!(
-        "  Alive at {} {} ({})  ",
-        snap_date.format("%Y-%m-%d (%a)"),
-        snap_local_dt.format("%H:%M"),
-        past_visible.len()
-    );
-    let age = now - snap_local_dt.with_timezone(&Utc);
-    let age_label = if age.num_minutes() < 60 {
-        format!("{}m ago", age.num_minutes().max(0))
-    } else if age.num_hours() < 24 {
-        format!("{}h ago", age.num_hours())
-    } else {
-        format!("{}d ago", age.num_days())
-    };
-    let mut header_spans = vec![
-        Span::styled(
-            title,
-            Style::default()
-                .fg(theme::PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{age_label} · ages as of then · "),
-            Style::default().fg(theme::TIME),
-        ),
-    ];
-    if past_visible.is_empty() {
-        header_spans.push(Span::styled(
-            "frozen snapshot",
-            Style::default().fg(theme::LABEL),
-        ));
-    } else {
-        // Diff vs the current alive set: ● still-live, · ended, + new since.
-        header_spans.push(Span::styled("vs now: ", Style::default().fg(theme::LABEL)));
-        header_spans.push(Span::styled(
-            format!("● {still_live_n} live"),
-            Style::default().fg(theme::SUCCESS),
-        ));
-        // Two spaces, not ` · `: the ended count opens with its own `·` glyph.
-        header_spans.push(Span::raw("  "));
-        header_spans.push(Span::styled(
-            format!("· {ended_n} ended"),
-            Style::default().fg(theme::SUBDUED),
-        ));
-        header_spans.push(Span::styled(" · ", Style::default().fg(theme::LABEL)));
-        header_spans.push(Span::styled(
-            format!("{new_since_n} new"),
-            Style::default().fg(theme::ACCENT),
-        ));
-    }
-    lines.push(Line::from(header_spans));
-    if past_visible.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No snapshot for this date (ccsight didn't run, or all sessions outside retention)",
-            Style::default().fg(theme::PLACEHOLDER),
-        )));
-    }
-    for (display_rank, s) in past_visible.iter().enumerate() {
-        let selected = display_rank == state.live_selected;
-        let still_live = now_active.contains(s.session_id.as_str());
-        lines.extend(render_live_row(
-            s,
-            now,
-            state,
-            true,
-            selected,
-            max_summary_chars,
-            inner_width,
-            display_rank,
-            &meta_map,
-            Some(still_live),
-        ));
-    }
-
-    // Auto-scroll: single section, 3 lines per row, header on line 0.
-    let row_height = 3usize;
-    let selected_first_line = 1 + state.live_selected * row_height;
-    let visible_h = (chunks[0].height as usize)
-        .saturating_sub(2)
-        .max(row_height);
-    state.live_scroll = follow_row(
-        state.live_scroll,
-        selected_first_line,
-        row_height,
-        visible_h,
-        state.live_selected == 0,
-    );
-
-    let total_lines = lines.len();
-    // Clamp to content like `draw_live`: stepping to a snapshot with fewer
-    // (or zero) sessions leaves `live_selected` stale, so the cursor-follow
-    // above can overshoot and render blank rows without this floor.
-    state.live_scroll = state.live_scroll.min(total_lines.saturating_sub(visible_h));
-    let title_str = format!(
-        " Live · {} {} ({offset}/{total}) ",
-        snap_date.format("%Y-%m-%d"),
-        snap_local_dt.format("%H:%M")
-    );
-    // Direction hints: `→ newer` always (can step back toward the live view);
-    // `← older` only when an older snapshot exists past this one. `t` jumps
-    // back to the live `now` view, not "today" — today snapshots also exist.
-    let mut title_spans = vec![Span::styled(title_str, Style::default().fg(theme::ACCENT))];
-    if offset < total {
-        title_spans.push(Span::styled(" ← older ", Style::default().fg(theme::LABEL)));
-    }
-    title_spans.push(Span::styled(
-        "→ newer · T now ",
-        Style::default().fg(theme::LABEL),
-    ));
-    let body = ratatui::widgets::Paragraph::new(lines)
-        .scroll((state.live_scroll as u16, 0))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::BORDER))
-                .title(Line::from(title_spans)),
-        );
-    frame.render_widget(body, chunks[0]);
-    draw_scrollbar(frame, chunks[0], state.live_scroll, total_lines, visible_h);
-
-    let inner_rect = ratatui::layout::Rect {
-        x: chunks[0].x + 1,
-        y: chunks[0].y + 1,
-        width: chunks[0].width.saturating_sub(2),
-        height: chunks[0].height.saturating_sub(2),
-    };
-    // Past view = single section, so active_count == past_visible.len()
-    // (every row participates in the same group). No paused frame here.
-    state.layout.live_list_area = Some((inner_rect, state.live_scroll, past_visible.len()));
-    state.layout.live_paused_list_area = None;
-
-    draw_tab_help_bar(
-        frame,
-        state,
-        chunks[1],
-        &[
-            ("?", "help"),
-            ("q", "quit"),
-            ("↑↓", "session"),
-            ("Enter", "info"),
-            ("s", "summary"),
-            ("Space", "pin"),
-            ("y", "copy-resume"),
-            ("t", "title"),
-            ("←→", "snapshot"),
-            ("T", "now"),
-            ("/", "search"),
-            ("m", "pins"),
-        ],
-    );
-}
-
-/// What resuming the row would find in the prompt cache: `●` warm with
-/// minutes left, `↻` cold with the API-rate cost of rewriting it.
-fn live_cache_span(
-    cache: Option<&(
-        Option<std::time::SystemTime>,
-        crate::session_state::CacheTail,
-    )>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<Span<'static>> {
-    use crate::session_state::{CacheState, cache_state};
-    let (text, color) = match cache_state(&cache?.1, now) {
-        CacheState::Unknown => ("?".to_string(), theme::FAINT),
-        CacheState::Warm { secs_left } => (format!("●{}m", (secs_left + 59) / 60), theme::SUCCESS),
-        // A decimal only below ten dollars, where it still changes the reading.
-        CacheState::Cold {
-            rebuild_usd: Some(usd),
-        } => (
-            if usd < 10.0 {
-                format!("↻${usd:.1}")
-            } else {
-                format!("↻${usd:.0}")
-            },
-            if usd >= 1.0 {
-                theme::WARNING
-            } else {
-                theme::META
-            },
-        ),
-        CacheState::Cold { rebuild_usd: None } => ("↻$?".to_string(), theme::META),
-    };
-    Some(Span::styled(format!(" {text}"), Style::default().fg(color)))
-}
-
-/// Compact "start → last" range string for a Live row. Today-only ranges
-/// drop the date prefix to stay narrow; cross-day ranges keep both dates so
-/// the boundary isn't hidden behind a time-only display.
-fn format_session_range(
-    start: chrono::DateTime<chrono::Utc>,
-    last: chrono::DateTime<chrono::Utc>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
-    let start_local = start.with_timezone(&chrono::Local);
-    let last_local = last.with_timezone(&chrono::Local);
-    let today = now.with_timezone(&chrono::Local).date_naive();
-    let s_date = start_local.date_naive();
-    let l_date = last_local.date_naive();
-    if s_date == l_date {
-        if s_date == today {
-            format!(
-                "[{}–{}]",
-                start_local.format("%H:%M"),
-                last_local.format("%H:%M")
-            )
-        } else {
-            format!(
-                "[{} {}–{}]",
-                s_date.format("%m-%d"),
-                start_local.format("%H:%M"),
-                last_local.format("%H:%M")
-            )
-        }
-    } else {
-        format!(
-            "[{} {}–{} {}]",
-            s_date.format("%m-%d"),
-            start_local.format("%H:%M"),
-            l_date.format("%m-%d"),
-            last_local.format("%H:%M")
-        )
-    }
-}
-
-/// Resolve a live session's "last activity" timestamp. Prefers the JSONL's
-/// last conversation entry (via daily_groups lookup) over filesystem mtime
-/// or the pid file's heartbeat, both of which can run ahead when claude
-/// rewrites metadata (`ai-title`) or the user resumes without sending a
-/// message.
-pub(crate) fn live_session_last_activity(
-    state: &AppState,
-    s: &crate::infrastructure::live_sessions::LiveSession,
-    now: chrono::DateTime<chrono::Utc>,
-) -> chrono::DateTime<chrono::Utc> {
-    let meta_last = s.jsonl_path.as_ref().and_then(|target| {
-        state
-            .original_daily_groups
-            .iter()
-            .find_map(|g| g.sessions.iter().find(|sess| &sess.file_path == target))
-            .map(|sess| sess.day_last_timestamp)
-    });
-    meta_last
-        .or(s.updated_at)
-        .or(s.jsonl_mtime)
-        .or(s.started_at)
-        .unwrap_or(now)
-}
-
-/// Re-order `live_active` by the tier its glyph shows (busy, today, older),
-/// then by that same last activity: discovery orders by the transcript's
-/// mtime, which a subagent or an attachment touches without a turn.
-pub(crate) fn sort_active_by_recency(state: &mut AppState) {
-    let now = chrono::Utc::now();
-    let mut active = std::mem::take(&mut state.live_active);
-    // One transcript lookup per row, not per comparison.
-    active.sort_by_cached_key(|s| {
-        let last = live_session_last_activity(state, s, now);
-        let tier: u8 = if s.status.as_deref() == Some("busy") {
-            0
-        } else if crate::infrastructure::live_sessions::is_today(last, now) {
-            1
-        } else {
-            2
-        };
-        (tier, std::cmp::Reverse(last), s.session_id.clone())
-    });
-    state.live_active = active;
-}
-
-/// Re-order `live_paused` by real recency. The discovery sort key
-/// (`jsonl_mtime`) clusters when paused JSONLs are bulk-touched, so it doesn't
-/// track last use; this sorts by the same `live_session_last_activity` the age
-/// column shows. Restorable (`⟳`) rows stay pinned on top, then last-activity
-/// desc, then session_id (render-stable, lint #30).
-pub(crate) fn sort_paused_by_recency(state: &mut AppState) {
-    let now = chrono::Utc::now();
-    let mut paused = std::mem::take(&mut state.live_paused);
-    paused.sort_by(|a, b| {
-        u8::from(!a.was_recently_live)
-            .cmp(&u8::from(!b.was_recently_live))
-            .then_with(|| {
-                live_session_last_activity(state, b, now)
-                    .cmp(&live_session_last_activity(state, a, now))
-            })
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    state.live_paused = paused;
-}
-
-/// Compact age string for live-session list rows (4-6 chars wide). Used in
-/// both the Live tab and the conv-view session list so the same session
-/// reads the same length in both surfaces.
-fn short_age(
-    state: &AppState,
-    s: &crate::infrastructure::live_sessions::LiveSession,
-    now: chrono::DateTime<chrono::Utc>,
-) -> String {
-    let last = live_session_last_activity(state, s, now);
-    let secs = (now - last).num_seconds().max(0);
-    // Match `render_live_row`: sub-minute resolution would lie about
-    // freshness because the underlying poll only fires every few seconds.
-    if secs < 60 {
-        "now".to_string()
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86400 {
-        format!("{}h", secs / 3600)
-    } else {
-        format!("{}d", secs / 86400)
-    }
-}
-
-/// Build the two-line Live row. Line 1 carries status / age / project
-/// (with branch) / tokens / model / short id — mirroring Daily's per-row
-/// metadata line. Line 2 is the indented summary so long titles get full
-/// width.
-fn render_live_row<'a>(
-    s: &crate::infrastructure::live_sessions::LiveSession,
-    now: chrono::DateTime<chrono::Utc>,
-    state: &AppState,
-    is_active_section: bool,
-    is_selected: bool,
-    max_summary_chars: usize,
-    row_inner_width: usize,
-    row_idx: usize,
-    // Representative newest-day meta per path — the caller built it once (refs
-    // only, no clone); the lifetime cumulative comes from the memoized
-    // `state.live_cumulative` cache. Together this row does two O(1) lookups
-    // instead of the map re-walking / cloning every session per draw.
-    meta_map: &std::collections::HashMap<&std::path::Path, &crate::aggregator::SessionInfo>,
-    // Past view only: `Some(true)` = this frozen session is still in the current
-    // alive set, `Some(false)` = it ended since the snapshot. `None` = today view
-    // (no diff). Drives the leading glyph and dims ended rows.
-    past_diff: Option<bool>,
-) -> [Line<'a>; 3] {
-    let path = s.jsonl_path.as_deref();
-    let session_meta = path.and_then(|p| meta_map.get(p)).copied();
-    let cumulative = path.and_then(|p| state.live_cumulative.get(p));
-    let last = live_session_last_activity(state, s, now);
-    // A frozen row's age is measured back from its snapshot: against the wall
-    // clock every row of an old snapshot reads as the same stale span.
-    let snapshot_at = past_diff.and_then(|_| state.live_past_snapshot_meta.map(|(t, _)| t));
-    let age_ref = snapshot_at.unwrap_or(now);
-    let secs = (age_ref - last).num_seconds().max(0);
-
-    // Active section: three tiers — busy / today / older. `is_today` is the
-    // single source of truth shared with the sort logic in `discover_live`.
-    // Paused section: `⟳` flags rows that were alive when ccsight last saw
-    // them (snapshot match), helping post-restart users find the windows
-    // they had open before the reboot.
-    let (glyph, glyph_color) = if let Some(still_live) = past_diff {
-        // Past view: the glyph encodes the diff vs the current alive set, not
-        // staleness — `●` still live now, `·` ended since this snapshot.
-        if still_live {
-            ("● ", theme::SUCCESS)
-        } else {
-            ("· ", theme::SUBDUED)
-        }
-    } else {
-        live_glyph(s, is_active_section, last, now)
-    };
-    // Polling cadence is coarser than 1s; collapse sub-minute to fixed. The
-    // age is "time since the last conversation entry" — the transcript's
-    // newest, so a session that kept going past its snapshot has no
-    // as-of-then age to show.
-    let age = if snapshot_at.is_some_and(|t| last > t) {
-        "continued".to_string()
-    } else {
-        relative_age(secs)
-    };
-
-    let cwd_str = s.cwd.to_string_lossy().to_string();
-    let project_label = state.project_label(&cwd_str);
-
-    let title_from_meta =
-        session_meta.and_then(|m| resolved_title(&state.session_titles, m).map(String::from));
-    // first_user_message is the universal fallback — virtually every
-    // session has at least one user prompt, so line 2 reads as "this is
-    // what was asked" instead of an opaque "—".
-    let first_msg = session_meta.and_then(|m| m.first_user_message.clone());
-    // A live session whose JSONL hasn't been written yet (just-spawned,
-    // pre-first-turn) has no meta at all. Say so explicitly instead of
-    // rendering a bare "—" that reads as a broken/ghost row.
-    let no_activity_yet = session_meta.is_none() && s.jsonl_mtime.is_none();
-    let title = title_from_meta
-        .or_else(|| {
-            // Reject `name` values that are just a prefix of the session_id
-            // (Claude Code's default placeholder for fresh sessions) — these
-            // look like garbage hex strings, not titles.
-            s.name.clone().filter(|n| {
-                !n.is_empty() && n != &s.session_id && !s.session_id.starts_with(n.as_str())
-            })
-        })
-        .or(first_msg)
-        .unwrap_or_else(|| {
-            if no_activity_yet {
-                "(no activity yet)".to_string()
-            } else {
-                "—".to_string()
-            }
-        });
-
-    let branch_short = session_meta.and_then(|m| {
-        m.git_branch.as_ref().map(|b| {
-            let name = b.split('/').next_back().unwrap_or(b);
-            crate::text::truncate_with_ellipsis(name, 12)
-        })
-    });
-
-    // Live rows are session-centric: cost/tokens are the lifetime total over
-    // unfiltered groups, subagents included as on the Daily row. The column
-    // renders even at 0 so the model column aligns.
-    let tokens_total: u64 = cumulative.map_or(0, |c| {
-        c.input_tokens + c.output_tokens + c.subagents.work_tokens
-    });
-    let tokens_str = crate::format_number(tokens_total);
-
-    let (session_cost, session_unpriced) =
-        cumulative.map_or((0.0, false), SessionCumulative::cost_with_subagents);
-    let cost_str = format_cost_marked(session_cost, session_unpriced, 0);
-
-    let model_field = session_meta.and_then(|m| m.model.as_ref());
-    let model_short = model_field.map(|m| crate::aggregator::normalize_model_name(m));
-    let model_clr = model_field.map_or(theme::LABEL, |m| model_color(m));
-
-    // Pin + continued/new glyph pair, identical to Daily's pattern.
-    let is_pinned = s
-        .jsonl_path
-        .as_ref()
-        .is_some_and(|p| state.pins.is_pinned(p));
-    let is_continued = session_meta.is_some_and(|m| m.is_continued);
-
-    let marker = if is_selected { "▶ " } else { "  " };
-    let marker_style = if is_selected {
-        Style::default()
-            .fg(theme::PRIMARY)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-
-    // Leading rank column — 1-based within each section so paused rows
-    // restart from 1 instead of continuing the active count. The selection
-    // cursor (`state.live_selected`) still uses a flat global index for
-    // j/k navigation; this column is for visual reference only.
-    let rank_str = format!("{:>2} ", row_idx + 1);
-    let rank_style = if is_selected {
-        Style::default()
-            .fg(theme::PRIMARY)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme::FAINT)
-    };
-    let mut line1_spans = vec![
-        Span::styled(rank_str, rank_style),
-        Span::styled(marker, marker_style),
-    ];
-    line1_spans.extend(pin_marks(
-        is_pinned,
-        is_continued,
-        Style::default().fg(theme::WARNING),
-        continued_color(is_continued),
-    ));
-    line1_spans.push(Span::styled(glyph, Style::default().fg(glyph_color)));
-    line1_spans.push(Span::styled(
-        format!(" {age:>9}  "),
-        Style::default().fg(theme::TIME),
-    ));
-    // "Started → last" range. Prefer the JSONL's first entry; for a
-    // just-spawned session with no JSONL yet, fall back to pid.json's
-    // `started_at` so the row still shows when the session began rather
-    // than omitting the column entirely. Paused snapshot rows have
-    // neither — they skip the range.
-    let range_start = session_meta
-        .map(|m| m.session_first_timestamp)
-        .or(s.started_at);
-    // A frozen row's range ends where the snapshot saw it, not at the
-    // transcript's newest entry. Placed below, once the row's width is known.
-    let range_span = range_start.map(|start| {
-        let range_end = snapshot_at.map_or(last, |t| last.min(t));
-        let range = format_session_range(start, range_end, age_ref);
-        Span::styled(format!("{range}  "), Style::default().fg(theme::TIME))
-    });
-    let range_at = line1_spans.len();
-    line1_spans.push(Span::styled(
-        project_label.clone(),
-        Style::default().fg(theme::WARM),
-    ));
-    if let Some(b) = branch_short {
-        line1_spans.push(Span::styled(
-            format!("#{b}"),
-            Style::default().fg(theme::BRANCH),
-        ));
-    }
-    // `Σ`: a Live row totals every day of the session, unlike a Daily row.
-    line1_spans.push(Span::styled(
-        format!("  Σ{tokens_str}"),
-        Style::default().fg(theme::PRIMARY),
-    ));
-    line1_spans.push(Span::styled(
-        format!(" {cost_str}"),
-        cost_style_marked(session_cost, session_unpriced),
-    ));
-    let model_span =
-        model_short.map(|ms| Span::styled(format!(" [{ms}]"), Style::default().fg(model_clr)));
-    // A frozen snapshot row says nothing about the cache now: today's view only.
-    let cache_span = past_diff
-        .is_none()
-        .then(|| live_cache_span(state.live_cache.get(&s.session_id), now))
-        .flatten();
-    // On a tight row the range gives way first (the age already says when),
-    // then the model, then the cache mark.
-    let tail_w = [&model_span, &cache_span]
-        .iter()
-        .map(|s| s.as_ref().map_or(0, Span::width))
-        .sum::<usize>();
-    if let Some(range) = range_span
-        && spans_width(&line1_spans) + range.width() + tail_w <= row_inner_width
-    {
-        line1_spans.insert(range_at, range);
-    }
-    for span in [model_span, cache_span].into_iter().flatten() {
-        if spans_width(&line1_spans) + span.width() <= row_inner_width {
-            line1_spans.push(span);
-        }
-    }
-    // The session_id column takes whatever width is left after its two-space
-    // lead plus a spare column; when even a single-char id won't fit, drop
-    // the id span entirely.
-    let prefix_width: usize = spans_width(&line1_spans);
-    let id_budget = row_inner_width.saturating_sub(prefix_width + 3);
-    if id_budget > 0 {
-        let display = if s.session_id.chars().count() <= id_budget {
-            s.session_id.clone()
-        } else {
-            crate::text::truncate_with_ellipsis(&s.session_id, id_budget)
-        };
-        line1_spans.push(Span::styled(
-            format!("  {display}"),
-            Style::default().fg(theme::SESSION_ID),
-        ));
-    }
-
-    let mut line1 = Line::from(line1_spans);
-
-    // Daily uses a 2-space indent on line 2 so the summary "hangs" to the
-    // left of the metadata column; match that.
-    let truncated = truncate_with_ellipsis(&title, max_summary_chars);
-    let summary_style = if title == "—" {
-        Style::default().fg(theme::FAINT)
-    } else {
-        Style::default().fg(theme::TEXT_BRIGHT)
-    };
-    // 5-space indent on line 2 = rank(3) + marker(2) so the summary
-    // visually hangs under line 1's first metadata column.
-    let mut line2 = Line::from(vec![
-        Span::raw("     "),
-        Span::styled(truncated, summary_style),
-    ]);
-
-    // Line 3: last user message snippet, prefixed with `❯` to read as a
-    // quoted user prompt. Hidden behind a "—" when the session has nothing
-    // captured yet so the row height stays uniform (auto-scroll math
-    // depends on a fixed `row_height`).
-    let last_msg = session_meta
-        .and_then(|m| m.last_user_message.clone())
-        .filter(|m| !m.is_empty());
-    let (msg_text, msg_style) = if let Some(m) = last_msg {
-        (
-            truncate_with_ellipsis(&m, max_summary_chars),
-            Style::default().fg(theme::SNIPPET),
-        )
-    } else {
-        ("—".to_string(), Style::default().fg(theme::FAINT))
-    };
-    let mut line3 = Line::from(vec![
-        Span::styled("     ❯ ", Style::default().fg(theme::LABEL)),
-        Span::styled(msg_text, msg_style),
-    ]);
-
-    // Selection bg (SELECTED_BG, matches Daily). Three layers: per-span patch
-    // (BOLD transitions leave holes), padding span (trailing cells use
-    // widget style not Line::style), Line::style as fallback.
-    if is_selected {
-        let bg = theme::SELECTED_BG;
-        let sel_style = Style::default().bg(bg);
-        let line1_width = spans_width(&line1.spans);
-        let line2_width = spans_width(&line2.spans);
-        let line3_width = spans_width(&line3.spans);
-        for span in &mut line1.spans {
-            span.style = span.style.bg(bg);
-        }
-        for span in &mut line2.spans {
-            span.style = span.style.bg(bg);
-        }
-        for span in &mut line3.spans {
-            span.style = span.style.bg(bg);
-        }
-        for (line, width) in [
-            (&mut line1, line1_width),
-            (&mut line2, line2_width),
-            (&mut line3, line3_width),
-        ] {
-            let pad = row_inner_width.saturating_sub(width);
-            if pad > 0 {
-                line.spans.push(Span::styled(" ".repeat(pad), sel_style));
-            }
-        }
-        line1 = line1.style(sel_style);
-        line2 = line2.style(sel_style);
-        line3 = line3.style(sel_style);
-    }
-
-    // Ended-since rows are background context — dim them, except when selected
-    // (the selection highlight must stay legible).
-    if past_diff == Some(false) && !is_selected {
-        for line in [&mut line1, &mut line2, &mut line3] {
-            for span in &mut line.spans {
-                span.style = span.style.fg(theme::SUBDUED);
-            }
-        }
-    }
-
-    [line1, line2, line3]
-}
-
-fn draw_daily(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    if state.daily_groups.is_empty() {
-        let empty = Paragraph::new("No sessions")
-            .style(Style::default().fg(theme::PLACEHOLDER))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme::BORDER))
-                    .title(Span::styled(" Daily ", Style::default().fg(theme::PRIMARY))),
-            );
-        frame.render_widget(empty, area);
-        return;
-    }
-
-    if state.selected_day >= state.daily_groups.len() {
-        state.selected_day = state.daily_groups.len().saturating_sub(1);
-    }
-    let group = &state.daily_groups[state.selected_day];
-    let today = Local::now().date_naive();
-    let is_today = group.date == today;
-
-    let all_sessions = &group.sessions;
-    let sessions: Vec<_> = all_sessions.iter().filter(|s| !s.is_subagent).collect();
-
-    let show_stats_panel = area.width >= 60;
-
-    let (header_chunk, stats_chunk, sessions_chunk, help_chunk) = if show_stats_panel {
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(9),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
-    } else {
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        (chunks[0], None, chunks[1], chunks[2])
-    };
-
-    let date_str = group.date.format("%Y-%m-%d (%a)").to_string();
-    let mut date_label = if is_today {
-        format!("🟢 {date_str} - Today")
-    } else {
-        date_str
-    };
-    // The cost surfaces count only billable days, so their day total is lower
-    // than this view's. Naming the reason on the day itself explains the gap
-    // where the user meets it, without a permanent caption on every other day.
-    if group.billable_tokens() == 0 {
-        date_label.push_str(" · no billable");
-    }
-
-    let left_arrow = if state.selected_day < state.daily_groups.len().saturating_sub(1) {
-        "◀ "
-    } else {
-        "  "
-    };
-    let right_arrow = if state.selected_day > 0 { " ▶" } else { "  " };
-
-    let nav_text = format!(
-        "{}{}{}  ({}/{})",
-        left_arrow,
-        date_label,
-        right_arrow,
-        state.selected_day + 1,
-        state.daily_groups.len(),
-    );
-
-    let nav = Paragraph::new(nav_text)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::BORDER)),
-        )
-        .centered();
-
-    state.layout.daily_header_area = Some(header_chunk);
-    frame.render_widget(nav, header_chunk);
-
-    let continued_count = sessions.iter().filter(|s| s.is_continued).count();
-    let new_count = sessions.len() - continued_count;
-
-    let mut hourly_tokens: std::collections::HashMap<u8, u64> = std::collections::HashMap::new();
-    let mut project_tokens: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
-    let mut model_tokens: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut tool_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-
-    for s in all_sessions {
-        for (hour, tokens) in &s.day_hourly_work_tokens {
-            *hourly_tokens.entry(*hour).or_insert(0) += tokens;
-        }
-        let mut session_total: u64 = 0;
-        for (model, ts) in &s.day_tokens_by_model {
-            let model_total = ts.work_tokens();
-            *model_tokens
-                .entry(crate::aggregator::normalize_model_name(model))
-                .or_insert(0) += model_total;
-            session_total += model_total;
-        }
-        for (tool, count) in &s.day_tool_usage {
-            *tool_counts.entry(tool.clone()).or_insert(0) += count;
-        }
-        let proj = state.project_label(&s.project_name);
-        *project_tokens.entry(proj).or_insert(0) += session_total;
-    }
-
-    let max_hourly_raw = hourly_tokens.values().max().copied().unwrap_or(0);
-    let max_hourly = max_hourly_raw.max(1);
-    let active_hours: usize = hourly_tokens.values().filter(|&&t| t > 0).count();
-    let peak_hour = hourly_tokens
-        .iter()
-        .max_by_key(|(_, t)| *t)
-        .map(|(h, t)| (*h, *t));
-
-    let total_day_tokens: u64 = all_sessions
-        .iter()
-        .map(|s| {
-            s.day_tokens_by_model
-                .values()
-                .map(super::aggregator::stats::TokenStats::work_tokens)
-                .sum::<u64>()
-        })
-        .sum();
-    let visible_session_tokens: u64 = sessions
-        .iter()
-        .map(|s| {
-            s.day_tokens_by_model
-                .values()
-                .map(super::aggregator::stats::TokenStats::work_tokens)
-                .sum::<u64>()
-        })
-        .sum();
-    // The gap between Activity (all sessions) and the Sessions list (filtered)
-    // is subagent work — either separate agent-* JSONLs OR spawn-embedded
-    // activity attributed to the parent session's model totals but not shown
-    // as its own row. Surfacing it keeps the headline number from disagreeing
-    // with the rows below.
-    let subagent_day_tokens: u64 = total_day_tokens.saturating_sub(visible_session_tokens);
-
-    let calculator = CostCalculator::global();
-    let total_day_cost: f64 = all_sessions.iter().map(|s| s.cost(calculator)).sum();
-    let day_unpriced = all_sessions
-        .iter()
-        .any(|s| s.has_unpriced_model(calculator));
-
-    let show_timeline = area.width >= 80;
-    let (timeline_area, breakdown_area) = if let Some(stats_area) = stats_chunk {
-        if show_timeline {
-            let panel =
-                Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
-                    .split(stats_area);
-            (Some(panel[0]), Some(panel[1]))
-        } else {
-            (None, Some(stats_area))
-        }
-    } else {
-        (None, None)
-    };
-    // A resize can hide the focused panel; focus falls back to one on screen
-    // so ↑↓ and Enter never act on a panel the reader cannot see.
-    use crate::state::DailyPanel;
-    if state.daily_panel == DailyPanel::Activity && timeline_area.is_none() {
-        state.daily_panel = DailyPanel::Breakdown;
-    }
-    if state.daily_panel == DailyPanel::Breakdown && breakdown_area.is_none() {
-        state.daily_panel = DailyPanel::Sessions;
-    }
-    if breakdown_area.is_none() {
-        state.daily_breakdown_open = false;
-    }
-    state.layout.activity_panel_area = timeline_area;
-
-    if let Some(timeline_rect) = timeline_area {
-        let inner_height = timeline_rect.height.saturating_sub(4) as usize;
-
-        let mut timeline_lines: Vec<Line> = Vec::new();
-
-        let has_data = max_hourly_raw > 0;
-        let y_label_width = if has_data { 6 } else { 0 };
-        for row in (0..inner_height).rev() {
-            let y_label = if !has_data {
-                String::new()
-            } else if row == inner_height - 1 {
-                format!("{:>5} ", crate::format_number(max_hourly))
-            } else {
-                " ".repeat(y_label_width)
-            };
-            let row_chars =
-                dashboard::hourly_bar_row(&hourly_tokens, max_hourly, row, inner_height);
-            timeline_lines.push(Line::from(vec![
-                Span::styled(y_label, Style::default().fg(theme::META)),
-                Span::styled(row_chars, Style::default().fg(theme::PRIMARY)),
-            ]));
-        }
-
-        let time_label = if timeline_rect.width >= 30 {
-            "0     6    12    18   24"
-        } else {
-            "0  6  12  18  24"
-        };
-        timeline_lines.push(
-            Line::from(Span::styled(time_label, Style::default().fg(theme::TIME)))
-                .alignment(ratatui::layout::Alignment::Center),
-        );
-
-        let inner_width = timeline_rect.width.saturating_sub(2) as usize;
-        if inner_width >= 28 {
-            let peak_info = if let Some((hour, _)) = peak_hour {
-                format!(" peak:{}-{}h", hour, hour + 1)
-            } else {
-                String::new()
-            };
-            // Parens read as a breakdown of the preceding total. A `+N sub`
-            // prefix reads as additive and misleads users into summing the
-            // two numbers.
-            let sub_suffix = if subagent_day_tokens > 0 {
-                format!(" ({} sub)", crate::format_number(subagent_day_tokens))
-            } else {
-                String::new()
-            };
-            // Least essential first out when the line overflows: the peak
-            // hour, the subagent share, the usual-weekday share, then active
-            // hours. Tokens and cost always stay, so no figure is cut mid-way.
-            let vs_usual = {
-                use chrono::Timelike;
-                crate::aggregator::day_vs_usual(
-                    &state.daily_groups,
-                    group.date,
-                    today,
-                    chrono::Local::now().hour() as u8,
-                )
-            };
-            let usual_spans: Vec<Span<'static>> = vs_usual
-                .as_ref()
-                .and_then(|v| v.pct().map(|pct| (pct, v.through.is_some())))
-                .map(|(pct, so_far)| {
-                    vec![
-                        Span::styled(" · ", Style::default().fg(theme::SEPARATOR)),
-                        Span::styled(format!("{pct}%"), Style::default().fg(theme::TOKENS)),
-                        Span::styled(
-                            format!(
-                                " of usual {}{}",
-                                group.date.format("%a"),
-                                if so_far { " by now" } else { "" }
-                            ),
-                            Style::default().fg(theme::LABEL),
-                        ),
-                    ]
-                })
-                .unwrap_or_default();
-            let compose =
-                |active: bool, peak: bool, sub: bool, usual: bool| -> Vec<Span<'static>> {
-                    let mut spans = Vec::new();
-                    if active {
-                        spans.push(Span::styled(
-                            format!("active:{active_hours}h"),
-                            Style::default().fg(theme::TIME),
-                        ));
-                    }
-                    if peak {
-                        spans.push(Span::styled(
-                            peak_info.clone(),
-                            Style::default().fg(theme::WARM),
-                        ));
-                    }
-                    if active || peak {
-                        spans.push(Span::styled(" ", Style::default().fg(theme::LABEL)));
-                    }
-                    spans.push(Span::styled(
-                        crate::format_number(total_day_tokens),
-                        Style::default().fg(theme::PRIMARY),
-                    ));
-                    if sub {
-                        spans.push(Span::styled(
-                            sub_suffix.clone(),
-                            Style::default().fg(theme::META),
-                        ));
-                    }
-                    spans.push(Span::styled(" ", Style::default().fg(theme::LABEL)));
-                    spans.push(Span::styled(
-                        format_cost_marked(total_day_cost, day_unpriced, 0),
-                        cost_style_marked(total_day_cost, day_unpriced),
-                    ));
-                    if usual {
-                        spans.extend(usual_spans.iter().cloned());
-                    }
-                    spans
-                };
-            let spans = [
-                (true, true, true, true),
-                (true, false, true, true),
-                (true, false, false, true),
-                (true, false, false, false),
-            ]
-            .into_iter()
-            .map(|(a, p, s, u)| compose(a, p, s, u))
-            .find(|spans| spans_width(spans) <= inner_width)
-            .unwrap_or_else(|| compose(false, false, false, false));
-            timeline_lines.push(Line::from(spans).alignment(ratatui::layout::Alignment::Center));
-        } else {
-            timeline_lines.push(
-                Line::from(vec![
-                    Span::styled(
-                        format!("{active_hours}h "),
-                        Style::default().fg(theme::SUCCESS),
-                    ),
-                    Span::styled(
-                        format_cost_marked(total_day_cost, day_unpriced, 0),
-                        cost_style_marked(total_day_cost, day_unpriced),
-                    ),
-                ])
-                .alignment(ratatui::layout::Alignment::Center),
-            );
-        }
-
-        let focused = state.daily_panel == crate::state::DailyPanel::Activity;
-        let timeline = Paragraph::new(timeline_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(if focused {
-                    theme::PRIMARY
-                } else {
-                    theme::BORDER
-                }))
-                .title(Span::styled(
-                    " Activity ",
-                    Style::default().fg(theme::PRIMARY),
-                )),
-        );
-        frame.render_widget(timeline, timeline_rect);
-    }
-
-    let mut sorted_projects: Vec<_> = project_tokens.iter().collect();
-    sorted_projects.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    let total_project_tokens: u64 = project_tokens.values().sum();
-    let mut sorted_models: Vec<_> = model_tokens.iter().collect();
-    sorted_models.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-
-    let total_model_tokens: u64 = model_tokens.values().sum();
-
-    let mut sorted_tools: Vec<_> = tool_counts.iter().collect();
-    sorted_tools.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    let total_tool_count: usize = tool_counts.values().sum();
-
-    let mut all_items: Vec<BreakdownItem> = vec![];
-    for (proj, tokens) in &sorted_projects {
-        let pct = if total_project_tokens > 0 {
-            **tokens as f64 / total_project_tokens as f64 * 100.0
-        } else {
-            0.0
-        };
-        all_items.push(BreakdownItem::Project((*proj).clone(), **tokens, pct));
-    }
-    for (model, tokens) in &sorted_models {
-        let pct = if total_model_tokens > 0 {
-            **tokens as f64 / total_model_tokens as f64 * 100.0
-        } else {
-            0.0
-        };
-        all_items.push(BreakdownItem::Model((*model).clone(), **tokens, pct));
-    }
-    let tools_start_idx = sorted_projects.len() + sorted_models.len();
-    for (tool, count) in &sorted_tools {
-        let pct = if total_tool_count > 0 {
-            **count as f64 / total_tool_count as f64 * 100.0
-        } else {
-            0.0
-        };
-        all_items.push(BreakdownItem::Tool((*tool).clone(), **count, pct));
-    }
-
-    let total_items = all_items.len();
-
-    /// One breakdown column. `color_of` picks each row's bar color from the
-    /// row's key, so the Tools column can color `agent:Explore` as a Subagent;
-    /// `label_of` turns the key into the name shown.
-    fn render_column_items(
-        items: &[(String, String, f64)],
-        color_of: impl Fn(&str) -> Color,
-        label_of: impl Fn(&str) -> String,
-        max_lines: usize,
-        col_width: usize,
-    ) -> Vec<Line<'static>> {
-        items
-            .iter()
-            .take(max_lines)
-            .map(|(name, info, pct)| {
-                let bar_len = breakdown_bar_len(*pct);
-                let bar = "█".repeat(bar_len);
-                let max_name = col_width.saturating_sub(bar_len + info.len() + 3);
-                let short = truncate_with_ellipsis(&label_of(name), max_name);
-                Line::from(vec![
-                    Span::styled(format!(" {bar}"), Style::default().fg(color_of(name))),
-                    Span::styled(
-                        format!(" {short} {info}"),
-                        Style::default().fg(theme::TEXT_BRIGHT),
-                    ),
-                ])
-            })
-            .collect()
-    }
-
-    state.layout.breakdown_panel_area = breakdown_area;
-    let breakdown_popup_data = if let Some(breakdown_rect) = breakdown_area {
-        let focused = state.daily_panel == crate::state::DailyPanel::Breakdown;
-        let outer_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(if focused {
-                theme::PRIMARY
-            } else {
-                theme::BORDER
-            }))
-            .title(Span::styled(
-                format!(" Breakdown ({total_items}) "),
-                Style::default().fg(theme::PRIMARY),
-            ));
-        let inner = outer_block.inner(breakdown_rect);
-        frame.render_widget(outer_block, breakdown_rect);
-
-        let cols = Layout::horizontal([
-            Constraint::Percentage(33),
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
-        ])
-        .split(inner);
-
-        let max_lines = inner.height.saturating_sub(1) as usize;
-
-        let proj_items: Vec<_> = sorted_projects
-            .iter()
-            .map(|(name, tokens)| {
-                let short = state.project_label(name);
-                let pct = if total_project_tokens > 0 {
-                    **tokens as f64 / total_project_tokens as f64 * 100.0
-                } else {
-                    0.0
-                };
-                let label = crate::text::format_pct(**tokens, total_project_tokens);
-                (short, label, pct)
-            })
-            .collect();
-        let model_items: Vec<_> = sorted_models
-            .iter()
-            .map(|(name, tokens)| {
-                let short = crate::aggregator::normalize_model_name(name);
-                let pct = if total_model_tokens > 0 {
-                    **tokens as f64 / total_model_tokens as f64 * 100.0
-                } else {
-                    0.0
-                };
-                let label = crate::text::format_pct(**tokens, total_model_tokens);
-                (short, label, pct)
-            })
-            .collect();
-        let tool_items: Vec<_> = sorted_tools
-            .iter()
-            .map(|(name, count)| {
-                let pct = if total_tool_count > 0 {
-                    **count as f64 / total_tool_count as f64 * 100.0
-                } else {
-                    0.0
-                };
-                ((*name).clone(), format!("{count}x"), pct)
-            })
-            .collect();
-
-        let proj_lines = render_column_items(
-            &proj_items,
-            |_| theme::WARM,
-            str::to_string,
-            max_lines,
-            cols[0].width as usize,
-        );
-        let model_lines = render_column_items(
-            &model_items,
-            |_| theme::PRIMARY,
-            str::to_string,
-            max_lines,
-            cols[1].width as usize,
-        );
-        let tool_lines = render_column_items(
-            &tool_items,
-            tool_category_color,
-            crate::aggregator::format_tool_short,
-            max_lines,
-            cols[2].width as usize,
-        );
-
-        let proj_title = format!(" Projects({}) ", sorted_projects.len());
-        let model_title = format!(" Models({}) ", sorted_models.len());
-        let tool_title = format!(" Tools({}) ", sorted_tools.len());
-
-        frame.render_widget(
-            Paragraph::new(proj_lines).block(
-                Block::default().title(Span::styled(proj_title, Style::default().fg(theme::WARM))),
-            ),
-            cols[0],
-        );
-        frame.render_widget(
-            Paragraph::new(model_lines).block(Block::default().title(Span::styled(
-                model_title,
-                Style::default().fg(theme::PRIMARY),
-            ))),
-            cols[1],
-        );
-        frame.render_widget(
-            Paragraph::new(tool_lines).block(Block::default().title(Span::styled(
-                tool_title,
-                Style::default().fg(theme::SUCCESS),
-            ))),
-            cols[2],
-        );
-
-        if state.daily_breakdown_open {
-            Some((all_items, sorted_projects.len(), tools_start_idx))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let content_width = area.width.saturating_sub(4) as usize;
-    let max_summary_len = content_width.saturating_sub(4).max(15);
-
-    let session_calculator = CostCalculator::global();
-    // The cursor row is only marked while the list holds focus; with a panel
-    // above focused, a marked row would claim the keys that panel takes.
-    let sessions_focused = state.daily_panel == crate::state::DailyPanel::Sessions;
-
-    let subagents_by_parent = group.subagent_spend_by_parent();
-    let items: Vec<ListItem> = sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let start_time = s.day_first_timestamp.with_timezone(&Local).format("%H:%M");
-            let end_time = s.day_last_timestamp.with_timezone(&Local).format("%H:%M");
-            let time_str = format!("{start_time}–{end_time}");
-            // Subagent transcripts are hidden from this list, so their spend
-            // rides on the row of the session that launched them.
-            let subagents = subagents_by_parent
-                .get(s.file_path.as_path())
-                .copied()
-                .unwrap_or_default();
-            let session_tokens: u64 = s
-                .day_tokens_by_model
-                .values()
-                .map(super::aggregator::stats::TokenStats::work_tokens)
-                .sum::<u64>()
-                + subagents.work_tokens;
-            let tokens_str = crate::format_number(session_tokens);
-            let session_cost: f64 = s.cost(session_calculator) + subagents.cost;
-            let session_unpriced = s.has_unpriced_model(session_calculator) || subagents.unpriced;
-            let cost_str = format_cost_marked(session_cost, session_unpriced, 0);
-
-            let model_short = s
-                .day_model()
-                .map_or_else(|| "?".to_string(), crate::aggregator::normalize_model_name);
-            let model_clr = s.day_model().map_or(theme::LABEL, model_color);
-
-            let is_selected = sessions_focused && i == state.selected_session;
-            let is_updating = state.updating_session == Some((state.selected_day, i));
-            let now = chrono::Utc::now();
-            let is_recent = (now - s.day_last_timestamp).num_minutes() < 5;
-            let prefix = if is_updating {
-                "🔄"
-            } else if is_selected {
-                "▶ "
-            } else {
-                "  "
-            };
-
-            let project_short = state.project_label(&s.project_name);
-
-            let title_source = resolved_title(&state.session_titles, s);
-            let summary_text = title_source.map(|sum| truncate_with_ellipsis(sum, max_summary_len));
-
-            let time_style = if is_recent {
-                Style::default().fg(theme::ACCENT)
-            } else {
-                Style::default().fg(theme::TIME)
-            };
-
-            let branch_short = s.git_branch.as_ref().map(|b| {
-                let name = b.split('/').next_back().unwrap_or(b);
-                crate::text::truncate_with_ellipsis(name, 12)
-            });
-
-            let mut line1_spans = vec![Span::raw(prefix)];
-            let pinned = state.pins.is_pinned(&s.file_path);
-            line1_spans.extend(pin_marks(
-                pinned,
-                s.is_continued,
-                Style::default().fg(theme::WARNING),
-                continued_color(s.is_continued),
-            ));
-            line1_spans.push(Span::styled(format!("{time_str} "), time_style));
-            line1_spans.push(Span::styled(
-                project_short.clone(),
-                Style::default().fg(theme::WARM),
-            ));
-            if let Some(ref branch) = branch_short {
-                line1_spans.push(Span::styled(
-                    format!("#{branch}"),
-                    Style::default().fg(theme::BRANCH),
-                ));
-            }
-            line1_spans.push(Span::styled(
-                format!("  {tokens_str}"),
-                Style::default().fg(theme::PRIMARY),
-            ));
-            line1_spans.push(Span::styled(
-                format!(" {cost_str}"),
-                cost_style_marked(session_cost, session_unpriced),
-            ));
-            line1_spans.push(Span::styled(
-                format!(" [{model_short}]"),
-                Style::default().fg(model_clr),
-            ));
-
-            let line1 = Line::from(line1_spans);
-
-            let line2_spans = if let Some(summary) = summary_text {
-                vec![
-                    Span::raw("  "),
-                    Span::styled(summary, Style::default().fg(theme::TEXT_BRIGHT)),
-                ]
-            } else if let Some(ref title) = s.custom_title {
-                vec![
-                    Span::raw("  "),
-                    // A user-set title reads a step below an AI summary, so
-                    // rows still awaiting a summary stand out.
-                    Span::styled(title.clone(), Style::default().fg(theme::LABEL)),
-                ]
-            } else {
-                vec![
-                    Span::raw("  "),
-                    Span::styled("—", Style::default().fg(theme::FAINT)),
-                ]
-            };
-            let line2 = Line::from(line2_spans);
-
-            let has_summary = s.summary.is_some();
-            let item = ListItem::new(vec![line1, line2]);
-            if is_updating {
-                item.style(Style::default().bg(theme::WARNING).fg(theme::TEXT_DARK))
-            } else if is_selected {
-                item.style(Style::default().bg(theme::SELECTED_BG))
-            } else if !has_summary {
-                item.style(Style::default().fg(theme::LABEL))
-            } else {
-                item
-            }
-        })
-        .collect();
-
-    let item_height = 2;
-    let visible_items_count = (sessions_chunk.height.saturating_sub(2) / item_height) as usize;
-    let scroll_offset = if state.selected_session >= visible_items_count {
-        state.selected_session - visible_items_count + 1
-    } else {
-        0
-    };
-
-    let visible_items: Vec<ListItem> = items
-        .into_iter()
-        .skip(scroll_offset)
-        .take(visible_items_count)
-        .collect();
-
-    let list = List::new(visible_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(if sessions_focused {
-                theme::PRIMARY
-            } else {
-                theme::BORDER
-            }))
-            .title(Line::from(vec![
-                Span::styled(
-                    if sessions_focused {
-                        format!(
-                            " Sessions ({}/{}) ",
-                            state.selected_session + 1,
-                            sessions.len()
-                        )
-                    } else {
-                        format!(" Sessions ({}) ", sessions.len())
-                    },
-                    Style::default().fg(theme::PRIMARY),
-                ),
-                Span::styled(
-                    format!("· new: {new_count}"),
-                    Style::default()
-                        .fg(theme::SUCCESS)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    format!("» continued: {continued_count}"),
-                    Style::default()
-                        .fg(theme::PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])),
-    );
-
-    frame.render_widget(list, sessions_chunk);
-
-    draw_scrollbar(
-        frame,
-        sessions_chunk,
-        scroll_offset,
-        sessions.len(),
-        visible_items_count,
-    );
-
-    state.layout.session_list_area = Some((sessions_chunk, scroll_offset, item_height as usize));
-
-    let on_sessions = state.daily_panel == crate::state::DailyPanel::Sessions;
-    let mut pairs = vec![
-        ("?", "help"),
-        ("q", "quit"),
-        ("←→", "day"),
-        ("↑↓", if on_sessions { "session" } else { "panel" }),
-        (
-            "Enter",
-            match state.daily_panel {
-                crate::state::DailyPanel::Breakdown => "breakdown",
-                crate::state::DailyPanel::Activity => "activity",
-                crate::state::DailyPanel::Sessions => "info",
-            },
-        ),
-    ];
-    // The session keys wait for the session list (they toast otherwise), so
-    // the bar lists them only while it has focus.
-    if on_sessions {
-        pairs.extend([
-            ("s", "summary"),
-            ("S", "day-summary"),
-            ("y", "copy-resume"),
-            ("t", "title"),
-        ]);
-    } else {
-        pairs.push(("S", "day-summary"));
-    }
-    pairs.extend([("/", "search")]);
-    if on_sessions {
-        pairs.push(("Space", "pin"));
-    }
-    pairs.push(("m", "pins"));
-    if on_sessions {
-        pairs.push(("C", "new-pane"));
-    }
-    pairs.push(("T", "today"));
-    draw_tab_help_bar(frame, state, help_chunk, &pairs);
-
-    if let Some((items, models_start, tools_start)) = breakdown_popup_data {
-        // The whole frame, as every detail popup is centred in.
-        let frame_area = frame.area();
-        draw_breakdown_detail_popup(frame, frame_area, &items, models_start, tools_start, state);
-    }
-}
-
-fn draw_split_session_list(frame: &mut Frame, area: Rect, state: &mut AppState, is_active: bool) {
-    use ratatui::widgets::{List, ListItem};
-
-    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
-    let item_height: usize = 2;
-
-    let border_color = if is_active {
-        theme::PRIMARY
-    } else {
-        theme::BORDER
-    };
-
-    struct SessionDisplay {
-        file_path: std::path::PathBuf,
-        time_or_date: String,
-        project_short: String,
-        summary: Option<String>,
-        is_recent: bool,
-        is_pinned: bool,
-        is_continued: bool,
-    }
-
-    let now = chrono::Utc::now();
-    let proj_max_len = area.width.saturating_sub(11) as usize;
-    let summary_max_len = area.width.saturating_sub(6) as usize;
-
-    let project_labels = &state.project_labels;
-    let label_for = |name: &str| -> String {
-        project_labels
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| shorten_project(name).to_string())
-    };
-    let (sessions_display, title) = match state.conv_list_mode {
-        crate::ConvListMode::Pinned => {
-            let pinned: Vec<SessionDisplay> = state
-                .pins
-                .entries()
-                .iter()
-                .map(|entry| {
-                    state
-                        .original_daily_groups
-                        .iter()
-                        .find_map(|g| {
-                            g.sessions
-                                .iter()
-                                .find(|s| s.file_path == entry.path)
-                                .map(|s| SessionDisplay {
-                                    file_path: s.file_path.clone(),
-                                    time_or_date: g.date.format("%Y-%m-%d").to_string(),
-                                    project_short: label_for(&s.project_name),
-                                    summary: resolved_title(&state.session_titles, s)
-                                        .map(ToString::to_string),
-                                    is_recent: false,
-                                    is_pinned: true,
-                                    is_continued: s.is_continued,
-                                })
-                        })
-                        .unwrap_or_else(|| SessionDisplay {
-                            file_path: entry.path.clone(),
-                            time_or_date: "????-??-??".to_string(),
-                            project_short: "(deleted)".to_string(),
-                            summary: None,
-                            is_recent: false,
-                            is_pinned: true,
-                            is_continued: false,
-                        })
-                })
-                .collect();
-            let count = pinned.len();
-            (pinned, format!(" * Pinned ({count}) "))
-        }
-        crate::ConvListMode::All => {
-            let pins_ref = &state.pins;
-            let session_titles = &state.session_titles;
-            let all: Vec<SessionDisplay> = state
-                .original_daily_groups
-                .iter()
-                .flat_map(|g| {
-                    g.sessions
-                        .iter()
-                        .filter(|s| !s.is_subagent)
-                        .map(move |s| SessionDisplay {
-                            file_path: s.file_path.clone(),
-                            time_or_date: g.date.format("%Y-%m-%d").to_string(),
-                            project_short: label_for(&s.project_name),
-                            summary: resolved_title(session_titles, s).map(ToString::to_string),
-                            is_recent: false,
-                            is_pinned: pins_ref.is_pinned(&s.file_path),
-                            is_continued: s.is_continued,
-                        })
-                })
-                .collect();
-            let count = all.len();
-            (all, format!(" All ({count}) "))
-        }
-        crate::ConvListMode::Live => {
-            // Live list: active sessions first (newest activity), then paused.
-            let collect_one = |s: &crate::infrastructure::live_sessions::LiveSession,
-                               is_active: bool|
-             -> SessionDisplay {
-                let cwd_str = s.cwd.to_string_lossy().to_string();
-                let summary = s
-                    .jsonl_path
-                    .as_ref()
-                    .and_then(|p| {
-                        state.original_daily_groups.iter().find_map(|g| {
-                            g.sessions
-                                .iter()
-                                .find(|sess| sess.file_path == *p)
-                                .and_then(|sess| {
-                                    resolved_title(&state.session_titles, sess).map(String::from)
-                                })
-                        })
-                    })
-                    .or_else(|| s.name.clone());
-                let now = chrono::Utc::now();
-                let last = live_session_last_activity(state, s, now);
-                // The Live tab's glyph, so both lists tell the same story.
-                let glyph = live_glyph(s, is_active, last, now).0.trim_end();
-                let pinned = s
-                    .jsonl_path
-                    .as_ref()
-                    .is_some_and(|p| state.pins.is_pinned(p));
-                // Multi-day flag for the leading `»` / `·` glyph. Same lookup
-                // pattern as `render_live_row` so the narrow conv-pane list
-                // and the full Live tab agree on the session-span indicator.
-                let is_continued = s
-                    .jsonl_path
-                    .as_ref()
-                    .and_then(|target| {
-                        state.original_daily_groups.iter().find_map(|g| {
-                            g.sessions
-                                .iter()
-                                .find(|sess| &sess.file_path == target)
-                                .map(|sess| sess.is_continued)
-                        })
-                    })
-                    .unwrap_or(false);
-                let time_label = format!("{glyph} {}", short_age(state, s, now));
-                SessionDisplay {
-                    file_path: s.jsonl_path.clone().unwrap_or_default(),
-                    time_or_date: time_label,
-                    project_short: label_for(&cwd_str),
-                    summary,
-                    is_recent: is_active && s.status.as_deref() == Some("busy"),
-                    is_pinned: pinned,
-                    is_continued,
-                }
-            };
-            let active_count = state.live_active.len();
-            let paused_count = state.live_paused.len();
-            if state.live_view_snapshot_offset > 0 {
-                // Rows mirror the Live tab's snapshot: `live_row` indexes it.
-                let rows: Vec<SessionDisplay> = state
-                    .live_past_sessions
-                    .iter()
-                    .map(|s| collect_one(s, false))
-                    .collect();
-                let title = format!(" Live snapshot ({}) ", rows.len());
-                (rows, title)
-            } else {
-                let mut rows: Vec<SessionDisplay> = state
-                    .live_active
-                    .iter()
-                    .map(|s| collect_one(s, true))
-                    .collect();
-                rows.extend(state.live_paused.iter().map(|s| collect_one(s, false)));
-                // Show active + paused split explicitly so the conv-pane count
-                // doesn't read as a single number that disagrees with the Live tab
-                // header (which counts active only).
-                let title = if paused_count > 0 {
-                    format!(" Live ({active_count} + {paused_count}) ")
-                } else {
-                    format!(" Live ({active_count}) ")
-                };
-                (rows, title)
-            }
-        }
-        crate::ConvListMode::Day => {
-            if state.daily_groups.is_empty() {
-                let empty = Paragraph::new("No sessions")
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(border_color))
-                            .title(Span::styled(
-                                " Sessions ",
-                                Style::default().fg(theme::PRIMARY),
-                            )),
-                    )
-                    .style(Style::default().fg(theme::LABEL));
-                frame.render_widget(empty, area);
-                return;
-            }
-            let group = &state.daily_groups[state.selected_day];
-            let sessions: Vec<SessionDisplay> = group
-                .sessions
-                .iter()
-                .filter(|s| !s.is_subagent)
-                .map(|s| {
-                    let is_recent = (now - s.day_last_timestamp).num_minutes() < 5;
-                    SessionDisplay {
-                        file_path: s.file_path.clone(),
-                        time_or_date: s
-                            .day_last_timestamp
-                            .with_timezone(&Local)
-                            .format("%H:%M")
-                            .to_string(),
-                        project_short: label_for(&s.project_name),
-                        summary: resolved_title(&state.session_titles, s).map(ToString::to_string),
-                        is_recent,
-                        is_pinned: state.pins.is_pinned(&s.file_path),
-                        is_continued: s.is_continued,
-                    }
-                })
-                .collect();
-            let date_str = group.date.format("%m-%d").to_string();
-            let count = sessions.len();
-            (sessions, format!(" {date_str} ({count}) "))
-        }
-    };
-
-    let items: Vec<ListItem> = sessions_display
-        .iter()
-        .enumerate()
-        .map(|(i, sd)| {
-            let is_selected = i == state.selected_session;
-            let pane_idx = state
-                .panes
-                .iter()
-                .position(|p| p.file_path.as_deref() == Some(sd.file_path.as_path()));
-
-            let prefix = match (is_selected, pane_idx) {
-                (true, Some(idx)) => format!("▶{}", idx + 1),
-                (true, None) => "▶ ".to_string(),
-                (false, Some(idx)) => format!(" {}", idx + 1),
-                (false, None) => "  ".to_string(),
-            };
-
-            let proj_display = truncate_with_ellipsis(&sd.project_short, proj_max_len);
-
-            let style = if sd.is_pinned {
-                Style::default()
-                    .fg(theme::WARNING)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_selected {
-                Style::default()
-                    .fg(theme::TEXT_BRIGHT)
-                    .add_modifier(Modifier::BOLD)
-            } else if pane_idx.is_some() {
-                Style::default().fg(theme::WARM)
-            } else {
-                Style::default().fg(theme::LABEL)
-            };
-
-            let time_style = if sd.is_recent {
-                Style::default().fg(theme::TIME_RECENT)
-            } else {
-                Style::default().fg(theme::TIME)
-            };
-
-            let state_color = if sd.is_continued {
-                theme::PRIMARY
-            } else {
-                theme::SUCCESS
-            };
-
-            let mut line1_spans = vec![Span::styled(prefix, style)];
-            line1_spans.extend(pin_marks(
-                sd.is_pinned,
-                sd.is_continued,
-                Style::default()
-                    .fg(theme::WARNING)
-                    .add_modifier(Modifier::BOLD),
-                state_color,
-            ));
-            line1_spans.push(Span::styled(format!("{} ", sd.time_or_date), time_style));
-            line1_spans.push(Span::styled(proj_display, style));
-            let line1 = Line::from(line1_spans);
-
-            let (summary_text, summary_color) = sd
-                .summary
-                .as_deref()
-                .map_or(("—", theme::FAINT), |t| (t, theme::TITLE));
-            let summary_display = truncate_with_ellipsis(summary_text, summary_max_len);
-            let line2 = Line::from(vec![
-                Span::raw("   "),
-                Span::styled(summary_display, Style::default().fg(summary_color)),
-            ]);
-
-            let item = ListItem::new(vec![line1, line2]);
-            if is_selected {
-                item.style(Style::default().bg(theme::SELECTED_BG))
-            } else {
-                item
-            }
-        })
-        .collect();
-
-    let help_line = if is_active {
-        let mode_label = match state.conv_list_mode {
-            crate::ConvListMode::Day => "*",
-            crate::ConvListMode::Pinned => "All",
-            crate::ConvListMode::All => "Day",
-            // Live mode is one-way (entered from Live tab, exited via Esc),
-            // so no S-Tab cycle out of it — label is informational only.
-            crate::ConvListMode::Live => "Esc",
-        };
-        if area.width >= 36 {
-            let mut spans = vec![
-                Span::styled(" ↑↓", Style::default().fg(theme::PRIMARY)),
-                Span::styled(":sel ", Style::default().fg(theme::LABEL)),
-                Span::styled("Sp", Style::default().fg(theme::PRIMARY)),
-                Span::styled(":pin ", Style::default().fg(theme::LABEL)),
-                Span::styled("S-Tab", Style::default().fg(theme::PRIMARY)),
-                Span::styled(format!(":{mode_label}"), Style::default().fg(theme::LABEL)),
-            ];
-            if state.conv_list_mode == crate::ConvListMode::Day {
-                spans.extend_from_slice(&[
-                    Span::styled(" H/L", Style::default().fg(theme::PRIMARY)),
-                    Span::styled(":day", Style::default().fg(theme::LABEL)),
-                ]);
-            }
-            Line::from(spans)
-        } else {
-            Line::from(vec![
-                Span::styled(" Sp", Style::default().fg(theme::PRIMARY)),
-                Span::styled(":pin ", Style::default().fg(theme::LABEL)),
-                Span::styled("S-Tab", Style::default().fg(theme::PRIMARY)),
-                Span::styled(format!(":{mode_label}"), Style::default().fg(theme::LABEL)),
-            ])
-        }
-    } else {
-        Line::default()
-    };
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color))
-            .title(Span::styled(title, Style::default().fg(theme::PRIMARY)))
-            .title_bottom(help_line.clone()),
-    );
-    record_hint_areas(&mut state.layout, bottom_border(area), &help_line);
-
-    let mut list_state =
-        ratatui::widgets::ListState::default().with_selected(Some(state.selected_session));
-    frame.render_stateful_widget(list, area, &mut list_state);
-    state.layout.session_list_area = Some((inner, list_state.offset(), item_height));
-}
-
-/// Reposition the viewport so selected message `[start, end)` is visible, but
-/// only while it's fully off screen — any partial visibility leaves `scroll`
-/// put (decoupled cursor/viewport). Off screen, a message taller than the
-/// viewport aligns the edge being read toward (top from above, bottom from
-/// below); one that fits snaps to its near edge. Caller clamps to `max_scroll`.
-fn reposition_scroll_for_selection(
-    scroll: usize,
-    visible_height: usize,
-    selected_start: usize,
-    selected_end: usize,
-) -> usize {
-    let in_view = selected_start < scroll + visible_height && selected_end > scroll;
-    if in_view {
-        return scroll;
-    }
-    let taller_than_view = selected_end.saturating_sub(selected_start) > visible_height;
-    if selected_end <= scroll {
-        if taller_than_view {
-            selected_end.saturating_sub(visible_height)
-        } else {
-            selected_start
-        }
-    } else if selected_start >= scroll + visible_height {
-        if taller_than_view {
-            selected_start
-        } else {
-            selected_end.saturating_sub(visible_height)
-        }
-    } else {
-        scroll
-    }
-}
-
-fn scope_day_label(day_first: chrono::DateTime<chrono::Utc>) -> String {
-    let day = day_first.with_timezone(&chrono::Local).date_naive();
-    if day == chrono::Local::now().date_naive() {
-        "today".to_string()
-    } else {
-        day.format("%m-%d").to_string()
-    }
-}
-
-/// A loading pane's body: spinner + label, then a bar with the share of the
-/// transcript read and its size. Once every byte is read the label turns to
-/// "Preparing", since parsing the last batch and building messages remain.
-fn pane_loading_lines(read: u64, total: u64, tick: usize, width: u16) -> Vec<Line<'static>> {
-    const SPINNER: [char; 6] = ['·', '✢', '✳', '✶', '✻', '✽'];
-    let done = total > 0 && read >= total;
-    let label = if done {
-        "Preparing conversation"
-    } else {
-        "Loading conversation"
-    };
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            format!("{} ", SPINNER[(tick / 8) % SPINNER.len()]),
-            Style::default().fg(theme::PRIMARY),
-        ),
-        Span::styled(label, Style::default().fg(theme::TITLE)),
-    ])];
-    if total == 0 {
-        return lines;
-    }
-    let pct = (read.min(total) as f64 / total as f64 * 100.0) as u64;
-    let bar_w = usize::from(width.saturating_sub(8)).min(40);
-    let filled = bar_w * pct as usize / 100;
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("━".repeat(filled), Style::default().fg(theme::PRIMARY)),
-        Span::styled(
-            "─".repeat(bar_w.saturating_sub(filled)),
-            Style::default().fg(theme::SEPARATOR),
-        ),
-        Span::styled(format!(" {pct:>3}%"), Style::default().fg(theme::VALUE)),
-    ]));
-    lines.push(Line::from(Span::styled(
-        format!(
-            "{} / {}",
-            crate::text::format_bytes(read.min(total)),
-            crate::text::format_bytes(total)
-        ),
-        Style::default().fg(theme::LABEL),
-    )));
-    lines
-}
-
-fn draw_conversation_pane(
-    frame: &mut Frame,
-    area: Rect,
-    pane: &mut ConversationPane,
-    is_active: bool,
-    selecting: bool,
-    sessions: &[SessionInfo],
-    all_groups: &[crate::aggregator::DailyGroup],
-    pins_ref: &crate::pins::Pins,
-    project_labels: &std::collections::HashMap<String, String>,
-    session_titles: &std::collections::HashMap<std::path::PathBuf, String>,
-    animation_frame: usize,
-) -> Option<Rect> {
-    use ratatui::widgets::Clear;
-
-    frame.render_widget(Clear, area);
-
-    let has_session = pane.file_path.is_some();
-    let info_height: u16 = if has_session { 3 } else { 0 };
-    let info_area = if has_session {
-        Some(Rect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: info_height,
-        })
-    } else {
-        None
-    };
-    let inner = Rect {
-        x: area.x + 1,
-        y: area.y + 1 + info_height,
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2 + info_height),
-    };
-
-    let border_color = if is_active {
-        theme::PRIMARY
-    } else {
-        theme::BORDER
-    };
-
-    let draw_block = |frame: &mut Frame, scroll_info: &str, pane: &ConversationPane| {
-        let msg_count = pane.message_lines.len();
-        let msg_indicator = if msg_count > 0 {
-            format!(" msg {}/{} ", pane.selected_message + 1, msg_count)
-        } else {
-            String::new()
-        };
-        let session = pane.file_path.as_ref().and_then(|fp| {
-            sessions.iter().find(|s| &s.file_path == fp).or_else(|| {
-                all_groups
-                    .iter()
-                    .flat_map(|g| g.sessions.iter())
-                    .find(|s| &s.file_path == fp)
-            })
-        });
-        let title = if let Some(s) = session {
-            let available = area.width.saturating_sub(2) as usize;
-            let pin = if pins_ref.is_pinned(&s.file_path) {
-                "*"
-            } else {
-                ""
-            };
-            let proj_owned = project_labels
-                .get(&s.project_name)
-                .cloned()
-                .unwrap_or_else(|| shorten_project(&s.project_name).to_string());
-            let proj = proj_owned.as_str();
-            let branch = s
-                .git_branch
-                .as_ref()
-                .map(|b| {
-                    let name = b.split('/').next_back().unwrap_or(b);
-                    format!("#{}", truncate_with_ellipsis(name, 10))
-                })
-                .unwrap_or_default();
-            let model = s
-                .day_model()
-                .map(|m| format!(" [{}]", crate::aggregator::normalize_model_name(m)))
-                .unwrap_or_default();
-            let start = s.day_first_timestamp.with_timezone(&chrono::Local);
-            let end = s.day_last_timestamp.with_timezone(&chrono::Local);
-            let time = format!(" {}–{}", start.format("%H:%M"), end.format("%H:%M"));
-
-            let full = format!(" {pin}{proj}{branch}{time}{model} ");
-            let mid = format!(" {pin}{proj}{branch}{model} ");
-            let short = format!(" {pin}{proj}{branch} ");
-            let minimal = format!(" {pin}{proj} ");
-
-            if unicode_width::UnicodeWidthStr::width(full.as_str()) <= available {
-                full
-            } else if unicode_width::UnicodeWidthStr::width(mid.as_str()) <= available {
-                mid
-            } else if unicode_width::UnicodeWidthStr::width(short.as_str()) <= available {
-                short
-            } else {
-                minimal
-            }
-        } else {
-            String::new()
-        };
-        let bottom_text = if scroll_info.is_empty() {
-            msg_indicator.trim().to_string()
-        } else if msg_indicator.is_empty() {
-            scroll_info.to_string()
-        } else {
-            format!("{} · {}", msg_indicator.trim(), scroll_info.trim())
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled(title, Style::default().fg(theme::PRIMARY)))
-            .title_bottom(Line::from(Span::styled(
-                bottom_text,
-                Style::default().fg(theme::LABEL),
-            )))
-            .border_style(Style::default().fg(if pane.search_mode {
-                theme::WARM
-            } else {
-                border_color
-            }));
-        frame.render_widget(block, area);
-    };
-
-    if pane.messages.is_empty() {
-        if pane.loading {
-            // Centered on the whole pane body: the info rows are still empty.
-            let body = Rect {
-                x: area.x + 1,
-                y: area.y + 1,
-                width: area.width.saturating_sub(2),
-                height: area.height.saturating_sub(2),
-            };
-            let read = pane.load_read.load(std::sync::atomic::Ordering::Relaxed);
-            let lines = pane_loading_lines(read, pane.load_total, animation_frame, body.width);
-            let top = body.height.saturating_sub(lines.len() as u16) / 2;
-            let rect = Rect {
-                y: body.y + top,
-                height: body.height.saturating_sub(top),
-                ..body
-            };
-            frame.render_widget(
-                Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
-                rect,
-            );
-            draw_block(frame, "", pane);
-        } else if pane.file_path.is_none() {
-            let hint = Paragraph::new("Select a session (Enter)")
-                .style(Style::default().fg(theme::PLACEHOLDER))
-                .alignment(ratatui::layout::Alignment::Center);
-            let centered_area = Rect {
-                x: inner.x,
-                y: inner.y + inner.height / 2,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(hint, centered_area);
-            draw_block(frame, "", pane);
-        } else {
-            let empty =
-                Paragraph::new("No messages found").style(Style::default().fg(theme::PLACEHOLDER));
-            frame.render_widget(empty, inner);
-            draw_block(frame, "", pane);
-        }
-        return None;
-    }
-
-    if pane.last_width != Some(inner.width) {
-        pane.rendered = None;
-        pane.last_width = Some(inner.width);
-    }
-
-    // Matches live on the LOGICAL messages (not rendered lines), so they
-    // can be recomputed before layout — required for peek below, which
-    // must mutate `expanded` before the render signature is taken.
-    if pane.search_mode {
-        update_pane_search_matches(pane);
-    }
-    if pane.pending_search_scroll
-        && !pane.messages.is_empty()
-        && let Some(day) = pane.search_seed_day.take()
-        && let Some(i) = first_match_from_day(&pane.messages, &pane.search_matches, day)
-    {
-        pane.search_current = i;
-    }
-    // Peek: auto-expand the row holding the current match (for tool runs
-    // that's the group head, not the matched message itself); collapse the
-    // previous peek unless the user expanded it themselves.
-    if pane.pending_search_scroll
-        && let Some(&(m, _)) = pane.search_matches.get(pane.search_current)
-    {
-        let key = compact_expand_key(&pane.messages, m);
-        if pane.peek_expanded != Some(key)
-            && let Some(prev) = pane.peek_expanded.take()
-        {
-            pane.expanded.remove(&prev);
-        }
-        if pane.compact && !pane.expanded.contains(&key) {
-            pane.expanded.insert(key);
-            pane.peek_expanded = Some(key);
-        }
-    }
-
-    let focused_msg_idx = pane
-        .message_lines
-        .get(pane.selected_message)
-        .map(|&(_, idx)| idx);
-
-    // Re-render when any input to the line layout changes: compact mode, the
-    // expanded set, and — only in full mode — the focused message (which draws a
-    // highlight baked into the lines). Compact mode highlights the cursor at draw
-    // time from `message_lines`, so focus changes there need no relayout. Width
-    // changes already null `rendered`.
-    let render_sig = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        pane.compact.hash(&mut h);
-        if !pane.compact {
-            focused_msg_idx.hash(&mut h);
-        }
-        let mut exp: Vec<usize> = pane.expanded.iter().copied().collect();
-        exp.sort_unstable();
-        exp.hash(&mut h);
-        h.finish()
-    };
-    let needs_rerender = pane.rendered.is_none() || pane.rendered_sig != render_sig;
-
-    if needs_rerender {
-        let rendered = if pane.compact {
-            render_compact_lines(&pane.messages, inner.width, &pane.expanded)
-        } else {
-            render_conversation_lines(&pane.messages, inner.width, focused_msg_idx)
-        };
-        pane.message_lines = rendered.1.clone();
-        pane.rendered = Some((rendered.0, rendered.1, rendered.2));
-        pane.rendered_sig = render_sig;
-
-        if let Some(ref saved_ts) = pane.focused_timestamp.take()
-            && let Some(msg_idx) = pane
-                .messages
-                .iter()
-                .position(|m| m.timestamp.as_ref() == Some(saved_ts))
-            && let Some(line_idx) = pane
-                .message_lines
-                .iter()
-                .position(|&(_, idx)| idx == msg_idx)
-        {
-            pane.selected_message = line_idx;
-        }
-    }
-
-    let cached = pane.rendered.as_ref()?;
-
-    let search_bar_height = if pane.search_mode { 1 } else { 0 };
-    let content_height = inner.height.saturating_sub(search_bar_height);
-    let content_area = Rect {
-        height: content_height,
-        ..inner
-    };
-    let search_area = Rect {
-        y: inner.y + content_height,
-        height: search_bar_height,
-        ..inner
-    };
-
-    let visible_height = content_area.height as usize;
-    pane.last_visible_height = Some(visible_height);
-    let total_lines = cached.0.len();
-    let max_scroll = total_lines.saturating_sub(visible_height);
-    let msg_count = pane.message_lines.len();
-
-    if msg_count > 0 && (pane.selected_message == usize::MAX || pane.selected_message >= msg_count)
-    {
-        pane.selected_message = msg_count - 1;
-    }
-
-    // Deferred match jump: center the line holding the current occurrence
-    // (only the draw fn knows line layout + viewport height). Waits until
-    // matches exist so an async-loading pane keeps the flag armed. Runs
-    // BEFORE the selection range is derived so `reposition` sees the match
-    // row, not a stale cursor that would drag the viewport back.
-    if pane.pending_search_scroll
-        && let Some(&(m, k)) = pane.search_matches.get(pane.search_current)
-    {
-        pane.pending_search_scroll = false;
-        if let Some(row) = pane.message_lines.iter().rposition(|&(_, idx)| idx <= m) {
-            pane.selected_message = row;
-        }
-        let query_lower_jump = pane.search_input.text.to_lowercase();
-        if let Some((line, _)) = resolve_match_line(
-            &cached.0,
-            &pane.message_lines,
-            total_lines,
-            m,
-            k,
-            &query_lower_jump,
-        ) {
-            pane.scroll = line.saturating_sub(visible_height / 2).min(max_scroll);
-        }
-    }
-
-    let selected_msg_idx = pane.selected_message;
-    let selected_start = pane
-        .message_lines
-        .get(selected_msg_idx)
-        .map_or(0, |&(line, _)| line);
-    let selected_end = pane
-        .message_lines
-        .get(selected_msg_idx + 1)
-        .map_or(total_lines, |&(line, _)| line);
-
-    if std::mem::take(&mut pane.follow_tail) {
-        pane.scroll = max_scroll;
-    } else if pane.scroll == usize::MAX {
-        if let Some(&(last_pos, _)) = cached.1.last() {
-            pane.scroll = last_pos.min(max_scroll);
-        } else {
-            pane.scroll = max_scroll;
-        }
-    } else if pane.scroll > max_scroll {
-        pane.scroll = max_scroll;
-    }
-
-    if !selecting {
-        pane.scroll = reposition_scroll_for_selection(
-            pane.scroll,
-            visible_height,
-            selected_start,
-            selected_end,
-        );
-    }
-
-    pane.scroll = pane.scroll.min(max_scroll);
-    let scroll = pane.scroll;
-
-    // Highlights derive from matches, so they die with the search (Esc
-    // clears matches) instead of lingering while the bar is closed.
-    let query_lower = if pane.search_matches.is_empty() {
-        String::new()
-    } else {
-        pane.search_input.text.to_lowercase()
-    };
-    // Rendered position of the current occurrence: (line, occ-in-line).
-    let current_hl: Option<(usize, usize)> = if query_lower.is_empty() {
-        None
-    } else {
-        pane.search_matches
-            .get(pane.search_current)
-            .and_then(|&(m, k)| {
-                resolve_match_line(
-                    &cached.0,
-                    &pane.message_lines,
-                    total_lines,
-                    m,
-                    k,
-                    &query_lower,
-                )
-            })
-            .and_then(|(line, occ)| occ.map(|o| (line, o)))
-    };
-
-    let visible_lines: Vec<Line> = cached
-        .0
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_height)
-        .map(|(line_idx, line)| {
-            let is_selected = line_idx >= selected_start && line_idx < selected_end;
-
-            let mut spans: Vec<Span> = Vec::with_capacity(line.spans.len() + 1);
-            if is_selected && line_idx == selected_start {
-                spans.push(Span::styled("▶ ", Style::default().fg(theme::PRIMARY)));
-            } else {
-                spans.push(Span::styled("  ", Style::default()));
-            }
-            let ranges = if query_lower.is_empty() {
-                Vec::new()
-            } else {
-                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                query_char_ranges(&text, &query_lower)
-            };
-            if ranges.is_empty() {
-                spans.extend(line.spans.iter().cloned());
-            } else {
-                let strong = current_hl.and_then(|(l, o)| (l == line_idx).then_some(o));
-                spans.extend(apply_bg_ranges(&line.spans, &ranges, strong));
-            }
-            Line::from(spans)
-        })
-        .collect();
-    let paragraph = Paragraph::new(visible_lines);
-    frame.render_widget(paragraph, content_area);
-
-    if search_bar_height > 0 {
-        let counter = if pane.search_input.text.is_empty() {
-            String::new()
-        } else if pane.search_matches.is_empty() {
-            "  0/0".to_string()
-        } else {
-            format!(
-                "  {}/{}",
-                pane.search_current + 1,
-                pane.search_matches.len()
-            )
-        };
-        // Reverse-video query = "selected" (VS Code find widget): the next
-        // typed char replaces the restored text wholesale.
-        let query_style = if pane.search_select_all {
-            Style::default().fg(theme::TEXT_BRIGHT).bg(theme::WARM)
-        } else {
-            Style::default().fg(theme::WARM)
-        };
-        let mut spans = pane.search_input.render_spans(
-            "/",
-            query_style,
-            Style::default().fg(theme::TEXT_BRIGHT).bg(theme::PRIMARY),
-        );
-        spans.push(Span::styled(counter, Style::default().fg(theme::PRIMARY)));
-        spans.push(Span::styled(
-            "  Enter: next  ⇧Enter: prev  Esc: close",
-            Style::default().fg(theme::LABEL),
-        ));
-        frame.render_widget(Paragraph::new(Line::from(spans)), search_area);
-    }
-
-    let can_scroll_up = scroll > 0;
-    let can_scroll_down = scroll < max_scroll;
-    let scroll_indicator = scroll_arrows(can_scroll_up, can_scroll_down, "", " ");
-    // Named, because the bar beside it is also `n/m`: a message index next to
-    // a line offset reads as two of the same thing.
-    let scroll_info = format!(
-        " {}line {}/{} ",
-        scroll_indicator,
-        scroll + 1,
-        max_scroll.max(1) + 1
-    );
-    draw_block(frame, &scroll_info, pane);
-
-    let scrollbar_area = Rect {
-        y: area.y + info_height,
-        height: area.height.saturating_sub(info_height),
-        ..area
-    };
-    draw_scrollbar(frame, scrollbar_area, scroll, total_lines, visible_height);
-
-    if let Some(info_rect) = info_area
-        && let Some(session) = pane.file_path.as_ref().and_then(|fp| {
-            sessions.iter().find(|s| &s.file_path == fp).or_else(|| {
-                all_groups
-                    .iter()
-                    .flat_map(|g| g.sessions.iter())
-                    .find(|s| &s.file_path == fp)
-            })
-        })
-    {
-        let calculator = crate::aggregator::CostCalculator::global();
-        // Use day_first, not session_first — for continued sessions the
-        // session_first can predate the displayed day by weeks, which would
-        // turn a single-day range like 00:00–09:47 into a multi-hundred-hour
-        // duration that misrepresents activity for the day.
-        let duration_mins = session.day_duration_mins();
-        let dur = crate::text::format_duration_mins(duration_mins);
-        let subagents = crate::aggregator::day_subagent_spend(session, all_groups);
-        let work_tokens = session.work_tokens() + subagents.work_tokens;
-        let cost: f64 = session.cost(calculator) + subagents.cost;
-        let unpriced = session.has_unpriced_model(calculator) || subagents.unpriced;
-
-        let summary = resolved_title(session_titles, session).unwrap_or("—");
-        // Reserve 4 cells at the right edge for the [i] button (3) +
-        // 1 spacer; keep summary inside the remaining width.
-        let info_btn_width: usize = 3;
-        let summary_max = info_rect
-            .width
-            .saturating_sub(2 + info_btn_width as u16 + 1) as usize;
-        let summary_display = truncate_with_ellipsis(summary, summary_max);
-
-        let summary_w = unicode_width::UnicodeWidthStr::width(summary_display.as_str()) + 1;
-        let pad = (info_rect.width as usize).saturating_sub(summary_w + info_btn_width);
-        let line1 = Line::from(vec![
-            Span::styled(
-                format!(" {summary_display}"),
-                Style::default().fg(theme::TEXT_BRIGHT),
-            ),
-            Span::raw(" ".repeat(pad)),
-            Span::styled("[i]", Style::default().fg(theme::PRIMARY)),
-        ]);
-
-        // Cowork audit.jsonl files all share the literal stem `audit`, so
-        // prefer the canonical `cliSessionId` from sibling metadata when
-        // available. Falls through to file_stem for regular Claude Code
-        // JSONL paths (no behaviour change there).
-        let short_id: String = crate::infrastructure::cowork_session_id(&session.file_path)
-            .or_else(|| {
-                session
-                    .file_path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .map(std::string::ToString::to_string)
-            })
-            .unwrap_or_else(|| "-".to_string())
-            .chars()
-            .take(8)
-            .collect();
-
-        // Duration, tokens and cost are this day's slice; naming the day (and
-        // the lifetime total when the session spans several) keeps a
-        // continued session from reading as if it cost only today's share.
-        let day_label = scope_day_label(session.day_first_timestamp);
-        let cumulative =
-            crate::aggregator::compute_session_cumulative(&session.file_path, all_groups);
-        let (all_days_cost, all_days_unpriced) = cumulative.cost_with_subagents();
-        let all_days = (cumulative.days > 1).then(|| {
-            format!(
-                "  Σ{}d {}",
-                cumulative.days,
-                format_cost_marked(all_days_cost, all_days_unpriced, 0)
-            )
-        });
-        let mut line2_spans: Vec<Span> = vec![
-            Span::styled(format!(" {day_label}"), Style::default().fg(theme::ACCENT)),
-            Span::styled(format!(" {dur}"), Style::default().fg(theme::TIME)),
-            Span::styled(
-                format!("  {}", crate::format_number(work_tokens)),
-                Style::default().fg(theme::TOKENS),
-            ),
-            Span::styled(
-                format!("  {}", format_cost_marked(cost, unpriced, 0)),
-                cost_style_marked(cost, unpriced),
-            ),
-        ];
-        if let Some(all_days) = &all_days {
-            // A lower-bound total reads as a warning, as every marked cost does.
-            let color = if all_days_unpriced {
-                theme::WARNING
-            } else {
-                theme::META
-            };
-            line2_spans.push(Span::styled(all_days.clone(), Style::default().fg(color)));
-        }
-        line2_spans.push(Span::styled(
-            format!("  {short_id}"),
-            Style::default().fg(theme::SESSION_ID),
-        ));
-        if !session.day_tool_usage.is_empty() {
-            let mut tools: Vec<_> = session.day_tool_usage.iter().collect();
-            // Tiebreaker: alphabetical by name (HashMap iteration order
-            // is randomized, so tied counts would shuffle per frame).
-            tools.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-            // Width budget must measure the SAME string the row renders —
-            // the unpriced mark is one column wider than the plain form, and
-            // an underestimate lets the tool list overrun the pane.
-            let prefix_width = day_label.chars().count()
-                + 1
-                + all_days.as_deref().map_or(0, |s| s.chars().count())
-                + dur.len()
-                + crate::format_number(work_tokens).len()
-                + format_cost_marked(cost, unpriced, 0).len()
-                + short_id.len()
-                + 10;
-            let max_width = info_rect.width.saturating_sub(2) as usize;
-            let mut used = prefix_width;
-            line2_spans.push(Span::raw("  "));
-            for (name, count) in tools.iter().take(6) {
-                let part = format!("{name}({count}) ");
-                if used + part.len() > max_width {
-                    break;
-                }
-                used += part.len();
-                line2_spans.push(Span::styled(part, Style::default().fg(theme::LABEL)));
-            }
-        }
-        let line2 = Line::from(line2_spans);
-
-        let sep_color = if is_active {
-            theme::PRIMARY
-        } else {
-            theme::BORDER
-        };
-        let separator = Line::from(Span::styled(
-            "─".repeat(info_rect.width as usize),
-            Style::default().fg(sep_color),
-        ));
-
-        let info_paragraph = Paragraph::new(vec![line1, line2, separator]);
-        frame.render_widget(info_paragraph, info_rect);
-    }
-
-    Some(content_area)
-}
-
-/// Drops whole messages off the front until at most `max` lines remain,
-/// always keeping the last message. One drain, so a long conversation does
-/// not shift the buffer once per dropped message.
-fn trim_front_messages(
-    lines: &mut Vec<Line<'static>>,
-    wrap_flags: &mut Vec<bool>,
-    positions: &mut Vec<(usize, usize)>,
-    max: usize,
-) {
-    let total = lines.len();
-    let last = positions.len().saturating_sub(1);
-    let keep = positions[..last]
-        .iter()
-        .position(|&(line, _)| total - line <= max)
-        .unwrap_or(last);
-    let Some(&(cut, _)) = positions.get(keep) else {
-        return;
-    };
-    if keep == 0 {
-        return;
-    }
-    lines.drain(..cut);
-    wrap_flags.drain(..cut);
-    positions.drain(..keep);
-    for pos in positions.iter_mut() {
-        pos.0 -= cut;
-    }
-}
-
-fn render_conversation_lines(
-    messages: &[ConversationMessage],
-    width: u16,
-    focused_msg_idx: Option<usize>,
-) -> (Vec<Line<'static>>, Vec<(usize, usize)>, Vec<bool>) {
-    use crate::text::wrap_text_with_continuation;
-
-    const MAX_TOTAL_LINES: usize = 10000;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut wrap_flags: Vec<bool> = Vec::new();
-    let mut message_positions: Vec<(usize, usize)> = Vec::new();
-    let content_width = width.saturating_sub(3) as usize;
-    let line_max_width = width.saturating_sub(3) as usize;
-    let mut i = 0;
-
-    macro_rules! push_line {
-        ($line:expr) => {{
-            lines.push($line);
-            wrap_flags.push(false);
-        }};
-    }
-
-    while i < messages.len() {
-        // Anchor the rendered window to the end of the conversation: drop the
-        // earliest messages, not the latest exchange. Trimming only at twice the
-        // cap keeps memory bounded while each trim stays amortized O(1) per line.
-        if lines.len() > 2 * MAX_TOTAL_LINES {
-            trim_front_messages(
-                &mut lines,
-                &mut wrap_flags,
-                &mut message_positions,
-                MAX_TOTAL_LINES,
-            );
-        }
-        let msg = &messages[i];
-
-        if is_tool_only_message(msg) {
-            let group_start = i;
-            let mut tool_uses: Vec<(&str, &str)> = Vec::new();
-            let mut tool_results: Vec<(&str, bool)> = Vec::new();
-
-            while i < messages.len() && is_tool_only_message(&messages[i]) {
-                for block in &messages[i].blocks {
-                    match block {
-                        ConversationBlock::ToolUse {
-                            name,
-                            input_summary,
-                            ..
-                        } => {
-                            tool_uses.push((name.as_str(), input_summary.as_str()));
-                        }
-                        ConversationBlock::ToolResult {
-                            content, is_error, ..
-                        } => {
-                            tool_results.push((content.as_str(), *is_error));
-                        }
-                        _ => {}
-                    }
-                }
-                i += 1;
-            }
-
-            message_positions.push((lines.len(), group_start));
-
-            let is_focused = focused_msg_idx == Some(group_start);
-            if is_focused {
-                push_line!(Line::from(vec![
-                    Span::styled("🔧 ", Style::default()),
-                    Span::styled(
-                        format!("[Tools: {} calls] ", tool_uses.len()),
-                        Style::default().fg(theme::PRIMARY).bold(),
-                    ),
-                    Span::styled("▼", Style::default().fg(theme::META)),
-                ]));
-                push_line!(Line::from(""));
-
-                for (idx, (name, summary)) in tool_uses.iter().enumerate() {
-                    let result_status = tool_results.get(idx).map_or_else(
-                        || Span::raw(""),
-                        |(_, is_err)| {
-                            if *is_err {
-                                Span::styled(" ✗", Style::default().fg(theme::ERROR))
-                            } else {
-                                Span::styled(" ✓", Style::default().fg(theme::SUCCESS))
-                            }
-                        },
-                    );
-
-                    let display = if summary.is_empty() {
-                        format!("  {} {}", name, "")
-                    } else {
-                        format!("  {name} {}", truncate_with_ellipsis(summary, 50))
-                    };
-                    push_line!(Line::from(truncate_spans(
-                        vec![
-                            Span::styled(display, Style::default().fg(theme::PRIMARY)),
-                            result_status,
-                        ],
-                        line_max_width
-                    )));
-                }
-                push_line!(Line::from(""));
-            } else {
-                let mut tool_order: Vec<(&str, usize)> = Vec::new();
-                for (name, _) in &tool_uses {
-                    if let Some(entry) = tool_order.iter_mut().find(|(n, _)| n == name) {
-                        entry.1 += 1;
-                    } else {
-                        tool_order.push((name, 1));
-                    }
-                }
-                let summary: Vec<String> = tool_order
-                    .iter()
-                    .map(|(name, count)| {
-                        if *count > 1 {
-                            format!("{name}×{count}")
-                        } else {
-                            name.to_string()
-                        }
-                    })
-                    .collect();
-
-                let has_error = tool_results.iter().any(|(_, is_err)| *is_err);
-                let status_icon = if has_error { "⚠" } else { "✓" };
-                let status_color = if has_error {
-                    theme::WARNING
-                } else {
-                    theme::SUCCESS
-                };
-
-                push_line!(Line::from(truncate_spans(
-                    vec![
-                        Span::styled("🔧 ", Style::default()),
-                        Span::styled(
-                            format!("[{}] ", summary.join(", ")),
-                            Style::default().fg(theme::PRIMARY),
-                        ),
-                        Span::styled(status_icon, Style::default().fg(status_color)),
-                        Span::styled(" ▶", Style::default().fg(theme::META)),
-                    ],
-                    line_max_width
-                )));
-            }
-
-            push_line!(Line::from(Span::styled(
-                "─".repeat(line_max_width),
-                Style::default().fg(theme::SEPARATOR),
-            )));
-            continue;
-        }
-
-        message_positions.push((lines.len(), i));
-        let (role_style, role_icon) = match msg.role.as_str() {
-            "user" => (Style::default().fg(theme::SUCCESS).bold(), "👤"),
-            "recap" => (Style::default().fg(theme::WARM).bold(), "📝"),
-            "meta" => (Style::default().fg(theme::META).bold(), "⚙"),
-            _ => (Style::default().fg(theme::LABEL).bold(), "🤖"),
-        };
-
-        let mut header_spans = vec![
-            Span::raw(role_icon.to_string()),
-            Span::raw(" "),
-            Span::styled(msg.role.to_uppercase(), role_style),
-        ];
-
-        if let Some(ref ts) = msg.timestamp {
-            header_spans.push(Span::styled(
-                format!("  {ts}"),
-                Style::default().fg(theme::TIME),
-            ));
-        }
-
-        if let Some(ref model) = msg.model {
-            header_spans.push(Span::styled(
-                format!("  [{}]", crate::aggregator::normalize_model_name(model)),
-                Style::default().fg(model_color(model)),
-            ));
-        }
-
-        // Per-turn response latency = gap from the entry that prompted it: a
-        // typed prompt, an injected note or a compaction recap. Goes BEFORE tokens so the eye picks up "how long did
-        // this turn take" before parsing through cache numbers. Only
-        // meaningful for assistant turns; user turns include the human's
-        // thinking time which doesn't belong on the row.
-        if msg.role == "assistant"
-            && let Some(this_ts) = msg.timestamp_utc
-        {
-            let prev_user_ts = messages
-                .iter()
-                .take(i)
-                .rev()
-                .find(|m| matches!(m.role.as_str(), "user" | "meta" | "recap"))
-                .and_then(|m| m.timestamp_utc);
-            if let Some(prev_ts) = prev_user_ts {
-                let gap = (this_ts - prev_ts).num_seconds();
-                if gap > 0 {
-                    let label = if gap < 60 {
-                        format!("{gap}s")
-                    } else if gap < 3600 {
-                        format!("{}m{:02}s", gap / 60, gap % 60)
-                    } else {
-                        format!("{}h{}m", gap / 3600, (gap % 3600) / 60)
-                    };
-                    header_spans.push(Span::styled(
-                        format!("  Δ{label}"),
-                        Style::default().fg(theme::TIME),
-                    ));
-                }
-            }
-        }
-
-        // Per-turn cost over every billed attempt. Skipped when any attempt
-        // is unpriced or the sum is zero. Position:
-        // `seconds → $ → tokens` so cost sits next to its latency.
-        if let Some(cost) = msg
-            .billed
-            .iter()
-            .map(|(key, usage)| {
-                crate::aggregator::CostCalculator::global().calculate_cost(usage, Some(key))
-            })
-            .sum::<Option<f64>>()
-            && cost > 0.0
-        {
-            // `calculate_cost` returned a figure, so the model is priced.
-            header_spans.push(Span::styled(
-                format!("  {}", format_cost(cost, 2)),
-                cost_style_marked(cost, false),
-            ));
-        }
-
-        if let Some((input, output)) = msg.tokens
-            && (input > 0 || output > 0)
-        {
-            // Compact (in:1 out:822) reads as "you sent 1 token" which is a
-            // misleading impression of Claude Code's prompt-cache-heavy
-            // traffic. When there's pane width to spare, append the cache
-            // creation / read split so the reader can attribute the cost.
-            let mut text = format!(
-                "  in:{} out:{}",
-                crate::format_number(input),
-                crate::format_number(output)
-            );
-            if line_max_width >= 90
-                && let Some(usage) =
-                    msg.billed
-                        .iter()
-                        .map(|(_, t)| t)
-                        .cloned()
-                        .reduce(|mut a, b| {
-                            a.merge(&b);
-                            a
-                        })
-            {
-                if usage.cache_creation_tokens > 0 {
-                    text.push_str(&format!(
-                        " cw:{}",
-                        crate::format_number(usage.cache_creation_tokens)
-                    ));
-                }
-                if usage.cache_read_tokens > 0 {
-                    text.push_str(&format!(
-                        " cr:{}",
-                        crate::format_number(usage.cache_read_tokens)
-                    ));
-                }
-            }
-            header_spans.push(Span::styled(text, Style::default().fg(theme::PRIMARY)));
-        }
-
-        push_line!(Line::from(truncate_spans(header_spans, line_max_width)));
-        push_line!(Line::from(""));
-
-        let mut line_count: usize = 0;
-        let max_lines: usize = 100;
-
-        for block in &msg.blocks {
-            if line_count >= max_lines {
-                push_line!(Line::from(Span::styled(
-                    "  ... (truncated)".to_string(),
-                    Style::default().fg(theme::PLACEHOLDER),
-                )));
-                break;
-            }
-
-            match block {
-                ConversationBlock::Text(text) => {
-                    let (hl_lines, hl_flags) = render_text_with_highlighting(
-                        text,
-                        content_width,
-                        max_lines.saturating_sub(line_count),
-                    );
-                    for (hl_line, flag) in hl_lines.into_iter().zip(hl_flags) {
-                        if line_count >= max_lines {
-                            break;
-                        }
-                        lines.push(hl_line);
-                        wrap_flags.push(flag);
-                        line_count += 1;
-                    }
-                }
-                ConversationBlock::Thinking(thinking) => {
-                    let char_count = thinking.chars().count();
-                    let header = format!("💭 Thinking ({char_count} chars)");
-                    push_line!(Line::from(Span::styled(
-                        header,
-                        Style::default()
-                            .fg(theme::THINKING)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                    line_count += 1;
-
-                    let max_thinking_lines = 8;
-                    let truncated: String = thinking.chars().take(500).collect();
-                    let display = if char_count > 500 {
-                        format!("{truncated}...")
-                    } else {
-                        truncated
-                    };
-
-                    let (wrapped, wflags) = wrap_text_with_continuation(&display, content_width);
-                    for (wrapped_line, flag) in
-                        wrapped.into_iter().zip(wflags).take(max_thinking_lines)
-                    {
-                        if line_count >= max_lines {
-                            break;
-                        }
-                        lines.push(Line::from(Span::styled(
-                            format!("  {wrapped_line}"),
-                            Style::default().fg(theme::LABEL),
-                        )));
-                        wrap_flags.push(flag);
-                        line_count += 1;
-                    }
-                }
-                ConversationBlock::ToolUse {
-                    name,
-                    input_summary,
-                    ..
-                } => {
-                    let tool_line = if input_summary.is_empty() {
-                        format!("  [Tool] {name}")
-                    } else {
-                        format!("  [Tool] {name}: {input_summary}")
-                    };
-                    let (wrapped, wflags) =
-                        wrap_text_with_continuation(&tool_line, content_width + 2);
-                    for (wrapped_line, flag) in wrapped.into_iter().zip(wflags).take(2) {
-                        lines.push(Line::from(Span::styled(
-                            wrapped_line,
-                            Style::default().fg(theme::PRIMARY),
-                        )));
-                        wrap_flags.push(flag);
-                        line_count += 1;
-                    }
-                }
-                ConversationBlock::ToolResult {
-                    content, is_error, ..
-                } => {
-                    let result_style = if *is_error {
-                        Style::default().fg(theme::ERROR)
-                    } else {
-                        Style::default().fg(theme::SUCCESS)
-                    };
-                    let prefix = if *is_error { "  [Error]" } else { "  [Result]" };
-                    push_line!(Line::from(Span::styled(prefix.to_string(), result_style)));
-                    line_count += 1;
-
-                    let (result_lines, result_flags) =
-                        render_tool_result_with_highlighting(content, content_width);
-                    for (rl, flag) in result_lines.into_iter().zip(result_flags) {
-                        if line_count >= max_lines {
-                            break;
-                        }
-                        lines.push(rl);
-                        wrap_flags.push(flag);
-                        line_count += 1;
-                    }
-                }
-            }
-        }
-
-        push_line!(Line::from(Span::styled(
-            "─".repeat(width.saturating_sub(2) as usize),
-            Style::default().fg(theme::SEPARATOR),
-        )));
-        i += 1;
-    }
-
-    trim_front_messages(
-        &mut lines,
-        &mut wrap_flags,
-        &mut message_positions,
-        MAX_TOTAL_LINES,
-    );
-
-    // If messages above the window were dropped, prepend a placeholder so
-    // the user can see how many preceding messages are not shown.
-    if let Some(&(_, first_kept_msg)) = message_positions.first()
-        && first_kept_msg > 0
-    {
-        lines.insert(
-            0,
-            Line::from(Span::styled(
-                format!("... ({first_kept_msg} earlier messages)"),
-                Style::default().fg(theme::PLACEHOLDER),
-            )),
-        );
-        wrap_flags.insert(0, false);
-        for pos in &mut message_positions {
-            pos.0 += 1;
-        }
-    }
-
-    (lines, message_positions, wrap_flags)
-}
-
-/// One-line gist of a message for the compact view: first non-empty text,
-/// else the tool calls, else thinking / tool-result markers. Whitespace is
-/// collapsed so the result is always a single line.
-fn compact_message_summary(msg: &ConversationMessage) -> String {
-    for b in &msg.blocks {
-        if let ConversationBlock::Text(t) = b {
-            let one = t.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !one.is_empty() {
-                return one;
-            }
-        }
-    }
-    let tools: Vec<String> = msg
-        .blocks
-        .iter()
-        .filter_map(|b| match b {
-            ConversationBlock::ToolUse {
-                name,
-                input_summary,
-                ..
-            } if input_summary.is_empty() => Some(name.clone()),
-            ConversationBlock::ToolUse {
-                name,
-                input_summary,
-                ..
-            } => Some(format!("{name} {input_summary}")),
-            _ => None,
-        })
-        .collect();
-    if !tools.is_empty() {
-        return format!("⚙ {}", tools.join(" · "));
-    }
-    if matches!(msg.blocks.first(), Some(ConversationBlock::Thinking(_))) {
-        return "💭 thinking".to_string();
-    }
-    for b in &msg.blocks {
-        if let ConversationBlock::ToolResult { content, .. } = b {
-            let one = content.split_whitespace().collect::<Vec<_>>().join(" ");
-            return format!("↳ {one}");
-        }
-    }
-    String::new()
-}
-
-/// Each tool call's name and when it was made, by call id: a result names
-/// its call and how long it ran, though the two sit in different messages.
-type ToolCalls<'a> =
-    std::collections::HashMap<&'a str, (&'a str, Option<chrono::DateTime<chrono::Utc>>)>;
-
-fn tool_calls_by_id(messages: &[ConversationMessage]) -> ToolCalls<'_> {
-    messages
-        .iter()
-        .flat_map(|m| m.blocks.iter().map(move |b| (m, b)))
-        .filter_map(|(m, b)| match b {
-            ConversationBlock::ToolUse { id, name, .. } if !id.is_empty() => {
-                Some((id.as_str(), (name.as_str(), m.timestamp_utc)))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// `0.4s`, `12.3s`, `2m05s`: how long a tool call took to answer.
-fn format_elapsed(d: chrono::Duration) -> String {
-    let ms = d.num_milliseconds().max(0);
-    if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    } else {
-        format!("{}m{:02}s", ms / 60_000, ms / 1000 % 60)
-    }
-}
-
-/// Lines of `text` without its leading / trailing blank lines, and with each
-/// run of blank lines folded to one: the expanded view spends no rows on gaps.
-fn tidy_lines(text: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let blank = line.trim().is_empty();
-        if blank && out.last().is_none_or(|l| l.trim().is_empty()) {
-            continue;
-        }
-        out.push(line);
-    }
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-    out
-}
-
-/// `source` wrapped to `width` with its leading indentation kept on every
-/// piece: code in a tool's output reads by its indentation, which the shared
-/// wrapper drops. A tab counts as four columns; at most half the width goes
-/// to indentation, so a deeply nested line still has room.
-fn wrap_keeping_indent(source: &str, width: usize) -> Vec<String> {
-    let body = source.trim_start();
-    let lead: String = source[..source.len() - body.len()].replace('\t', "    ");
-    let lead: String = lead.chars().take(width / 2).collect();
-    let room = width.saturating_sub(lead.len()).max(8);
-    crate::text::wrap_text_with_continuation(body, room)
-        .0
-        .into_iter()
-        .map(|piece| format!("{lead}{piece}"))
-        .collect()
-}
-
-/// Columns an expanded tool call's fields and output start at: under the
-/// tool's name in its `  ⚙ Name` header.
-const TOOL_BODY_INDENT: &str = "    ";
-
-/// One block of an expanded tool run, with its message's time.
-type ToolStep<'a> = (&'a ConversationBlock, Option<chrono::DateTime<chrono::Utc>>);
-
-/// An expanded tool run, call by call: a call's header carries its result's
-/// status and run time, then the input fields its title does not already
-/// show, then the output. A result whose call sits outside `steps` (in an
-/// preceding message) keeps a header of its own.
-fn push_tool_steps(
-    steps: &[ToolStep<'_>],
-    calls: &ToolCalls<'_>,
-    text_w: usize,
-    lines: &mut Vec<Line<'static>>,
-    flags: &mut Vec<bool>,
-) {
-    let mut shown = vec![false; steps.len()];
-    for (k, &(block, at)) in steps.iter().enumerate() {
-        if shown[k] {
-            continue;
-        }
-        match block {
-            ConversationBlock::ToolUse {
-                id,
-                name,
-                input_summary,
-                input,
-            } => {
-                let answer = steps.iter().enumerate().skip(k + 1).find(|(_, (b, _))| {
-                    matches!(b, ConversationBlock::ToolResult { tool_use_id, .. }
-                        if !id.is_empty() && tool_use_id == id)
-                });
-                let description = input
-                    .iter()
-                    .find(|(key, _)| key == "description")
-                    .map(|(_, v)| v.as_str());
-                let title = description.unwrap_or(input_summary);
-                let mut head = vec![Span::styled(
-                    format!("  ⚙ {name}"),
-                    Style::default().fg(theme::PRIMARY),
-                )];
-                if let Some((r, &(ConversationBlock::ToolResult { is_error, .. }, end))) = answer {
-                    shown[r] = true;
-                    head.extend(result_status_spans(*is_error, at, end));
-                }
-                let used = spans_width(&head) + 2;
-                head.push(Span::styled(
-                    format!(
-                        "  {}",
-                        truncate_with_ellipsis(title, text_w.saturating_sub(used).max(8))
-                    ),
-                    Style::default().fg(theme::VALUE),
-                ));
-                lines.push(Line::from(head));
-                flags.push(false);
-                for (key, value) in input {
-                    if value == title || (description.is_some() && key == "description") {
-                        continue;
-                    }
-                    push_tool_field(key, value, text_w, lines, flags);
-                }
-                if let Some((
-                    _,
-                    &(
-                        ConversationBlock::ToolResult {
-                            content, is_error, ..
-                        },
-                        _,
-                    ),
-                )) = answer
-                {
-                    push_tool_output(content, *is_error, text_w, lines, flags);
-                }
-            }
-            ConversationBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            } => {
-                let call = calls.get(tool_use_id.as_str());
-                let mut head = vec![
-                    Span::styled("  ↳ ", Style::default().fg(theme::META)),
-                    Span::styled(
-                        call.map_or("result", |c| c.0).to_string(),
-                        Style::default().fg(theme::LABEL),
-                    ),
-                ];
-                head.extend(result_status_spans(*is_error, call.and_then(|c| c.1), at));
-                lines.push(Line::from(head));
-                flags.push(false);
-                push_tool_output(content, *is_error, text_w, lines, flags);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// ` ✓ 1.8s`: a result's status, and its run time when both ends are known.
-fn result_status_spans(
-    is_error: bool,
-    start: Option<chrono::DateTime<chrono::Utc>>,
-    end: Option<chrono::DateTime<chrono::Utc>>,
-) -> Vec<Span<'static>> {
-    let (icon, color) = if is_error {
-        ("✗", theme::ERROR)
-    } else {
-        ("✓", theme::SUCCESS)
-    };
-    let mut spans = vec![Span::styled(format!(" {icon}"), Style::default().fg(color))];
-    if let (Some(start), Some(end)) = (start, end) {
-        spans.push(Span::styled(
-            format!(" {}", format_elapsed(end - start)),
-            Style::default().fg(theme::TIME),
-        ));
-    }
-    spans
-}
-
-/// `key: value`, the value wrapped back to the body indent rather than
-/// under itself, so a long command keeps the full width.
-fn push_tool_field(
-    key: &str,
-    value: &str,
-    text_w: usize,
-    lines: &mut Vec<Line<'static>>,
-    flags: &mut Vec<bool>,
-) {
-    let lead = format!("{TOOL_BODY_INDENT}{key}: ");
-    let lead_w = unicode_width::UnicodeWidthStr::width(lead.as_str());
-    let value_style = Style::default().fg(theme::VALUE);
-    for (n, source) in tidy_lines(value).into_iter().enumerate() {
-        // The first line shares its row with the key; the rest start at the indent.
-        let width = if n == 0 {
-            text_w.saturating_sub(lead_w)
-        } else {
-            text_w.saturating_sub(TOOL_BODY_INDENT.len())
-        };
-        for (k, piece) in wrap_keeping_indent(source, width.max(8))
-            .into_iter()
-            .enumerate()
-        {
-            let lead_span = if n == 0 && k == 0 {
-                Span::styled(lead.clone(), Style::default().fg(theme::LABEL))
-            } else {
-                Span::raw(TOOL_BODY_INDENT)
-            };
-            lines.push(Line::from(vec![
-                lead_span,
-                Span::styled(piece, value_style),
-            ]));
-            flags.push(k > 0);
-        }
-    }
-}
-
-/// A result's output under a rule, blank runs folded; `(no output)` if none.
-fn push_tool_output(
-    content: &str,
-    is_error: bool,
-    text_w: usize,
-    lines: &mut Vec<Line<'static>>,
-    flags: &mut Vec<bool>,
-) {
-    let bar = "  │ ";
-    let bar_w = unicode_width::UnicodeWidthStr::width(bar);
-    let text_style = Style::default().fg(if is_error { theme::ERROR } else { theme::VALUE });
-    let rows = tidy_lines(content);
-    if rows.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(bar, Style::default().fg(theme::SEPARATOR)),
-            Span::styled("(no output)", Style::default().fg(theme::PLACEHOLDER)),
-        ]));
-        flags.push(false);
-        return;
-    }
-    for source in rows {
-        let width = text_w.saturating_sub(bar_w).max(8);
-        for (k, piece) in wrap_keeping_indent(source, width).into_iter().enumerate() {
-            lines.push(Line::from(vec![
-                Span::styled(bar, Style::default().fg(theme::SEPARATOR)),
-                Span::styled(piece, text_style),
-            ]));
-            flags.push(k > 0);
-        }
-    }
-}
-
-/// Compact conversation render: one summary line per message, the messages in
-/// `expanded` shown in full inline (accordion). Same return shape as
-/// `render_conversation_lines` so the pane's scroll / selection / search
-/// machinery is mode-agnostic. `focused` marks the cursor row.
-fn render_compact_lines(
-    messages: &[ConversationMessage],
-    width: u16,
-    expanded: &std::collections::HashSet<usize>,
-) -> (Vec<Line<'static>>, Vec<(usize, usize)>, Vec<bool>) {
-    use crate::text::wrap_text_with_continuation;
-    // The pane draws each line behind a 2-column cursor gutter and beside its
-    // scrollbar, as `render_conversation_lines` budgets: a wider line is cut
-    // off at the edge, `…` and all.
-    let inner = width.saturating_sub(3) as usize;
-    // Minimal hang-indent for an expanded message's body: enough to set it off
-    // from the header row without burning width aligning under the content
-    // column (the full alignment wastes ~10 cols, cramping long markdown/code).
-    const BODY_INDENT: &str = "  ";
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut positions: Vec<(usize, usize)> = Vec::new();
-    let mut wrap_flags: Vec<bool> = Vec::new();
-    let calls = tool_calls_by_id(messages);
-
-    // Header prefix (caret + time + role) shared by both branches.
-    let header_prefix = |is_open: bool, msg: &ConversationMessage| {
-        let (role_label, role_style) = if msg.role == "user" {
-            ("You", Style::default().fg(theme::SUCCESS).bold())
-        } else if msg.role == "recap" {
-            // Written by Claude Code when it compacted the context: a summary
-            // of everything above, not something the user said.
-            ("Recap", Style::default().fg(theme::WARM).bold())
-        } else if msg.role == "assistant" {
-            ("AI ", Style::default().fg(theme::LABEL).bold())
-        } else {
-            ("·  ", Style::default().fg(theme::META))
-        };
-        let time = msg
-            .timestamp_utc
-            .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
-            .or_else(|| msg.timestamp.clone())
-            .unwrap_or_default();
-        let (caret, caret_style) = if is_open {
-            ("▾", Style::default().fg(theme::PRIMARY))
-        } else {
-            ("▸", Style::default().fg(theme::META))
-        };
-        let lead = format!("{caret} {time} {role_label} ");
-        let prefix_w = unicode_width::UnicodeWidthStr::width(lead.as_str());
-        let spans = vec![
-            Span::styled(format!("{caret} "), caret_style),
-            Span::styled(format!("{time} "), Style::default().fg(theme::TIME)),
-            Span::styled(format!("{role_label} "), role_style),
-        ];
-        (spans, prefix_w)
-    };
-    let status_span = |any_err: bool| {
-        if any_err {
-            Span::styled(" ✗", Style::default().fg(theme::ERROR))
-        } else {
-            Span::styled(" ✓", Style::default().fg(theme::SUCCESS))
-        }
-    };
-
-    let mut i = 0;
-    while i < messages.len() {
-        let text_w = inner.saturating_sub(BODY_INDENT.len()).max(8);
-
-        // ---- Tool run: group consecutive tool-only messages into one row ----
-        // A long stretch of `⚙ Read · ⚙ Edit · ⚙ Bash …` collapses to a single
-        // `⚙ Read×2 · Edit · Bash ✓` line; expanding shows each call's detail.
-        if is_tool_only_message(&messages[i]) {
-            let group_start = i;
-            let mut uses: Vec<(String, String)> = Vec::new();
-            let mut any_err = false;
-            let mut n_results = 0usize;
-            while i < messages.len() && is_tool_only_message(&messages[i]) {
-                for b in &messages[i].blocks {
-                    match b {
-                        ConversationBlock::ToolUse {
-                            name,
-                            input_summary,
-                            ..
-                        } => uses.push((name.clone(), input_summary.clone())),
-                        ConversationBlock::ToolResult { is_error, .. } => {
-                            any_err |= *is_error;
-                            n_results += 1;
-                        }
-                        _ => {}
-                    }
-                }
-                i += 1;
-            }
-            positions.push((lines.len(), group_start));
-            let is_open = expanded.contains(&group_start);
-            let (mut row, prefix_w) = header_prefix(is_open, &messages[group_start]);
-            let has_status = n_results > 0;
-
-            if uses.len() <= 1 {
-                // Single call: show the tool + its argument inline.
-                let label = uses.first().map_or_else(
-                    || "⚙ (tool)".to_string(),
-                    |(n, a)| {
-                        if a.is_empty() {
-                            format!("⚙ {n}")
-                        } else {
-                            format!("⚙ {n} {a}")
-                        }
-                    },
-                );
-                let budget = inner
-                    .saturating_sub(prefix_w + if has_status { 2 } else { 0 })
-                    .max(8);
-                row.push(Span::styled(
-                    truncate_with_ellipsis(&label, budget),
-                    Style::default().fg(theme::PRIMARY),
-                ));
-            } else {
-                // Multiple calls: name×count counts, e.g. "Read×2 · Edit · Bash".
-                let mut order: Vec<(String, usize)> = Vec::new();
-                for (name, _) in &uses {
-                    if let Some(e) = order.iter_mut().find(|(n, _)| n == name) {
-                        e.1 += 1;
-                    } else {
-                        order.push((name.clone(), 1));
-                    }
-                }
-                let counts = order
-                    .iter()
-                    .map(|(n, c)| {
-                        if *c > 1 {
-                            format!("{n}×{c}")
-                        } else {
-                            n.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let label = format!("⚙ {} tools · {counts}", uses.len());
-                let budget = inner
-                    .saturating_sub(prefix_w + if has_status { 2 } else { 0 })
-                    .max(8);
-                row.push(Span::styled(
-                    truncate_with_ellipsis(&label, budget),
-                    Style::default().fg(theme::PRIMARY),
-                ));
-            }
-            if has_status {
-                row.push(status_span(any_err));
-            }
-            lines.push(Line::from(row));
-            wrap_flags.push(false);
-
-            if is_open {
-                // Uses and results come from separate messages (a result can
-                // even lead the group), so they keep message order and pair
-                // up through `calls` by id rather than by position.
-                let steps: Vec<ToolStep<'_>> = messages[group_start..i]
-                    .iter()
-                    .flat_map(|m| m.blocks.iter().map(move |b| (b, m.timestamp_utc)))
-                    .collect();
-                push_tool_steps(&steps, &calls, text_w, &mut lines, &mut wrap_flags);
-            }
-            continue;
-        }
-
-        // ---- Text / mixed message ----
-        let msg = &messages[i];
-        positions.push((lines.len(), i));
-        let is_open = expanded.contains(&i);
-        let (mut row, prefix_w) = header_prefix(is_open, msg);
-        let summary = compact_message_summary(msg);
-        let budget = inner.saturating_sub(prefix_w).max(8);
-        row.push(Span::styled(
-            truncate_with_ellipsis(&summary, budget),
-            Style::default().fg(theme::SNIPPET),
-        ));
-        lines.push(Line::from(row));
-        wrap_flags.push(false);
-
-        if !is_open {
-            i += 1;
-            continue;
-        }
-
-        // Text renders in place; each stretch of tool blocks between texts
-        // renders as one run, so a call there still pairs with its result.
-        let mut steps: Vec<ToolStep<'_>> = Vec::new();
-        for block in &msg.blocks {
-            match block {
-                ConversationBlock::Text(t) | ConversationBlock::Thinking(t) => {
-                    push_tool_steps(&steps, &calls, text_w, &mut lines, &mut wrap_flags);
-                    steps.clear();
-                    if t.trim().is_empty() {
-                        continue;
-                    }
-                    let dim = matches!(block, ConversationBlock::Thinking(_));
-                    let (wrapped, _) = wrap_text_with_continuation(t, text_w);
-                    for (wi, wl) in wrapped.iter().enumerate() {
-                        let style = if dim {
-                            Style::default().fg(theme::THINKING)
-                        } else {
-                            Style::default()
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("{BODY_INDENT}{wl}"),
-                            style,
-                        )));
-                        wrap_flags.push(wi > 0);
-                    }
-                }
-                ConversationBlock::ToolUse { .. } | ConversationBlock::ToolResult { .. } => {
-                    steps.push((block, msg.timestamp_utc));
-                }
-            }
-        }
-        push_tool_steps(&steps, &calls, text_w, &mut lines, &mut wrap_flags);
-        i += 1;
-    }
-    (lines, positions, wrap_flags)
-}
-
-fn draw_summary(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use ratatui::widgets::{Clear, Wrap};
-
-    frame.render_widget(Clear, area);
-
-    let target_info = match &state.summary_type {
-        Some(SummaryType::Session(session)) => {
-            let time = session
-                .day_first_timestamp
-                .with_timezone(&Local)
-                .format("%H:%M");
-            format!("{} @ {}", session.project_name, time)
-        }
-        Some(SummaryType::Day(day)) => day.date.format("%Y-%m-%d").to_string(),
-        None => String::new(),
-    };
-
-    // `t` (resume title) only applies to a session summary; a day summary has no
-    // single .jsonl to title, so it's omitted from the day-summary footer.
-    let is_session = matches!(state.summary_type, Some(SummaryType::Session(_)));
-    let mut actions = vec![("q", "close"), ("↑↓", "scroll"), ("r", "regenerate")];
-    if is_session {
-        actions.push(("t", "write-title"));
-    }
-    let title = if state.generating_summary {
-        format!(" Generating: {target_info} ")
-    } else if target_info.is_empty() {
-        " Summary ".to_string()
-    } else {
-        format!(" {target_info} ")
-    };
-
-    // Keys on the bottom border, where every other popup puts them; the title
-    // carried them here and the bottom border sat empty.
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(
-            title,
-            Style::default().fg(theme::PRIMARY).bold(),
-        ))
-        .border_style(Style::default().fg(theme::PRIMARY));
-    if !state.generating_summary {
-        block = block.title_bottom(popup_hints(&mut state.layout, area, &actions));
-    }
-
-    let inner = block.inner(area);
-    state.layout.summary_popup_area = Some(area);
-    frame.render_widget(block, area);
-
-    if state.generating_summary {
-        let f = state.animation_frame;
-        let slow = f / 2;
-
-        let star_chars = ['·', '✢', '✳', '✶', '✻', '✽'];
-
-        let messages = [
-            "Analyzing conversation",
-            "Summarizing insights",
-            "Distilling patterns",
-            "Synthesizing context",
-            "Processing thoughts",
-        ];
-        let msg_idx = (slow / 30) % messages.len();
-        let msg = messages[msg_idx];
-
-        let make_starfield = |width: usize, offset: usize| -> Vec<Span> {
-            (0..width)
-                .map(|i| {
-                    let seed = (i * 17 + offset) % 97;
-                    let twinkle = (slow + seed) % 48;
-                    let (ch, intensity) = if seed.is_multiple_of(7) {
-                        let char_idx = (twinkle / 8) % star_chars.len();
-                        match twinkle {
-                            0..=8 => (star_chars[char_idx], 1.0),
-                            9..=20 => (star_chars[(char_idx + 1) % star_chars.len()], 0.7),
-                            21..=32 => ('·', 0.4),
-                            _ => (' ', 0.0),
-                        }
-                    } else {
-                        (' ', 0.0)
-                    };
-                    let color = theme::primary_with_intensity(intensity);
-                    Span::styled(ch.to_string(), Style::default().fg(color))
-                })
-                .collect()
-        };
-
-        let spinner_idx = (slow / 4) % star_chars.len();
-        let spinner: Vec<Span> = (0..6)
-            .map(|i| {
-                let frame_idx = (spinner_idx + 6 - i) % star_chars.len();
-                let intensity = 1.0 - (i as f32 * 0.15);
-                let color = theme::primary_with_intensity(intensity as f64);
-                Span::styled(
-                    format!(" {}", star_chars[frame_idx]),
-                    Style::default().fg(color),
-                )
-            })
-            .collect();
-
-        let wave_msg: Vec<Span> = msg
-            .chars()
-            .enumerate()
-            .map(|(i, c)| {
-                let wave = ((slow as f32 * 0.12 + i as f32 * 0.25).sin() * 0.25 + 0.75) as f64;
-                let color = theme::primary_with_intensity(wave);
-                Span::styled(c.to_string(), Style::default().fg(color))
-            })
-            .collect();
-
-        let dots_phase = (slow / 6) % 4;
-        let dots_spans: Vec<Span> = (0..3)
-            .map(|i| {
-                let visible = i < dots_phase;
-                let intensity = if visible { 0.6 } else { 0.15 };
-                let color = theme::primary_with_intensity(intensity);
-                Span::styled(".", Style::default().fg(color))
-            })
-            .collect();
-
-        let width = inner.width as usize;
-        let center_y = inner.height / 2;
-
-        let lines: Vec<Line> = vec![
-            Line::from(make_starfield(width, 0)),
-            Line::from(make_starfield(width, 33)),
-            Line::from(vec![]),
-            Line::from(spinner).alignment(ratatui::layout::Alignment::Center),
-            Line::from(vec![]),
-            {
-                let mut msg_line = wave_msg;
-                msg_line.extend(dots_spans);
-                Line::from(msg_line).alignment(ratatui::layout::Alignment::Center)
-            },
-            Line::from(vec![]),
-            Line::from(make_starfield(width, 66)),
-            Line::from(make_starfield(width, 99)),
-        ];
-
-        let total_lines = lines.len() as u16;
-        let start_y = center_y.saturating_sub(total_lines / 2);
-
-        let text_area = Rect {
-            x: inner.x,
-            y: inner.y.saturating_add(start_y),
-            width: inner.width,
-            height: inner.height.saturating_sub(start_y),
-        };
-
-        let loading = Paragraph::new(lines);
-        frame.render_widget(loading, text_area);
-        return;
-    }
-
-    let padded_inner = Rect {
-        x: inner.x + 1,
-        y: inner.y,
-        width: inner.width.saturating_sub(1),
-        height: inner.height,
-    };
-
-    // Clamp first in its own borrow scope so the content is never cloned
-    // per frame just to satisfy the later `set_summary_scroll` call.
-    let lines = summary_lines(&state.summary_content);
-    let max_scroll = {
-        let paragraph = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
-        paragraph
-            .line_count(padded_inner.width)
-            .saturating_sub(padded_inner.height as usize)
-    };
-    state.set_summary_scroll(state.summary_scroll().min(max_scroll));
-
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((state.summary_scroll() as u16, 0));
-    frame.render_widget(paragraph, padded_inner);
-}
-
-/// The AI summary prompt asks for markdown, so the popup has to render it —
-/// `## Goal` and `**none**` shown as source put the markup in front of the
-/// reader. Handles the three shapes that prompt produces: `##` headings,
-/// `**bold**` runs, and `-` bullets.
-fn summary_lines(text: &str) -> Vec<Line<'static>> {
-    text.lines().map(summary_line).collect()
-}
-
-fn summary_line(raw: &str) -> Line<'static> {
-    let trimmed = raw.trim_start();
-    let indent = &raw[..raw.len() - trimmed.len()];
-
-    if let Some(rest) = trimmed
-        .strip_prefix("## ")
-        .or_else(|| trimmed.strip_prefix("# "))
-    {
-        return Line::from(Span::styled(
-            format!("{indent}{}", rest.trim()),
-            Style::default().fg(theme::PRIMARY).bold(),
-        ));
-    }
-    // `-` and `*` both appear; a bullet glyph reads as a list without the
-    // marker competing with the `**bold**` runs on the same line.
-    let (prefix, body) = match trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-    {
-        Some(rest) => (format!("{indent}• "), rest),
-        None => (indent.to_string(), trimmed),
-    };
-
-    let mut spans = vec![Span::styled(prefix, Style::default().fg(theme::LABEL))];
-    spans.extend(bold_runs(body));
-    Line::from(spans)
-}
-
-/// Splits on `**` pairs. An unmatched `**` stays literal rather than turning
-/// the rest of the line bold — a truncated generation must not restyle it all.
-fn bold_runs(body: &str) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find("**") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("**") else { break };
-        if open > 0 {
-            spans.push(Span::raw(rest[..open].to_string()));
-        }
-        spans.push(Span::styled(
-            after[..close].to_string(),
-            Style::default().fg(theme::TEXT_BRIGHT).bold(),
-        ));
-        rest = &after[close + 2..];
-    }
-    if !rest.is_empty() {
-        spans.push(Span::raw(rest.to_string()));
-    }
-    spans
-}
-
 /// Bar length for the compact Breakdown columns. A non-zero share always gets
 /// at least one block: rounding a small share down to zero leaves a blank
 /// where every other row has a bar, which reads as a broken column rather than
@@ -6236,13 +1509,140 @@ fn breakdown_bar_len(pct: f64) -> usize {
 /// so they present at one consistent size instead of three ad-hoc rectangles.
 /// Centered in `area`, clamped to fit smaller terminals; the row count fits the
 /// stats plus a recent-conversation preview without immediate scrolling.
-pub(super) fn detail_popup_area(area: Rect) -> Rect {
+pub(super) fn detail_popup_area(area: Rect, body: Rect) -> Placement {
     // Width clears the Insights `Sessions` row, whose rate figures plus the
     // subagent suffix are the longest line any of the three popups compose.
     // `insights_detail_metrics_fit_the_popup_width` pins it.
-    let width = 104u16.min(area.width.saturating_sub(4));
-    let height = 36u16.min(area.height.saturating_sub(4));
-    centered(area, width, height)
+    popup_frame(area, body, 104, 36)
+}
+
+/// `line` cut into lines no wider than `width`, each break after the last
+/// item gap that fits past the indent, else the last space (or mid-word when
+/// none does), every line after the first starting `indent` columns in. A
+/// fitting line is untouched.
+pub(crate) fn wrap_line<'a>(line: Line<'a>, width: usize, indent: usize) -> Vec<Line<'a>> {
+    use unicode_width::UnicodeWidthChar;
+    if spans_width(&line.spans) <= width || width == 0 {
+        return vec![line];
+    }
+    // An indent that leaves too little room would wrap a word per line.
+    let indent = if indent + 8 > width { 0 } else { indent };
+    let cells: Vec<(char, Style)> = line
+        .spans
+        .iter()
+        .flat_map(|sp| sp.content.chars().map(move |c| (c, sp.style)))
+        .collect();
+    let line_style = line.style;
+    let to_line = |cells: &[(char, Style)]| -> Line<'a> {
+        let mut spans: Vec<Span<'a>> = Vec::new();
+        for &(c, style) in cells {
+            match spans.last_mut() {
+                Some(last) if last.style == style => last.content.to_mut().push(c),
+                _ => spans.push(Span::styled(c.to_string(), style)),
+            }
+        }
+        Line::from(spans).style(line_style)
+    };
+    let cw = |c: char| c.width().unwrap_or(0);
+    let mut out = Vec::new();
+    let mut current: Vec<(char, Style)> = Vec::new();
+    let mut lead = 0;
+    for cell in cells {
+        let used: usize = current.iter().map(|(c, _)| cw(*c)).sum();
+        if used + cw(cell.0) > width && current.len() > lead {
+            // On the first line a break waits for the value column, so a
+            // label is never left alone with its value pushed down.
+            let floor = if out.is_empty() { indent } else { lead };
+            // A gap of two spaces, a `·` or a `|` parts whole items; a lone space
+            // may sit between a label and its value. An item gap leaving most
+            // of the line empty gives way to the last space.
+            let tail = current.get(floor..).unwrap_or_default();
+            let item_gap = (1..tail.len())
+                .rev()
+                .find(|&i| tail[i].0 == ' ' && matches!(tail[i - 1].0, ' ' | '·' | '|'))
+                .filter(|&i| 2 * (floor + i) >= width);
+            let split = item_gap
+                .or_else(|| tail.iter().rposition(|(c, _)| *c == ' '))
+                .map_or(current.len(), |i| floor + i + 1);
+            let rest = current.split_off(split);
+            out.push(to_line(&current));
+            current = vec![(' ', Style::default()); indent];
+            current.extend(rest.into_iter().skip_while(|(c, _)| *c == ' '));
+            lead = indent;
+        }
+        current.push(cell);
+    }
+    out.push(to_line(&current));
+    out
+}
+
+/// Where a wrapped line continues: under the value of a `  Label    value`
+/// row (the first text after a two-space gap near the left), else two
+/// columns past the line's own indent.
+pub(crate) fn hanging_indent(line: &Line) -> usize {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let lead = chars.iter().take_while(|c| **c == ' ').count();
+    (lead + 1..chars.len().min(lead + LABEL_COL_MAX))
+        .find(|&i| {
+            chars[i] != ' ' && chars[i - 1] == ' ' && chars.get(i.wrapping_sub(2)) == Some(&' ')
+        })
+        .unwrap_or(lead + 2)
+}
+
+/// Each line wrapped to `width`, continuing under its own value column, so a
+/// narrow popup keeps every figure instead of cutting the row.
+pub(crate) fn wrap_hanging<'a>(lines: Vec<Line<'a>>, width: usize) -> Vec<Line<'a>> {
+    lines
+        .into_iter()
+        .flat_map(|l| {
+            let indent = hanging_indent(&l);
+            wrap_line(l, width, indent)
+        })
+        .collect()
+}
+
+/// The widest label a `  Label    value` row puts before its value.
+const LABEL_COL_MAX: usize = 16;
+
+/// Where a popup sits: centred with a margin, or over the whole body (see
+/// `LayoutAreas::popup_body`) on a screen with no edges to spare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    Centered(Rect),
+    Body(Rect),
+}
+
+impl Placement {
+    pub(super) fn rect(self) -> Rect {
+        match self {
+            Self::Centered(r) | Self::Body(r) => r,
+        }
+    }
+}
+
+/// Where a popup wanting `width` x `height` goes: centred with a margin, or
+/// the whole `body` when the width does not fit with that margin.
+pub(super) fn popup_frame(area: Rect, body: Rect, width: u16, height: u16) -> Placement {
+    if width + 4 > area.width {
+        Placement::Body(body)
+    } else {
+        Placement::Centered(centered(
+            area,
+            width,
+            height.min(area.height.saturating_sub(4)),
+        ))
+    }
+}
+
+/// A small dialog (a list or one input line) centred with its own height,
+/// narrowed to keep a margin: filling the body would leave it mostly empty.
+fn dialog_area(area: Rect, width: u16, height: u16) -> Rect {
+    centered(
+        area,
+        width.min(area.width.saturating_sub(4)),
+        height.min(area.height.saturating_sub(4)),
+    )
 }
 
 /// The filled part of a `width`-cell bar, `filled` capped at `width`.
@@ -6330,6 +1730,49 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+// The canonical per-session lifetime aggregate lives in the aggregator (single
+// source of truth shared with MCP); the TUI just indexes it.
+use crate::aggregator::{SessionCumulative, compute_session_cumulative};
+
+/// Records where each `(first line, height)` cursor row of a bordered,
+/// scrolled popup lands on screen, clipped to the visible lines.
+fn record_cursor_rows(state: &mut AppState, popup: Rect, rows: &[(usize, usize)], scroll: usize) {
+    let visible = usize::from(popup.height.saturating_sub(2));
+    for (i, &(start, height)) in rows.iter().enumerate() {
+        let top = start.max(scroll);
+        let bottom = (start + height).min(scroll + visible);
+        if top >= bottom {
+            continue;
+        }
+        let y = popup.y + 1 + u16::try_from(top - scroll).unwrap_or(u16::MAX);
+        let h = u16::try_from(bottom - top).unwrap_or(u16::MAX);
+        let area = Rect::new(popup.x + 1, y, popup.width.saturating_sub(2), h);
+        state.layout.cursor_row_areas.push((i, area));
+    }
+}
+
+/// `YYYY-MM` → `YY-MM`: the year stays, so a year boundary is unambiguous.
+fn short_month(month: &str) -> String {
+    month.split_once('-').map_or_else(
+        || "??".to_string(),
+        |(y, m)| format!("{}-{m}", y.get(2..).unwrap_or(y)),
+    )
+}
+
+/// `just now`, `12m ago`, `3h ago`, `5d ago`: the Live list's age vocabulary.
+fn relative_age(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        "just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
 /// `+N / -M lines`, added and removed coloured like a diff. One home so the
 /// Session / Insights / Project popups cannot drift in format.
 fn churn_line(
@@ -6352,2491 +1795,38 @@ fn churn_line(
     ])
 }
 
-/// The Tokens row's share run by subagents, which the row's own figures leave
-/// out; empty when the session launched none.
-fn subagent_tokens_span(
-    subagents: crate::aggregator::SubagentSpend,
-    label_style: Style,
-) -> Span<'static> {
-    if subagents.count == 0 {
-        return Span::raw("");
-    }
-    Span::styled(
-        format!(
-            "  + subagents work:{}",
-            crate::format_number(subagents.work_tokens)
-        ),
-        label_style,
-    )
-}
-
-/// The popup's Cost row: the session plus the subagents it launched, split
-/// out only when there are any.
-fn cost_line(
-    total: f64,
-    total_unpriced: bool,
-    own: f64,
-    own_unpriced: bool,
-    subagents: crate::aggregator::SubagentSpend,
-    label_style: Style,
-) -> Line<'static> {
-    let mut spans = vec![
-        Span::styled("  Cost      ", label_style),
-        Span::styled(
-            format_cost_marked(total, total_unpriced, 2),
-            cost_style_marked(total, total_unpriced),
-        ),
-    ];
-    if subagents.count > 0 {
-        spans.push(Span::styled(
-            format!(
-                "  (session {} + subagents {})",
-                format_cost_marked(own, own_unpriced, 2),
-                format_cost_marked(subagents.cost, subagents.unpriced, 2)
-            ),
-            label_style,
-        ));
-    }
-    Line::from(spans)
-}
-
-fn draw_session_detail(
-    frame: &mut Frame,
-    area: Rect,
-    session: &crate::aggregator::SessionInfo,
-    footer: Line<'static>,
-    is_pinned: bool,
-    scroll: usize,
-    project_labels: &std::collections::HashMap<String, String>,
-    session_titles: &std::collections::HashMap<std::path::PathBuf, String>,
-    cumulative: &SessionCumulative,
-    day_subagents: crate::aggregator::SubagentSpend,
-    // `(pid, status, started_at)` to append as a "Process" row. Set only
-    // when the popup is opened from the Live tab; daily-tab opens pass None.
-    live_extra: Option<&(u32, String, String)>,
-    // Last few `(role, one-line text)` messages for the "Recent conversation"
-    // section. `None` = still loading (shows "Loading…").
-    recent: Option<&[(String, String)]>,
-    // Verified `claude -r` cd target (`AppState::resume_dir`); `None` renders
-    // an honest "unknown" line instead of a guessed path.
-    resume_dir: Option<&std::path::Path>,
-    cache: Option<&crate::session_state::CacheTail>,
-) -> Rect {
-    use ratatui::widgets::Clear;
-
-    // Shared size with the Dashboard / Insights detail popups (see
-    // `detail_popup_area`) so the three present identically.
-    let popup_area = detail_popup_area(area);
-    let popup_width = popup_area.width;
-
-    frame.render_widget(Clear, popup_area);
-
-    // Use day_* bounds so Time / Duration reflect the selected day's slice
-    // (other fields in this popup — tokens, cost, tools — are also day-only).
-    let session_start = session.day_first_timestamp.with_timezone(&chrono::Local);
-    let end = session.day_last_timestamp.with_timezone(&chrono::Local);
-    let duration_mins = session.day_duration_mins();
-    let duration_str = crate::text::format_duration_mins(duration_mins);
-
-    let cache_write: u64 = session
-        .day_tokens_by_model
-        .values()
-        .map(|t| t.cache_creation_tokens)
-        .sum();
-    let cache_read: u64 = session
-        .day_tokens_by_model
-        .values()
-        .map(|t| t.cache_read_tokens)
-        .sum();
-    let work_tokens = session.work_tokens();
-    let total_tokens = work_tokens + cache_write + cache_read;
-
-    let calculator = crate::aggregator::CostCalculator::global();
-    let own_cost: f64 = session.cost(calculator);
-    let own_unpriced = session.has_unpriced_model(calculator);
-    let cost = own_cost + day_subagents.cost;
-    let unpriced = own_unpriced || day_subagents.unpriced;
-
-    let model_name = session.model.as_ref().map_or_else(
-        || "?".to_string(),
-        |m| {
-            let normalized = crate::aggregator::normalize_model_name(m);
-            if normalized == "Other" {
-                m.clone()
-            } else {
-                normalized
-            }
-        },
-    );
-    let model_clr = session
-        .model
-        .as_ref()
-        .map_or(theme::LABEL, |m| model_color(m));
-
-    let label_style = Style::default().fg(theme::LABEL);
-
-    let mut lines: Vec<Line> = Vec::new();
-
-    // Header: project#branch [Model]  tokens $cost
-    let mut header = vec![Span::raw("  ")];
-    if is_pinned {
-        header.push(Span::styled("* ", Style::default().fg(theme::WARNING)));
-    }
-    let marker = if session.is_continued { "» " } else { "" };
-    if !marker.is_empty() {
-        header.push(Span::styled(marker, Style::default().fg(theme::PRIMARY)));
-    }
-    let project_label = project_labels
-        .get(&session.project_name)
-        .cloned()
-        .unwrap_or_else(|| shorten_project(&session.project_name).to_string());
-    header.push(Span::styled(
-        project_label,
-        Style::default().fg(theme::PROJECT).bold(),
-    ));
-    if let Some(ref branch) = session.git_branch {
-        let short = branch.split('/').next_back().unwrap_or(branch);
-        header.push(Span::styled(
-            format!("#{short}"),
-            Style::default().fg(theme::BRANCH),
-        ));
-    }
-    header.push(Span::styled(
-        format!("  [{model_name}]"),
-        Style::default().fg(model_clr),
-    ));
-    // No token figure on the header: it would duplicate the labelled value
-    // in the `[Today]` block below and read ambiguous whenever the session
-    // spans more days than the displayed value.
-    lines.push(Line::from(header));
-
-    let summary_text = resolved_title(session_titles, session).unwrap_or("—");
-    lines.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(summary_text, Style::default().fg(theme::TEXT_BRIGHT)),
-    ]));
-
-    // Recent conversation: last few user/assistant text messages, one line
-    // each, oldest-first (newest sits next to the stats below). `None` = the
-    // background load hasn't returned yet; an empty result skips the section.
-    let show_recent = recent.is_none_or(|r| !r.is_empty());
-    if show_recent {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Recent conversation",
-            Style::default().fg(theme::PRIMARY).bold(),
-        )));
-        match recent {
-            None => lines.push(Line::from(Span::styled("    Loading…", label_style))),
-            Some(msgs) => {
-                let avail = popup_width.saturating_sub(2).saturating_sub(6) as usize;
-                for (role, text) in msgs {
-                    let is_user = role == "user";
-                    let glyph_style = if is_user {
-                        Style::default().fg(theme::PRIMARY)
-                    } else {
-                        Style::default().fg(theme::LABEL)
-                    };
-                    let text_style = Style::default().fg(theme::SNIPPET);
-                    let glyph = if is_user { "❯" } else { "⬡" };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("    {glyph} "), glyph_style),
-                        Span::styled(truncate_with_ellipsis(text, avail), text_style),
-                    ]));
-                }
-            }
-        }
-    }
-    lines.push(Line::from(""));
-
-    // Time
-    let time_display = if session_start.date_naive() == end.date_naive() {
-        format!(
-            "{}–{}  {}",
-            session_start.format("%Y-%m-%d %H:%M"),
-            end.format("%H:%M"),
-            duration_str,
-        )
-    } else {
-        format!(
-            "{}–{}  {}",
-            session_start.format("%Y-%m-%d %H:%M"),
-            end.format("%Y-%m-%d %H:%M"),
-            duration_str,
-        )
-    };
-    lines.push(Line::from(vec![
-        Span::styled("  Time      ", label_style),
-        Span::styled(time_display, Style::default().fg(theme::VALUE)),
-    ]));
-
-    // Multi-day span line: only render when the session is active on more
-    // than one day, so single-day sessions stay compact.
-    if cumulative.days > 1
-        && let Some(earliest) = cumulative.earliest_start
-    {
-        let started = earliest.with_timezone(&chrono::Local).format("%Y-%m-%d");
-        let total_h = cumulative.total_work_mins / 60;
-        let total_m = cumulative.total_work_mins % 60;
-        let total_dur = if total_h > 0 {
-            format!("{total_h}h{total_m}m")
-        } else {
-            format!("{total_m}m")
-        };
-        lines.push(Line::from(vec![
-            Span::styled("  Session   ", label_style),
-            Span::styled(
-                format!(
-                    "started {started} · {days} days · {total_dur} total",
-                    days = cumulative.days
-                ),
-                Style::default().fg(theme::VALUE),
-            ),
-        ]));
-    }
-
-    // Live-process metadata (pid / status / started-at) appears alongside
-    // the time / location / resume block — it's runtime context, naturally
-    // grouped with "where / what / how to re-attach" rather than buried
-    // under the stats and Tools list.
-    if let Some((pid, status, started)) = live_extra {
-        lines.push(Line::from(vec![
-            Span::styled("  Process   ", label_style),
-            Span::styled(format!("pid {pid}"), Style::default().fg(theme::PRIMARY)),
-            Span::styled(format!("  status: {status}"), label_style),
-            if !started.is_empty() {
-                Span::styled(format!("  started {started}"), label_style)
-            } else {
-                Span::raw("")
-            },
-        ]));
-    }
-
-    // Directory + ID + Resume command sit immediately under the session
-    // header so the copy-pasteable resume command is reachable without
-    // scrolling past the variable-length Tools list below.
-    let dir_label = "  Directory ";
-    let dir_value = session.project_name.as_str();
-    let dir_inner_w = popup_width.saturating_sub(2) as usize;
-    let dir_avail = dir_inner_w.saturating_sub(dir_label.chars().count());
-    if dir_value.chars().count() <= dir_avail {
-        lines.push(Line::from(vec![
-            Span::styled(dir_label, label_style),
-            Span::styled(dir_value, Style::default().fg(theme::VALUE)),
-        ]));
-    } else {
-        let cont_indent: String = std::iter::repeat_n(' ', dir_label.chars().count()).collect();
-        let mut chunks: Vec<String> = Vec::new();
-        let mut current = String::new();
-        let mut current_w = 0usize;
-        for ch in dir_value.chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if current_w + cw > dir_avail && !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
-                current_w = 0;
-            }
-            current.push(ch);
-            current_w += cw;
-        }
-        if !current.is_empty() {
-            chunks.push(current);
-        }
-        for (i, chunk) in chunks.iter().enumerate() {
-            let prefix = if i == 0 {
-                dir_label.to_string()
-            } else {
-                cont_indent.clone()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(prefix, label_style),
-                Span::styled(chunk.clone(), Style::default().fg(theme::VALUE)),
-            ]));
-        }
-    }
-
-    // Session ID + resume command. Cowork audit.jsonl files all share the
-    // file stem `audit`, so prefer `cliSessionId` from sibling metadata —
-    // and skip the `claude -r` resume command entirely since Cowork sessions
-    // run in a sandbox VM that the local CLI cannot attach to.
-    let is_cowork = crate::infrastructure::is_cowork_audit_path(&session.file_path);
-    let session_id: String = crate::infrastructure::cowork_session_id(&session.file_path)
-        .or_else(|| {
-            session
-                .file_path
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .map(std::string::ToString::to_string)
-        })
-        .unwrap_or_else(|| "-".to_string());
-    lines.push(Line::from(vec![
-        Span::styled("  ID        ", label_style),
-        Span::styled(session_id.clone(), Style::default().fg(theme::VALUE)),
-    ]));
-    lines.push(Line::from(vec![Span::styled("  Resume    ", label_style)]));
-    let acc_style = Style::default().fg(theme::ACCENT);
-    if is_cowork {
-        lines.push(Line::from(vec![Span::styled(
-            "    (Cowork — re-open from Claude Desktop)",
-            Style::default().fg(theme::LABEL),
-        )]));
-    } else if let Some(dir) = resume_dir {
-        // The same verified dir the `y` copy uses — display and clipboard
-        // can never disagree on the target.
-        let resume_cmd = crate::shell::resume_command(&dir.to_string_lossy(), &session_id);
-        let inner_w = popup_width.saturating_sub(2) as usize;
-        let avail = inner_w.saturating_sub(4);
-        if resume_cmd.chars().count() <= avail {
-            lines.push(Line::from(vec![Span::styled(
-                format!("    {resume_cmd}"),
-                acc_style,
-            )]));
-        } else {
-            let parts: Vec<&str> = resume_cmd.split(" && ").collect();
-            for (i, part) in parts.iter().enumerate() {
-                let suffix = if i + 1 < parts.len() { " && \\" } else { "" };
-                let prefix = if i == 0 { "    " } else { "      " };
-                lines.push(Line::from(vec![Span::styled(
-                    format!("{prefix}{part}{suffix}"),
-                    acc_style,
-                )]));
-            }
-        }
-    } else {
-        // No witness verified the storage dir (or it was deleted) — say so
-        // rather than print a cd that silently fails to find the session.
-        lines.push(Line::from(vec![Span::styled(
-            "    (resume dir unknown — use the `claude --resume` picker)",
-            Style::default().fg(theme::LABEL),
-        )]));
-    }
-    if let Some(tail) = cache {
-        lines.push(detail_cache_line(tail, chrono::Utc::now(), label_style));
-    }
-    lines.push(Line::from(""));
-
-    let multi_day = cumulative.days > 1;
-    let section_style = Style::default()
-        .fg(theme::PRIMARY)
-        .add_modifier(Modifier::BOLD);
-
-    // Multi-day: split per-day vs lifetime. Header carries the slice's
-    // actual date (past-day Daily / Live overrides where latest activity
-    // isn't today would lie if hardcoded "[Today]"). Single-day skips.
-    if multi_day {
-        let slice_date = session
-            .day_first_timestamp
-            .with_timezone(&Local)
-            .date_naive();
-        let today = Local::now().date_naive();
-        let day_label = if slice_date == today {
-            "  [Today]".to_string()
-        } else {
-            slice_date.format("  [%Y-%m-%d (%a)]").to_string()
-        };
-        lines.push(Line::from(Span::styled(day_label, section_style)));
-    }
-    lines.push(Line::from(vec![
-        Span::styled("  Turns     ", label_style),
-        Span::styled(
-            turns_text(
-                session.day_prompts,
-                session.day_assistant_msgs,
-                session.day_user_msgs,
-            ),
-            Style::default().fg(theme::PRIMARY),
-        ),
-    ]));
-    lines.push(churn_line("  Edits     ", session.line_churn, label_style));
-    // Surface `work` (= input + output) alongside `total` so the popup's
-    // headline number lines up with the session row's token column. The
-    // row shows work tokens because cache reads inflate the total by 100x+
-    // on heavy cache hit; pairing the two lets the reader see both the
-    // "conversation size" and the cache-inclusive grand total at a glance.
-    lines.push(Line::from(vec![
-        Span::styled("  Tokens    ", label_style),
-        Span::styled(
-            format!("work:{}", crate::format_number(work_tokens)),
-            Style::default().fg(theme::PRIMARY),
-        ),
-        Span::styled(
-            format!("  total:{}", crate::format_number(total_tokens)),
-            label_style,
-        ),
-        Span::styled(
-            format!(
-                "  in:{} out:{} cw:{} cr:{}",
-                crate::format_number(session.day_input_tokens),
-                crate::format_number(session.day_output_tokens),
-                crate::format_number(cache_write),
-                crate::format_number(cache_read),
-            ),
-            label_style,
-        ),
-        subagent_tokens_span(day_subagents, label_style),
-    ]));
-    lines.push(cost_line(
-        cost,
-        unpriced,
-        own_cost,
-        own_unpriced,
-        day_subagents,
-        label_style,
-    ));
-
-    if multi_day {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("  [All days]", section_style)));
-        lines.push(Line::from(vec![
-            Span::styled("  Turns     ", label_style),
-            Span::styled(
-                turns_text(
-                    cumulative.prompts,
-                    cumulative.assistant_msgs,
-                    cumulative.user_msgs,
-                ),
-                Style::default().fg(theme::PRIMARY),
-            ),
-        ]));
-        lines.push(churn_line(
-            "  Edits     ",
-            cumulative.line_churn,
-            label_style,
-        ));
-        let cum_work = cumulative.input_tokens + cumulative.output_tokens;
-        let cum_total = cum_work + cumulative.cache_creation + cumulative.cache_read;
-        lines.push(Line::from(vec![
-            Span::styled("  Tokens    ", label_style),
-            Span::styled(
-                format!("work:{}", crate::format_number(cum_work)),
-                Style::default().fg(theme::PRIMARY),
-            ),
-            Span::styled(
-                format!("  total:{}", crate::format_number(cum_total)),
-                label_style,
-            ),
-            Span::styled(
-                format!(
-                    "  in:{} out:{} cw:{} cr:{}",
-                    crate::format_number(cumulative.input_tokens),
-                    crate::format_number(cumulative.output_tokens),
-                    crate::format_number(cumulative.cache_creation),
-                    crate::format_number(cumulative.cache_read),
-                ),
-                label_style,
-            ),
-            subagent_tokens_span(cumulative.subagents, label_style),
-        ]));
-        let (total, total_unpriced) = cumulative.cost_with_subagents();
-        lines.push(cost_line(
-            total,
-            total_unpriced,
-            cumulative.cost,
-            cumulative.unpriced,
-            cumulative.subagents,
-            label_style,
-        ));
-    }
-
-    lines.push(Line::from(""));
-
-    // Model breakdown
-    // One row per model: a model's pricing keys fold into its display name.
-    let mut models: Vec<(String, crate::aggregator::TokenStats, Option<f64>)> = Vec::new();
-    for (key, tokens) in &session.day_tokens_by_model {
-        let name = crate::aggregator::normalize_model_name(key);
-        let cost = calculator.calculate_cost(tokens, Some(key));
-        match models.iter_mut().find(|m| m.0 == name) {
-            Some(m) => {
-                m.1.merge(tokens);
-                m.2 = m.2.zip(cost).map(|(a, b)| a + b);
-            }
-            None => models.push((name, tokens.clone(), cost)),
-        }
-    }
-    if models.len() > 1 {
-        lines.push(Line::from(Span::styled(
-            "  Models",
-            Style::default().fg(theme::PRIMARY).bold(),
-        )));
-        models.sort_by(|a, b| {
-            b.1.work_tokens()
-                .cmp(&a.1.work_tokens())
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        for (normalized, tokens, model_cost) in &models {
-            let clr = model_color(normalized);
-            // `None` here is the per-model unpriced signal — render "$?" so
-            // the row can't read as a free model next to the marked Cost row.
-            let unknown = model_cost.is_none();
-            let model_cost = model_cost.unwrap_or(0.0);
-            lines.push(Line::from(vec![
-                Span::styled(format!("    {normalized:<16}"), Style::default().fg(clr)),
-                Span::styled(
-                    format!("{:>6}", crate::format_number(tokens.work_tokens())),
-                    Style::default().fg(theme::PRIMARY),
-                ),
-                Span::styled(
-                    format!("  {}", format_cost_marked(model_cost, unknown, 0)),
-                    cost_style_marked(model_cost, unknown),
-                ),
-            ]));
-        }
-        lines.push(Line::from(""));
-    }
-
-    // Tools
-    let mut tools: Vec<_> = session
-        .day_tool_usage
-        .iter()
-        .filter(|(name, count)| !name.is_empty() && **count > 0)
-        .collect();
-    // Tiebreaker on name keeps tied-count tools in stable alphabetical order
-    // across frames (HashMap iteration is randomized per instance).
-    tools.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    if !tools.is_empty() {
-        let tool_strs: Vec<String> = tools
-            .iter()
-            .take(8)
-            .map(|(name, count)| format!("{name}({count})"))
-            .collect();
-        let inner_width = popup_width.saturating_sub(6) as usize;
-        // Build content lines first so an empty / all-whitespace render leaves
-        // no orphan "Tools" header behind. Skip leading whitespace-only flushes
-        // (an oversize first tool string would otherwise push "    " alone).
-        let mut content_lines: Vec<Line> = Vec::new();
-        let mut current_line = String::from("    ");
-        for (i, tool_str) in tool_strs.iter().enumerate() {
-            let sep = if i > 0 { "  " } else { "" };
-            if current_line.len() + sep.len() + tool_str.len() > inner_width {
-                if !current_line.trim().is_empty() {
-                    content_lines.push(Line::from(Span::styled(current_line.clone(), label_style)));
-                }
-                current_line = format!("    {tool_str}");
-            } else {
-                current_line = format!("{current_line}{sep}{tool_str}");
-            }
-        }
-        if !current_line.trim().is_empty() {
-            content_lines.push(Line::from(Span::styled(current_line, label_style)));
-        }
-        if !content_lines.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  Tools",
-                Style::default().fg(theme::PRIMARY).bold(),
-            )));
-            lines.extend(content_lines);
-            lines.push(Line::from(""));
-        }
-    }
-
-    let block = popup_block(" Session Detail ").title_bottom(footer);
-
-    // Clamp scroll to keep at least one line of body content visible. Inner height excludes
-    // the top + bottom borders.
-    let inner_height = popup_area.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(inner_height);
-    let actual_scroll = scroll.min(max_scroll);
-    let paragraph = Paragraph::new(lines)
-        .scroll((actual_scroll as u16, 0))
-        .block(block);
-    frame.render_widget(paragraph, popup_area);
-    popup_area
-}
-
-fn draw_detail_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    let Some(session) = crate::handlers::pane::detail_session(state) else {
-        return;
-    };
-    let pinned = state.pins.is_pinned(&session.file_path);
-    // Aggregate across all days (using original groups so cumulative is
-    // independent of the active period/project filter).
-    let cumulative = compute_session_cumulative(&session.file_path, &state.original_daily_groups);
-    let live_extra = state.session_detail_live_extra.clone();
-    let cache = detail_cache_tail(state, &session.file_path);
-    let footer = popup_footer(&[
-        ("Enter", "open"),
-        ("Space", "pin"),
-        ("y", "copy-resume"),
-        ("s", "summary"),
-        ("t", "title"),
-        ("C", "new-pane"),
-        ("↑↓", "scroll"),
-        ("i/Esc", "close"),
-    ]);
-    let popup_area = draw_session_detail(
-        frame,
-        area,
-        &session,
-        footer.clone(),
-        pinned,
-        state.session_detail_scroll,
-        &state.project_labels,
-        &state.session_titles,
-        &cumulative,
-        crate::aggregator::day_subagent_spend(&session, &state.original_daily_groups),
-        live_extra.as_ref(),
-        state.session_detail_recent.as_deref(),
-        state.resume_dir(&session.file_path).as_deref(),
-        cache.as_ref(),
-    );
-    record_hint_areas(&mut state.layout, bottom_border(popup_area), &footer);
-    state.layout.active_popup_area = Some(popup_area);
-}
-
-/// The Live poll's tail when it has one, else a read memoized on the
-/// transcript's mtime: the detail redraws every frame.
-fn detail_cache_tail(
-    state: &mut AppState,
-    path: &std::path::Path,
-) -> Option<crate::session_state::CacheTail> {
-    let id = path
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if let Some((_, tail)) = state.live_cache.get(id) {
-        return Some(tail.clone());
-    }
-    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    match &state.session_detail_cache {
-        Some((p, m, tail)) if p == path && *m == mtime => tail.clone(),
-        _ => {
-            let tail = crate::session_state::read_cache_tail(path);
-            state.session_detail_cache = Some((path.to_path_buf(), mtime, tail.clone()));
-            tail
-        }
-    }
-}
-
-/// `Cache` row: how long the prompt cache stays warm, or what resuming costs
-/// to rewrite it — the Live column's marks, spelled out.
-fn detail_cache_line(
-    tail: &crate::session_state::CacheTail,
-    now: chrono::DateTime<chrono::Utc>,
-    label_style: Style,
-) -> Line<'static> {
-    use crate::session_state::{CacheState, cache_state};
-    let tokens = crate::format_number(tail.tokens);
-    let (mark, color, rest) = match cache_state(tail, now) {
-        CacheState::Warm { secs_left } => {
-            let ttl = if tail.ttl_secs == Some(300) {
-                "5m"
-            } else {
-                "1h"
-            };
-            (
-                format!("●{}m left", (secs_left + 59) / 60),
-                theme::SUCCESS,
-                format!(" · {tokens} cached ({ttl} TTL)"),
-            )
-        }
-        CacheState::Cold { rebuild_usd } => (
-            "↻ expired".to_string(),
-            theme::WARNING,
-            match rebuild_usd {
-                Some(usd) => format!(" · resuming rewrites {tokens} ≈ ${usd:.2} (API rates)"),
-                None => format!(" · resuming rewrites {tokens}"),
-            },
-        ),
-        CacheState::Unknown => (
-            "? TTL unknown".to_string(),
-            theme::FAINT,
-            format!(" · {tokens} cached"),
-        ),
-    };
-    Line::from(vec![
-        Span::styled("  Cache     ", label_style),
-        Span::styled(mark, Style::default().fg(color)),
-        Span::styled(rest, label_style),
-    ])
-}
-
-// The canonical per-session lifetime aggregate lives in the aggregator (single
-// source of truth shared with MCP); the TUI just indexes it.
-use crate::aggregator::{SessionCumulative, compute_session_cumulative};
-
-/// Work tokens per clock hour summed over `sessions`.
-fn hours_of(sessions: &[&crate::aggregator::SessionInfo]) -> [u64; 24] {
-    let mut hours = [0u64; 24];
-    for s in sessions {
-        for (h, t) in &s.day_hourly_work_tokens {
-            if let Some(cell) = hours.get_mut(usize::from(*h)) {
-                *cell += t;
-            }
-        }
-    }
-    hours
-}
-
-/// The Activity popup's session rows, in display order: each user session of
-/// `group` with its subagents' hours folded in, earliest first. The popup and
-/// its keys share it, so the cursor names the row on screen.
-pub(crate) fn day_activity_rows(
+/// Compact age string for live-session list rows (4-6 chars wide). Used in
+/// both the Live tab and the conv-view session list so the same session
+/// reads the same length in both surfaces.
+fn short_age(
     state: &AppState,
-    group: &crate::aggregator::DailyGroup,
-) -> Vec<(std::path::PathBuf, String, [u64; 24])> {
-    let mut rows: Vec<_> = group
-        .user_sessions()
-        .map(|s| {
-            let mut own: Vec<&crate::aggregator::SessionInfo> = vec![s];
-            own.extend(group.sessions.iter().filter(|c| {
-                c.is_subagent && c.parent_path.as_deref() == Some(s.file_path.as_path())
-            }));
-            // The title tells apart sessions of one project.
-            let project = state.project_label(&s.project_name);
-            let name = match resolved_title(&state.session_titles, s) {
-                Some(title) => format!("{project} · {title}"),
-                None => project,
-            };
-            (s.file_path.clone(), name, hours_of(&own))
-        })
-        .collect();
-    // A session with no hour at all goes last, not before midnight's.
-    rows.sort_by_key(|(_, name, hours)| {
-        (
-            hours.iter().position(|t| *t > 0).unwrap_or(hours.len()),
-            name.clone(),
-        )
-    });
-    rows
-}
-
-/// Records where each `(first line, height)` cursor row of a bordered,
-/// scrolled popup lands on screen, clipped to the visible lines.
-fn record_cursor_rows(state: &mut AppState, popup: Rect, rows: &[(usize, usize)], scroll: usize) {
-    let visible = usize::from(popup.height.saturating_sub(2));
-    for (i, &(start, height)) in rows.iter().enumerate() {
-        let top = start.max(scroll);
-        let bottom = (start + height).min(scroll + visible);
-        if top >= bottom {
-            continue;
-        }
-        let y = popup.y + 1 + u16::try_from(top - scroll).unwrap_or(u16::MAX);
-        let h = u16::try_from(bottom - top).unwrap_or(u16::MAX);
-        let area = Rect::new(popup.x + 1, y, popup.width.saturating_sub(2), h);
-        state.layout.cursor_row_areas.push((i, area));
-    }
-}
-
-/// The selected Daily day's activity: the day's hours against its usual
-/// weekday, then each session's hours on the same 24-hour axis, a session's
-/// subagents folded into its row.
-fn draw_day_activity_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use chrono::Datelike;
-    use ratatui::widgets::Clear;
-    let Some(group) = state.daily_groups.get(state.selected_day).cloned() else {
-        return;
-    };
-    // The popup widens past the shared detail size until the longest name
-    // fits beside the 24 hour cells and the row total, up to the terminal.
-    const HOURS_W: usize = 24 * 2;
-    const TOTAL_W: usize = 8;
-    let rows = day_activity_rows(state, &group);
-    let longest = rows
-        .iter()
-        .map(|(_, name, _)| 2 + unicode_width::UnicodeWidthStr::width(name.as_str()))
-        .max()
-        .unwrap_or(0);
-    let shared = detail_popup_area(area);
-    let wanted = u16::try_from(2 + 4 + longest + HOURS_W + TOTAL_W).unwrap_or(u16::MAX);
-    let width = wanted.clamp(shared.width, area.width.saturating_sub(4).max(shared.width));
-    let popup_area = centered(area, width, shared.height);
-    state.layout.active_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-    let room =
-        usize::from(popup_area.width.saturating_sub(2)).saturating_sub(4 + HOURS_W + TOTAL_W);
-    let name_w = longest.clamp(16, room.max(16));
-    let lead = 2 + name_w + 2;
-    // The day chart carries only its scale on the left, not the name column.
-    const CHART_LABEL_W: usize = 6;
-    let chart_lead = 2 + CHART_LABEL_W + 2;
-    let axis_at = |lead: usize| {
-        Line::from(vec![
-            Span::raw(" ".repeat(lead)),
-            Span::styled(
-                "0           6           12          18          24",
-                Style::default().fg(theme::TIME),
-            ),
-        ])
-    };
-    let axis = axis_at(lead);
-    let label = |text: String, color: Color| {
-        Span::styled(
-            format!("  {}  ", crate::text::fit_width(&text, name_w)),
-            Style::default().fg(color),
-        )
-    };
-
-    // The day against the average of its weekday before it, one scale.
-    let all: Vec<&crate::aggregator::SessionInfo> = group.sessions.iter().collect();
-    let day = hours_of(&all);
-    let weekday = group.date.weekday();
-    let usual = crate::aggregator::weekday_hour_avg(&state.daily_groups, group.date)
-        [weekday.num_days_from_monday() as usize];
-    let top = day.iter().chain(&usual).copied().max().unwrap_or(0).max(1);
-    let mut header = vec![Span::styled(
-        format!(
-            " {} against a usual {} · {} vs {}",
-            group.date.format("%Y-%m-%d"),
-            group.date.format("%a"),
-            crate::format_number(day.iter().sum()),
-            crate::format_number(usual.iter().sum())
-        ),
-        Style::default().fg(theme::HEADER),
-    )];
-    let vs_usual = {
-        use chrono::Timelike;
-        let now = chrono::Local::now();
-        crate::aggregator::day_vs_usual(
-            &state.daily_groups,
-            group.date,
-            now.date_naive(),
-            now.hour() as u8,
-        )
-    };
-    if let Some(v) = vs_usual {
-        if let Some(hour) = v.through {
-            header.push(Span::styled(
-                format!(
-                    " · by {}:00 {} vs {}",
-                    hour + 1,
-                    crate::format_number(v.day),
-                    crate::format_number(v.usual)
-                ),
-                Style::default().fg(theme::HEADER),
-            ));
-        }
-        if let Some(pct) = v.pct() {
-            header.push(Span::styled(
-                format!(" ({pct}%)"),
-                Style::default().fg(theme::TOKENS),
-            ));
-        }
-    }
-    let mut lines = vec![
-        Line::from(header),
-        Line::from(vec![
-            Span::raw(" ".repeat(chart_lead)),
-            Span::styled(
-                "██",
-                Style::default().fg(theme::primary_with_intensity(USUAL_TONE)),
-            ),
-            Span::styled(" within usual  ", Style::default().fg(theme::LABEL)),
-            Span::styled("██", Style::default().fg(theme::TOKENS)),
-            Span::styled(" above usual  ", Style::default().fg(theme::LABEL)),
-            Span::styled(
-                "░░",
-                Style::default().fg(theme::primary_with_intensity(USUAL_TONE)),
-            ),
-            Span::styled(" short of usual", Style::default().fg(theme::LABEL)),
-        ]),
-    ];
-    // One scale for the day and its usual: each hour fills to the higher of
-    // the two, so where they part shows without a line drawn over the bars.
-    const CHART_ROWS: usize = 8;
-    const USUAL_TONE: f64 = 0.35;
-    let level = |t: u64| t as f64 / top as f64 * CHART_ROWS as f64;
-    for row in (0..CHART_ROWS).rev() {
-        let y_label = if row == CHART_ROWS - 1 {
-            crate::format_number(top)
-        } else {
-            String::new()
-        };
-        let mut spans = vec![Span::styled(
-            format!("  {y_label:>CHART_LABEL_W$}  "),
-            Style::default().fg(theme::META),
-        )];
-        for (d, u) in day.iter().zip(&usual) {
-            let (dl, ul) = (level(*d), level(*u));
-            let r = row as f64;
-            // Up to both heights: muted. The day past its usual: full. The
-            // usual past the day: shaded, the hour's shortfall.
-            let lo = dl.min(ul);
-            let cell = if lo >= r + 1.0 {
-                Span::styled(
-                    "██",
-                    Style::default().fg(theme::primary_with_intensity(USUAL_TONE)),
-                )
-            } else if dl >= r + 1.0 || (dl > ul && dl > r) {
-                let fill = if dl >= r + 1.0 {
-                    '█'
-                } else {
-                    let ramp = dashboard::BLOCK_RAMP;
-                    ramp[(((dl - r) * ramp.len() as f64) as usize).min(ramp.len() - 1)]
-                };
-                Span::styled(format!("{fill}{fill}"), Style::default().fg(theme::TOKENS))
-            } else if ul > r && *u > 0 {
-                Span::styled(
-                    "░░",
-                    Style::default().fg(theme::primary_with_intensity(USUAL_TONE)),
-                )
-            } else {
-                Span::raw("  ")
-            };
-            spans.push(cell);
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.push(axis_at(chart_lead));
-    lines.push(Line::from(""));
-
-    let cell_top = rows
-        .iter()
-        .flat_map(|(_, _, h)| h.iter())
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    lines.push(Line::from(Span::styled(
-        format!(" Sessions ({})", rows.len()),
-        Style::default().fg(theme::HEADER),
-    )));
-    lines.push(axis);
-    let cursor = state
-        .day_activity_cursor()
-        .min(rows.len().saturating_sub(1));
-    state.set_day_activity_cursor(cursor);
-    let first_row_line = lines.len();
-    for (i, (_, name, hours)) in rows.iter().enumerate() {
-        let selected = i == cursor;
-        let mut name_span = label(
-            format!("{}{name}", if selected { "▶ " } else { "" }),
-            if selected {
-                theme::TITLE
-            } else {
-                theme::PROJECT
-            },
-        );
-        if selected {
-            name_span.style = name_span.style.bg(theme::SELECTED_BG);
-        }
-        let mut spans = vec![name_span];
-        for t in hours {
-            if *t == 0 {
-                spans.push(Span::styled(
-                    format!("{} ", dashboard::SPARK_CHARS[0]),
-                    Style::default().fg(theme::SEPARATOR),
-                ));
-            } else {
-                let ratio = *t as f64 / cell_top as f64;
-                spans.push(Span::styled(
-                    "██",
-                    Style::default().fg(theme::primary_with_intensity(theme::bar_intensity(ratio))),
-                ));
-            }
-        }
-        spans.push(Span::styled(
-            format!("  {}", crate::format_number(hours.iter().sum())),
-            Style::default().fg(theme::TOKENS),
-        ));
-        lines.push(Line::from(spans));
-    }
-
-    // The view moves only when the cursor row leaves it; scrolling down past
-    // the first rows carries the chart above away.
-    let visible = usize::from(popup_area.height.saturating_sub(2));
-    let max_scroll = lines.len().saturating_sub(visible);
-    let mut scroll = state.day_activity_scroll().min(max_scroll);
-    if !rows.is_empty() {
-        scroll = follow_row(scroll, first_row_line + cursor, 1, visible, cursor == 0);
-    }
-    state.set_day_activity_scroll(scroll);
-    let row_lines: Vec<(usize, usize)> = (0..rows.len()).map(|i| (first_row_line + i, 1)).collect();
-    record_cursor_rows(state, popup_area, &row_lines, scroll);
-    let popup = Paragraph::new(lines).scroll((scroll as u16, 0)).block(
-        popup_block(&format!(" Activity · {} ", group.date.format("%Y-%m-%d"))).title_bottom(
-            popup_hints(
-                &mut state.layout,
-                popup_area,
-                &[
-                    ("←→", "day"),
-                    ("↑↓", "session"),
-                    ("Enter", "info"),
-                    ("Esc", "close"),
-                ],
-            ),
-        ),
-    );
-    frame.render_widget(popup, popup_area);
-}
-
-fn draw_breakdown_detail_popup(
-    frame: &mut Frame,
-    area: Rect,
-    items: &[BreakdownItem],
-    models_start_idx: usize,
-    tools_start_idx: usize,
-    state: &mut AppState,
-) {
-    use ratatui::widgets::Clear;
-
-    // The size every detail popup shares, so a long breakdown is not read
-    // through a small window.
-    let popup_area = detail_popup_area(area);
-    let popup_height = popup_area.height;
-
-    frame.render_widget(Clear, popup_area);
-
-    let (visible_height, max_scroll, scroll) =
-        calc_scroll(popup_height, items.len(), state.daily_breakdown_scroll, 3);
-    state.daily_breakdown_max_scroll = max_scroll;
-
-    let mut lines: Vec<Line> = vec![];
-    for (i, item) in items.iter().enumerate().skip(scroll).take(visible_height) {
-        let (label, bar_color, name, info, pct) = match item {
-            BreakdownItem::Project(name, tokens, pct) => {
-                let label =
-                    if i == 0 || (i > 0 && !matches!(&items[i - 1], BreakdownItem::Project(..))) {
-                        "Projects  "
-                    } else {
-                        "          "
-                    };
-                (
-                    label,
-                    theme::WARM,
-                    name.clone(),
-                    crate::format_number(*tokens),
-                    *pct,
-                )
-            }
-            BreakdownItem::Model(name, tokens, pct) => {
-                let label = if i == models_start_idx {
-                    "Models    "
-                } else {
-                    "          "
-                };
-                let short = crate::aggregator::normalize_model_name(name);
-                (
-                    label,
-                    theme::PRIMARY,
-                    short,
-                    crate::format_number(*tokens),
-                    *pct,
-                )
-            }
-            BreakdownItem::Tool(name, count, pct) => {
-                let label = if i == tools_start_idx {
-                    "Tools     "
-                } else {
-                    "          "
-                };
-                (
-                    label,
-                    tool_category_color(name),
-                    crate::aggregator::format_tool_short(name),
-                    count.to_string(),
-                    *pct,
-                )
-            }
-        };
-
-        let bar_len = (pct / 100.0 * 8.0).round().min(8.0) as usize;
-        let bar = crate::text::hbar(bar_len.max(1), 8);
-
-        // pct already carries the share scaled to hundreds; reuse the
-        // canonical formatter so the sub-one bucket renders consistently.
-        let pct_str = crate::text::format_pct_f64(pct, 100.0);
-        let display_text = format!(" {name} ({info}) {pct_str}");
-
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {label}"), Style::default().fg(theme::LABEL)),
-            Span::styled(bar, Style::default().fg(bar_color)),
-            Span::styled(display_text, Style::default().fg(theme::TEXT_BRIGHT)),
-        ]));
-    }
-
-    let total_items = items.len();
-    let can_scroll_up = scroll > 0;
-    let can_scroll_down = scroll + visible_height < total_items;
-    let scroll_indicator = scroll_arrows(can_scroll_up, can_scroll_down, " ", " ");
-
-    let popup = Paragraph::new(lines).block(
-        popup_block(&format!(" Breakdown ({total_items}) ")).title_bottom({
-            let mut footer = popup_hints(
-                &mut state.layout,
-                popup_area,
-                &[("←→", "day"), ("↑↓", "scroll"), ("Enter/Esc", "close")],
-            );
-            footer.spans.push(Span::styled(
-                scroll_indicator,
-                Style::default().fg(theme::WARNING),
-            ));
-            footer
-        }),
-    );
-
-    frame.render_widget(popup, popup_area);
-}
-
-fn draw_filter_popup(frame: &mut Frame, area: Rect, state: &mut crate::AppState) {
-    use ratatui::widgets::Clear;
-
-    let total_items = crate::PeriodFilter::ALL_VARIANTS.len() + 1;
-    // Input-mode adds: blank + input row, plus an error row when invalid.
-    let extra_lines: u16 = if state.filter_input_mode() {
-        if state.filter_input_error() { 3 } else { 2 }
-    } else {
-        0
-    };
-    // Widened to fit the format hint:
-    // `YYYY · YYYY-MM · YYYY-MM-DD · YYYY-MM-DD..YYYY-MM-DD` (~58 chars).
-    let popup_width = 60.min(area.width.saturating_sub(4));
-    let popup_height = (total_items as u16 + 4 + extra_lines).min(area.height.saturating_sub(4));
-
-    let popup_area = centered(area, popup_width, popup_height);
-
-    state.layout.filter_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, variant) in crate::PeriodFilter::ALL_VARIANTS.iter().enumerate() {
-        let is_selected = i == state.filter_popup_selected() && !state.filter_input_mode();
-        let is_current = *variant == state.period_filter;
-
-        let marker = if is_current { "●" } else { " " };
-        let range_label = variant.date_range_label();
-        let text = if range_label.is_empty() {
-            format!(" {} {}", marker, variant.label())
-        } else {
-            format!(" {} {} {}", marker, variant.label(), range_label)
-        };
-
-        let style = if is_selected {
-            Style::default()
-                .fg(theme::TEXT_BRIGHT)
-                .bg(theme::SELECTED_BG)
-                .add_modifier(Modifier::BOLD)
-        } else if is_current {
-            Style::default().fg(theme::PRIMARY)
-        } else {
-            Style::default().fg(theme::VALUE)
-        };
-
-        lines.push(Line::from(Span::styled(text, style)));
-    }
-
-    let custom_idx = crate::PeriodFilter::ALL_VARIANTS.len();
-    let is_custom_selected =
-        state.filter_popup_selected() == custom_idx && !state.filter_input_mode();
-    let is_custom_current = matches!(state.period_filter, crate::PeriodFilter::Custom(_, _));
-    let custom_marker = if is_custom_current { "●" } else { " " };
-    let custom_label = if is_custom_current {
-        format!(
-            " {} Custom {}",
-            custom_marker,
-            state.period_filter.date_range_label()
-        )
-    } else {
-        format!(" {custom_marker} Custom...")
-    };
-    let custom_style = if is_custom_selected {
-        Style::default()
-            .fg(theme::TEXT_BRIGHT)
-            .bg(theme::SELECTED_BG)
-            .add_modifier(Modifier::BOLD)
-    } else if is_custom_current {
-        Style::default().fg(theme::PRIMARY)
-    } else {
-        Style::default().fg(theme::VALUE)
-    };
-    lines.push(Line::from(Span::styled(custom_label, custom_style)));
-
-    if let Some(filter_input) = state.filter_input().filter(|_| state.filter_input_mode()) {
-        lines.push(Line::from(""));
-        let input_color = if state.filter_input_error() {
-            theme::ERROR
-        } else {
-            theme::TEXT_BRIGHT
-        };
-        let mut spans = vec![Span::styled("   ", Style::default().fg(theme::LABEL))];
-        spans.extend(filter_input.render_spans(
-            "> ",
-            Style::default().fg(input_color),
-            Style::default().fg(theme::TEXT_BRIGHT).bg(theme::PRIMARY),
-        ));
-        lines.push(Line::from(spans));
-        if state.filter_input_error() {
-            let why = crate::PeriodFilter::check_custom(
-                &filter_input.text,
-                chrono::Local::now().date_naive(),
-            )
-            .err()
-            .unwrap_or("Invalid period");
-            lines.push(Line::from(Span::styled(
-                format!("   ⚠ {why}"),
-                Style::default().fg(theme::ERROR),
-            )));
-        }
-    }
-
-    let footer = if state.filter_input_mode() {
-        let mut footer = popup_hints(
-            &mut state.layout,
-            popup_area,
-            &[("Enter", "apply"), ("Esc", "cancel")],
-        );
-        footer.spans.push(Span::styled(
-            "· YYYY · YYYY-MM · YYYY-MM-DD · YYYY-MM-DD..YYYY-MM-DD ",
-            Style::default().fg(theme::LABEL),
-        ));
-        footer
-    } else {
-        popup_hints(
-            &mut state.layout,
-            popup_area,
-            &[
-                ("↑↓", "nav"),
-                ("Enter", "apply"),
-                ("0-9", "type-a-date"),
-                ("Esc", "close"),
-            ],
-        )
-    };
-
-    let popup = Paragraph::new(lines).block(popup_block(" Filter Period ").title_bottom(footer));
-
-    frame.render_widget(popup, popup_area);
-}
-
-fn draw_title_edit_popup(frame: &mut Frame, area: Rect, state: &mut crate::AppState) {
-    use ratatui::widgets::Clear;
-
-    let popup_width = 72u16.min(area.width.saturating_sub(4));
-    let popup_height = 5u16.min(area.height.saturating_sub(4));
-    let popup_area = centered(area, popup_width, popup_height);
-    // Without this, `handle_mouse_click` sees no popup area and treats a
-    // click INSIDE the editor as outside → dismisses and drops the edit.
-    state.layout.active_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-
-    let Some(title_input) = state.title_input() else {
-        return;
-    };
-    let mut input_spans = vec![Span::raw("  ")];
-    input_spans.extend(title_input.render_spans(
-        "> ",
-        Style::default().fg(theme::TEXT_BRIGHT),
-        Style::default().fg(theme::TEXT_BRIGHT).bg(theme::PRIMARY),
-    ));
-    let lines = vec![Line::from(input_spans)];
-
-    let popup = Paragraph::new(lines).block(popup_block(" Edit session title ").title_bottom(
-        popup_hints(
-            &mut state.layout,
-            popup_area,
-            &[("Enter", "save"), ("^R", "AI-generate"), ("Esc", "cancel")],
-        ),
-    ));
-    frame.render_widget(popup, popup_area);
-}
-
-fn draw_project_popup(frame: &mut Frame, area: Rect, state: &mut crate::AppState) {
-    use ratatui::widgets::Clear;
-
-    let view = state.project_popup_view();
-    let total = view.len() + 1;
-    // The list, then a rule and two lines about the row under the cursor.
-    const DETAIL_ROWS: u16 = 3;
-    let popup_width = 100u16.min(area.width.saturating_sub(4));
-    let popup_height = (total.min(20) as u16 + DETAIL_ROWS + 2).min(area.height.saturating_sub(4));
-    let popup_area = centered(area, popup_width, popup_height);
-    state.layout.project_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-
-    let inner_width = popup_width.saturating_sub(2) as usize;
-    let list_rows = popup_height.saturating_sub(2 + DETAIL_ROWS) as usize;
-    let sel = state.project_popup_selected().min(total - 1);
-    let mut scroll = state.project_popup_scroll();
-    if sel < scroll {
-        scroll = sel;
-    } else if list_rows > 0 && sel >= scroll + list_rows {
-        scroll = sel + 1 - list_rows;
-    }
-    state.set_project_popup_scroll(scroll);
-    state.layout.project_popup_list_area = Some(Rect::new(
-        popup_area.x + 1,
-        popup_area.y + 1,
-        inner_width as u16,
-        list_rows as u16,
-    ));
-
-    let rows = state.project_rows.as_deref().unwrap_or_default();
-    let today = chrono::Local::now().date_naive();
-    let now = chrono::Utc::now();
-    let cols = ProjectColumns::fit(inner_width);
-    let mut lines: Vec<Line> = Vec::new();
-    for i in scroll..(scroll + list_rows).min(total) {
-        let row = i.checked_sub(1).map(|v| &rows[view[v]]);
-        let is_current = match row {
-            None => state.project_filter.is_none(),
-            Some(r) => state.project_filter.as_deref() == Some(r.name.as_str()),
-        };
-        let style = if i == sel {
-            Style::default()
-                .fg(theme::TEXT_BRIGHT)
-                .bg(theme::SELECTED_BG)
-                .add_modifier(Modifier::BOLD)
-        } else if is_current {
-            Style::default().fg(theme::PRIMARY)
-        } else {
-            Style::default().fg(theme::PROJECT)
-        };
-        let marker = if is_current { "●" } else { " " };
-        let line = match row {
-            // "All" clears the filter whatever the query, so it totals every row.
-            None => cols.row(
-                &format!(" {marker} All"),
-                None,
-                rows.iter().map(|r| r.sessions).sum(),
-                rows.iter().map(|r| r.cost).sum(),
-                rows.iter().any(|r| r.unpriced),
-                rows.iter().map(|r| r.work_tokens).sum(),
-                None,
-            ),
-            Some(r) => cols.row(
-                &format!(" {marker} {}", state.project_label(&r.name)),
-                Some(&dashboard::render_spark_line(
-                    today,
-                    ProjectColumns::SPARK,
-                    |d| r.daily_work_tokens.get(&d).copied().unwrap_or(0) as f64,
-                )),
-                r.sessions,
-                r.cost,
-                r.unpriced,
-                r.work_tokens,
-                Some(relative_age((now - r.last).num_seconds())),
-            ),
-        };
-        lines.push(Line::from(Span::styled(line, style)));
-    }
-    if view.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "   No project matches",
-            Style::default().fg(theme::PLACEHOLDER),
-        )));
-    }
-    while lines.len() < list_rows {
-        lines.push(Line::from(""));
-    }
-    lines.push(Line::from(Span::styled(
-        "─".repeat(inner_width),
-        Style::default().fg(theme::BORDER),
-    )));
-    let detail = sel
-        .checked_sub(1)
-        .and_then(|i| view.get(i))
-        .map(|&v| &rows[v]);
-    lines.extend(project_detail_lines(detail, inner_width));
-
-    let query = state.project_popup_query();
-    let title = if query.is_empty() {
-        format!(
-            " Filter Project · {} · type to find ",
-            state.project_popup_sort.label()
-        )
-    } else {
-        format!(
-            " Filter Project · {} · find: {query}▏ ",
-            state.project_popup_sort.label()
-        )
-    };
-    let footer = popup_hints(
-        &mut state.layout,
-        popup_area,
-        &[
-            ("↑↓", "nav"),
-            ("Enter", "apply"),
-            ("Tab", "sort"),
-            ("Esc", "close"),
-        ],
-    );
-    let popup = Paragraph::new(lines).block(popup_block(&title).title_bottom(footer));
-    frame.render_widget(popup, popup_area);
-}
-
-/// The picker's columns after the name, each kept only while the name still
-/// has room: activity goes first, then sessions, then cost.
-struct ProjectColumns {
-    spark: bool,
-    sessions: bool,
-    cost: bool,
-    width: usize,
-}
-
-impl ProjectColumns {
-    const SPARK: usize = 14;
-    const NAME_MIN: usize = 18;
-    /// `tokens` and the age, the columns every width keeps.
-    const BASE: usize = 7 + 10;
-
-    fn fit(width: usize) -> Self {
-        let room = |extra: usize| width >= Self::NAME_MIN + Self::BASE + extra;
-        let cost = room(9);
-        let sessions = cost && room(9 + 8);
-        let spark = sessions && room(9 + 8 + Self::SPARK + 2);
-        Self {
-            spark,
-            sessions,
-            cost,
-            width,
-        }
-    }
-
-    fn row(
-        &self,
-        name: &str,
-        spark: Option<&str>,
-        sessions: usize,
-        cost: f64,
-        unpriced: bool,
-        tokens: u64,
-        age: Option<String>,
-    ) -> String {
-        let mut tail = String::new();
-        if self.spark {
-            tail.push_str(&format!("  {:<w$}", spark.unwrap_or(""), w = Self::SPARK));
-        }
-        if self.sessions {
-            tail.push_str(&format!("{:>8}", format!("{sessions} ses")));
-        }
-        if self.cost {
-            tail.push_str(&format!("{:>9}", format_cost_marked(cost, unpriced, 0)));
-        }
-        tail.push_str(&format!("{:>7}", crate::format_number(tokens)));
-        tail.push_str(&format!("{:>10}", age.unwrap_or_default()));
-        let name_w = self
-            .width
-            .saturating_sub(unicode_width::UnicodeWidthStr::width(tail.as_str()));
-        format!("{}{tail}", crate::text::fit_width(name, name_w))
-    }
-}
-
-/// Two lines on the row under the cursor: where and when, then what it ran on.
-fn project_detail_lines(
-    row: Option<&crate::state::ProjectRow>,
-    width: usize,
-) -> Vec<Line<'static>> {
-    let label = Style::default().fg(theme::LABEL);
-    let Some(r) = row else {
-        return vec![
-            Line::from(Span::styled(" Every project, unfiltered", label)),
-            Line::from(""),
-        ];
-    };
-    let path = crate::text::truncate_with_ellipsis(&r.name, width.saturating_sub(40));
-    let last = r.last.with_timezone(&chrono::Local).date_naive();
-    let first_line = format!(
-        " {path} · {} → {} · {}",
-        r.first.format("%Y-%m-%d"),
-        last.format("%Y-%m-%d"),
-        crate::text::count_noun(r.sessions, "session")
-    );
-    let model = r
-        .top_model
-        .as_ref()
-        .map(|(m, share)| format!("mostly {m} ({:.0}%)", share * 100.0));
-    let mut second = vec![model.unwrap_or_default()];
-    if r.branches > 0 {
-        second.push(format!(
-            "{} branch{}",
-            r.branches,
-            if r.branches == 1 { "" } else { "es" }
-        ));
-    }
-    second.push(format!(
-        "{} work tokens",
-        crate::format_number(r.work_tokens)
-    ));
-    vec![
-        Line::from(Span::styled(first_line, Style::default().fg(theme::VALUE))),
-        Line::from(Span::styled(format!(" {}", second.join(" · ")), label)),
-    ]
-}
-
-/// `just now`, `12m ago`, `3h ago`, `5d ago`: the Live list's age vocabulary.
-fn relative_age(secs: i64) -> String {
-    let secs = secs.max(0);
+    s: &crate::infrastructure::live_sessions::LiveSession,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let last = live_session_last_activity(state, s, now);
+    let secs = (now - last).num_seconds().max(0);
+    // Match `render_live_row`: sub-minute resolution would lie about
+    // freshness because the underlying poll only fires every few seconds.
     if secs < 60 {
-        "just now".to_string()
+        "now".to_string()
     } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
+        format!("{}m", secs / 60)
     } else if secs < 86400 {
-        format!("{}h ago", secs / 3600)
+        format!("{}h", secs / 3600)
     } else {
-        format!("{}d ago", secs / 86400)
-    }
-}
-
-/// A project's session rows, newest day first (ties keep the data's order):
-/// one per (session, day), user sessions only. The popup and its keys share
-/// it, so the row a cursor names is the row that opens.
-pub(crate) fn project_session_rows<'a>(
-    state: &'a AppState,
-    path: &str,
-) -> Vec<(&'a crate::aggregator::DailyGroup, &'a SessionInfo)> {
-    let mut rows: Vec<_> = state
-        .daily_groups
-        .iter()
-        .flat_map(|g| g.user_sessions().map(move |s| (g, s)))
-        .filter(|(_, s)| s.project_name == path)
-        .collect();
-    rows.sort_by_key(|(g, _)| std::cmp::Reverse(g.date));
-    rows
-}
-
-/// Per-project drilldown popup. Aggregates data for the single project
-/// identified by `state.project_detail_path`: total tokens / cost / sessions,
-/// 30-day trend sparklines, model + tool composition, and the most recent
-/// sessions. Opened from the Projects detail popup via Enter.
-fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use ratatui::widgets::Clear;
-
-    let today = chrono::Local::now().date_naive();
-    let path = state.project_detail_path().to_string();
-    if path.is_empty() {
-        state.active_popup = crate::ActivePopup::None;
-        return;
-    }
-
-    // The size every detail popup shares, so drilling in from the Projects
-    // list does not shrink the view.
-    let popup_area = detail_popup_area(area);
-    let (popup_width, popup_height) = (popup_area.width, popup_area.height);
-    state.layout.active_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-
-    // Aggregate everything in one pass over the daily groups so we don't walk
-    // `state.daily_groups` three times.
-    let calculator = crate::aggregator::CostCalculator::global();
-    let mut total_tokens: u64 = 0;
-    let mut total_cost: f64 = 0.0;
-    let mut total_turns: u64 = 0;
-    let mut project_churn = crate::domain::LineChurn::default();
-    // Dedup by file_path: one logical session can span multiple days, and
-    // `daily_groups` carries one entry per (session, day). The Projects panel
-    // counts unique files, so this view must too — otherwise the same number
-    // disagrees across surfaces.
-    let mut unique_sessions: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    let mut session_day_count: usize = 0;
-    let mut first_seen: Option<chrono::NaiveDate> = None;
-    let mut last_seen: Option<chrono::NaiveDate> = None;
-    let mut model_cost: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    let mut tool_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut daily_tokens: std::collections::HashMap<chrono::NaiveDate, u64> =
-        std::collections::HashMap::new();
-    let mut daily_cost: std::collections::HashMap<chrono::NaiveDate, f64> =
-        std::collections::HashMap::new();
-    let mut active_days_set: std::collections::HashSet<chrono::NaiveDate> =
-        std::collections::HashSet::new();
-    let mut project_unpriced = false;
-    let mut unpriced_models: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for group in &state.daily_groups {
-        for session in &group.sessions {
-            if session.project_name != path {
-                continue;
-            }
-            // The subagent rule: what a session spends or does counts its
-            // subagents; session counts, turns and the rows stay the user's.
-            let sess_tokens = session.work_tokens();
-            let sess_cost: f64 = session.cost(calculator);
-            let sess_unpriced = session.has_unpriced_model(calculator);
-            total_tokens += sess_tokens;
-            total_cost += sess_cost;
-            project_unpriced |= sess_unpriced;
-            for (model, tokens) in &session.day_tokens_by_model {
-                let c = calculator.calculate_cost(tokens, Some(model));
-                let normalized = crate::aggregator::normalize_model_name(model);
-                if c.is_none() {
-                    unpriced_models.insert(normalized.clone());
-                }
-                *model_cost.entry(normalized).or_insert(0.0) += c.unwrap_or(0.0);
-            }
-            *daily_tokens.entry(group.date).or_insert(0) += sess_tokens;
-            *daily_cost.entry(group.date).or_insert(0.0) += sess_cost;
-            active_days_set.insert(group.date);
-            project_churn.add(session.line_churn);
-            for (tool, count) in &session.day_tool_usage {
-                *tool_count.entry(tool.clone()).or_insert(0) += count;
-            }
-            first_seen = Some(first_seen.map_or(group.date, |d| d.min(group.date)));
-            last_seen = Some(last_seen.map_or(group.date, |d| d.max(group.date)));
-            if session.is_subagent {
-                continue;
-            }
-            unique_sessions.insert(session.file_path.clone());
-            session_day_count += 1;
-            total_turns += session.day_prompts;
-        }
-    }
-
-    let label = state.project_label(&path);
-    let label_dim = Style::default().fg(theme::LABEL);
-    let primary_bold = Style::default().fg(theme::PRIMARY).bold();
-
-    // No leading blank: the title is rendered on the top border line, so a
-    // `Line::from("")` here would push every section down one row from the
-    // convention used by Dashboard / Insights / Tools detail popups.
-    let mut content: Vec<Line> = Vec::new();
-
-    // Summary header. All four totals are lifetime (across every day the
-    // project has been active), made explicit by the section title.
-    let active_days = active_days_set.len();
-    let span = match (first_seen, last_seen) {
-        (Some(f), Some(l)) if f == l => f.format("%Y-%m-%d").to_string(),
-        (Some(f), Some(l)) => format!("{}..{}", f.format("%Y-%m-%d"), l.format("%Y-%m-%d")),
-        _ => "—".to_string(),
-    };
-    content.push(Line::from(Span::styled(
-        " Lifetime totals",
-        Style::default().fg(theme::PRIMARY).bold(),
-    )));
-    // Sessions = unique files (matches Projects panel "N ses"). The dim
-    // suffix exposes "session-days" so users who notice both numbers in the
-    // sparkline / Recent rows know which one they're looking at. Suppressed
-    // when no session spans multiple days — the parenthetical would just
-    // restate the headline.
-    let unique_session_count = unique_sessions.len();
-    let session_day_suffix = if session_day_count > unique_session_count {
-        format!(" ({session_day_count} session-days)")
-    } else {
-        String::new()
-    };
-    // Active days moved to the Range line so the top row stays under the
-    // popup's inner width (88 cols) even when `(N session-days)` is shown.
-    content.push(Line::from(vec![
-        Span::styled("  Cost  ", label_dim),
-        Span::styled(
-            format_cost_marked(total_cost, project_unpriced, 2),
-            cost_total_style(project_unpriced),
-        ),
-        Span::styled("   Tokens ", label_dim),
-        Span::styled(crate::format_number(total_tokens), primary_bold),
-        Span::styled("   Sessions ", label_dim),
-        Span::styled(format!("{unique_session_count}"), primary_bold),
-        Span::styled(session_day_suffix, label_dim),
-        Span::styled("   Prompts ", label_dim),
-        Span::styled(crate::format_number(total_turns), primary_bold),
-    ]));
-    content.push(Line::from(vec![
-        Span::styled("  Range ", label_dim),
-        Span::styled(span, Style::default().fg(theme::VALUE)),
-        Span::styled("   Active ", label_dim),
-        Span::styled(format!("{active_days}d"), primary_bold),
-    ]));
-    content.push(churn_line("  Edits ", project_churn, label_dim));
-    content.push(Line::from(""));
-
-    // 30-day sparklines: daily token volume and daily cost. Adapts to popup
-    // width so the leftmost column stays under the label even on narrow terms.
-    let spark_days = (popup_width as usize).saturating_sub(18).clamp(7, 30);
-    let tokens_spark = crate::ui::dashboard::render_spark_line(today, spark_days, |d| {
-        daily_tokens.get(&d).copied().unwrap_or(0) as f64
-    });
-    let cost_spark = crate::ui::dashboard::render_spark_line(today, spark_days, |d| {
-        daily_cost.get(&d).copied().unwrap_or(0.0)
-    });
-    content.push(Line::from(Span::styled(
-        format!(" Trailing {spark_days} days (one cell per day)"),
-        Style::default().fg(theme::PRIMARY).bold(),
-    )));
-    content.push(Line::from(vec![
-        Span::styled("  Tokens   ", label_dim),
-        Span::styled(tokens_spark, Style::default().fg(theme::PRIMARY)),
-    ]));
-    content.push(Line::from(vec![
-        Span::styled("  $/day    ", label_dim),
-        Span::styled(cost_spark, Style::default().fg(theme::PRIMARY)),
-    ]));
-    content.push(Line::from(""));
-
-    // Top models by cost share (cumulative across all days). Unpriced models
-    // must keep the section alive (their share is unknown, not zero) — hiding
-    // it would erase the only clue that the project's cost is a lower bound.
-    if total_cost > 0.0 || !unpriced_models.is_empty() {
-        let mut models: Vec<(String, f64)> = model_cost.into_iter().collect();
-        models.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        content.push(Line::from(Span::styled(
-            " Models — by cost share",
-            Style::default().fg(theme::PRIMARY).bold(),
-        )));
-        for (name, cost) in models.iter().take(5) {
-            let unknown = unpriced_models.contains(name);
-            let pct_str = if unknown {
-                "—".to_string()
-            } else {
-                crate::text::format_pct_f64(*cost, total_cost)
-            };
-            let clr = model_color(name);
-            let bar_w = 18usize;
-            let filled = if total_cost > 0.0 {
-                ((cost / total_cost) * bar_w as f64).round() as usize
-            } else {
-                0
-            };
-            let bar = crate::text::hbar(filled, bar_w);
-            content.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(bar, Style::default().fg(clr)),
-                Span::styled(format!("  {name:<14}"), Style::default().fg(clr)),
-                Span::styled(
-                    format!("{} ", format_cost_marked(*cost, unknown, 0)),
-                    cost_total_style(unknown),
-                ),
-                Span::styled(pct_str, label_dim),
-            ]));
-        }
-        content.push(Line::from(""));
-    }
-
-    // Top tools (inline).
-    if !tool_count.is_empty() {
-        let mut tools: Vec<(String, usize)> = tool_count
-            .into_iter()
-            .filter(|(name, c)| !name.is_empty() && *c > 0)
-            .collect();
-        // Tiebreaker: alphabetical by tool name. Without this, tools with
-        // equal call counts shuffle between frames because they come from
-        // a HashMap whose iteration order is randomized per instance.
-        tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let inner_w = popup_width.saturating_sub(4) as usize;
-        let mut current = String::from("  ");
-        let mut tool_lines: Vec<Line> = Vec::new();
-        for (name, count) in tools.iter().take(12) {
-            let short = crate::aggregator::format_tool_short(name);
-            let chunk = format!("{short}({count})  ");
-            if current.len() + chunk.len() > inner_w && current.trim() != "" {
-                tool_lines.push(Line::from(Span::styled(
-                    std::mem::take(&mut current),
-                    label_dim,
-                )));
-                current = format!("  {chunk}");
-            } else {
-                current.push_str(&chunk);
-            }
-        }
-        if !current.trim().is_empty() {
-            tool_lines.push(Line::from(Span::styled(current, label_dim)));
-        }
-        if !tool_lines.is_empty() {
-            content.push(Line::from(Span::styled(
-                " Tools — by call count",
-                Style::default().fg(theme::PRIMARY).bold(),
-            )));
-            content.extend(tool_lines);
-            content.push(Line::from(""));
-        }
-    }
-
-    // Recent sessions. Column header matches the row layout below so a
-    // reader doesn't have to decode each row's positional meaning.
-    content.push(Line::from(Span::styled(
-        " Recent session-days — newest first",
-        Style::default().fg(theme::PRIMARY).bold(),
-    )));
-    content.push(Line::from(vec![Span::styled(
-        "      date       branch   duration   tokens     cost      model",
-        Style::default().fg(theme::LABEL),
-    )]));
-    let rows = project_session_rows(state, &path);
-    let cursor = state
-        .project_detail_cursor()
-        .min(rows.len().saturating_sub(1));
-    let mut cursor_line = content.len();
-    let mut row_starts = Vec::with_capacity(rows.len());
-    let mut spend_by_day = std::collections::HashMap::new();
-    for (i, (group, session)) in rows.iter().enumerate() {
-        row_starts.push(content.len());
-        // The row folds in its subagents so it matches the Daily row.
-        let subagents = spend_by_day
-            .entry(group.date)
-            .or_insert_with(|| group.subagent_spend_by_parent())
-            .get(session.file_path.as_path())
-            .copied()
-            .unwrap_or_default();
-        let tokens = session.work_tokens() + subagents.work_tokens;
-        let cost = session.cost(calculator) + subagents.cost;
-        let unpriced = session.has_unpriced_model(calculator) || subagents.unpriced;
-        let model_short = session
-            .day_model()
-            .map_or_else(|| "?".to_string(), crate::aggregator::normalize_model_name);
-        let branch_short = session
-            .git_branch
-            .as_ref()
-            .map(|b| {
-                let name = b.split('/').next_back().unwrap_or(b);
-                format!(" #{name}")
-            })
-            .unwrap_or_default();
-        let dur_str = crate::text::format_duration_mins(session.day_duration_mins().max(1));
-        let selected = i == cursor;
-        if selected {
-            cursor_line = content.len();
-        }
-        let (marker, bg) = if selected {
-            ("▶ ", Style::default().bg(theme::SELECTED_BG))
-        } else {
-            ("  ", Style::default())
-        };
-        content.push(
-            Line::from(vec![
-                Span::styled(format!("{marker}{:>2}. ", i + 1), label_dim),
-                Span::styled(
-                    group.date.format("%Y-%m-%d").to_string(),
-                    Style::default().fg(theme::TIME),
-                ),
-                Span::styled(branch_short, Style::default().fg(theme::BRANCH)),
-                Span::styled(format!("  {dur_str:>6}  "), label_dim),
-                Span::styled(
-                    format!("{:>9}", crate::format_number(tokens)),
-                    Style::default().fg(theme::PRIMARY),
-                ),
-                Span::styled(
-                    format!("  {}", format_cost_marked(cost, unpriced, 2)),
-                    cost_style_marked(cost, unpriced),
-                ),
-                Span::styled(
-                    format!("  [{model_short}]"),
-                    Style::default().fg(model_color(&model_short)),
-                ),
-            ])
-            .style(bg),
-        );
-        // What the session was about, as Daily and Activity name it; the id
-        // stands in only when it has no title of any kind.
-        let title = resolved_title(&state.session_titles, session).map_or_else(
-            || {
-                session
-                    .file_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("?")
-                    .to_string()
-            },
-            str::to_string,
-        );
-        content.push(
-            Line::from(Span::styled(
-                format!(
-                    "      {}",
-                    truncate_with_ellipsis(&title, usize::from(popup_width).saturating_sub(10))
-                ),
-                Style::default().fg(if selected {
-                    theme::TITLE
-                } else {
-                    theme::SNIPPET
-                }),
-            ))
-            .style(bg),
-        );
-    }
-
-    let visible_height = popup_height.saturating_sub(2) as usize;
-    let max_scroll = content.len().saturating_sub(visible_height);
-    // The cursor's row is two lines tall.
-    let scroll = follow_row(
-        state.project_detail_scroll(),
-        cursor_line,
-        2,
-        visible_height,
-        cursor == 0,
-    )
-    .min(max_scroll);
-    state.set_project_detail_scroll(scroll);
-    state.set_project_detail_cursor(cursor);
-    let row_lines: Vec<(usize, usize)> = row_starts
-        .iter()
-        .enumerate()
-        .map(|(i, &start)| {
-            let end = row_starts.get(i + 1).copied().unwrap_or(start + 2);
-            (start, end - start)
-        })
-        .collect();
-    record_cursor_rows(state, popup_area, &row_lines, scroll);
-
-    // Footer aligned with the other detail popups (CLAUDE.md "Footer /
-    // title_bottom Format"): `key: action` with colon+space, `▲▼` for the
-    // can-scroll indicator (not `↑↓` — those are reserved for keybind
-    // hints), and a position chip `[N/M project-label]` mirroring the
-    // Insights detail's `[N/M panel]`.
-    let can_scroll_up = scroll > 0;
-    let can_scroll_down = scroll + visible_height < content.len();
-    let scroll_indicator = if can_scroll_up && can_scroll_down {
-        " ▲▼ "
-    } else if can_scroll_up {
-        " ▲ "
-    } else if can_scroll_down {
-        " ▼ "
-    } else {
-        ""
-    };
-    let project_total = state.stats.project_stats.len();
-    let project_pos = state.dashboard_scroll[crate::DashPanel::Projects] + 1;
-    let position_chip = if project_total > 0 {
-        format!(" [{project_pos}/{project_total} {label}] ")
-    } else {
-        String::new()
-    };
-
-    let title = format!(" Project · {label} ");
-    let mut footer = popup_hints(
-        &mut state.layout,
-        popup_area,
-        &[("↑↓", "session"), ("Enter", "info"), ("q/Esc", "back")],
-    );
-    footer.spans.extend([
-        Span::styled(scroll_indicator, Style::default().fg(theme::WARNING)),
-        Span::styled(position_chip, Style::default().fg(theme::PRIMARY)),
-    ]);
-    let block = popup_block(&title).title_bottom(footer);
-    let paragraph = ratatui::widgets::Paragraph::new(content)
-        .scroll((scroll as u16, 0))
-        .block(block);
-    frame.render_widget(paragraph, popup_area);
-}
-
-fn draw_help_popup(frame: &mut Frame, area: Rect, state: &mut AppState) {
-    use ratatui::widgets::Clear;
-
-    let popup_width = 76.min(area.width.saturating_sub(4));
-    let popup_height = area.height.saturating_sub(4).min(44);
-
-    let popup_area = centered(area, popup_width, popup_height);
-
-    state.layout.active_popup_area = Some(popup_area);
-    frame.render_widget(Clear, popup_area);
-
-    let mut content = vec![
-        Line::from(Span::styled(
-            "  Global",
-            Style::default().fg(theme::HEADER).bold(),
-        )),
-        Line::from("  Tab / 1-4     Switch tabs (Dashboard/Live/Daily/Insights)"),
-        Line::from("  /             Search sessions (inline filters supported)"),
-        Line::from("                ↑↓ navigate results · ↑ recalls history while empty"),
-        Line::from("                filter:live|paused|busy|today|week|month"),
-        Line::from("                filter:date:Y-M-D"),
-        Line::from("                project:NAME · branch:NAME · model:NAME"),
-        Line::from("  f             Open period filter"),
-        Line::from("                MCP stale is judged at a past period's last day"),
-        Line::from("  p             Open project filter"),
-        Line::from("  m             Open pinned-sessions view (header shows `*N` count)"),
-        Line::from("                J / K in the pin list reorders the focused entry"),
-        Line::from("  ?             Show this help"),
-        Line::from("  q             Quit (press twice to confirm)"),
-        Line::from("  Popups        d/u page · g/G top/end in every scrolling popup"),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Dashboard ", Style::default().fg(theme::HEADER).bold()),
-            Span::styled("(Tab 1)", Style::default().fg(theme::LABEL)),
-        ]),
-        Line::from("  ←/→ h/l       Switch panels"),
-        Line::from("  ↑/↓ j/k       Scroll panel content"),
-        Line::from("  Enter         Expand panel detail"),
-        Line::from("  Projects detail: j/k move cursor, click row to select,"),
-        Line::from("                   Enter / double-click → per-project popup"),
-        Line::from("                   s toggles sort (recent ↔ tokens)"),
-        Line::from("  Models/Languages: s toggles sort (recent ↔ tokens)"),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "  Ecosystem detail popup",
-            Style::default().fg(theme::HEADER).bold(),
-        )]),
-        Line::from("  ←/→ h/l Tab   Switch section (Tools/Skills/Commands/Subagents)"),
-        Line::from("  1-4           Jump to section"),
-        Line::from("  ↑/↓ j/k       Scroll within section"),
-        Line::from("  PgUp/PgDn u/d Page scroll (10 lines)"),
-        Line::from("  Home/End g/G  Jump to top / bottom"),
-        Line::from("  Enter/Space   (Tools) Expand/collapse MCP server"),
-        Line::from("  o / c         (Tools) Open all / close all MCP servers"),
-        Line::from("  s             Toggle sort (recent ↔ calls), all sections"),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Live ", Style::default().fg(theme::HEADER).bold()),
-            Span::styled("(Tab 2)", Style::default().fg(theme::LABEL)),
-        ]),
-        Line::from("  ↑/↓ j/k       Select session (busy → today → older → paused)"),
-        Line::from("  Enter         Session details (pid / status)"),
-        Line::from("                in details: Enter opens the conversation"),
-        Line::from("  Space         Pin / unpin (same as Daily)"),
-        Line::from("  y             Copy `cd ... && claude -r UUID` to clipboard"),
-        Line::from("  s             Session summary (AI)"),
-        Line::from("  ←/→ h/l       Time-travel: step back/forward through frozen snapshots"),
-        Line::from("  t             Edit session title"),
-        Line::from("  T             Jump back to the live now view"),
-        Line::from("  v             Cycle pane layout (split / active / paused)"),
-        Line::from("  /             Search, pre-filtered to filter:live"),
-        Line::from("  Glyphs        🟢 busy · ◉ today · ○ older"),
-        Line::from("                ⏸ paused · ⟳ alive in prior run"),
-        Line::from("                past snapshot: ● still live now · · ended since"),
-        Line::from("  Cache         ●Nm warm N more min · ↻$ rewrite cost, API rates"),
-        Line::from("  Σ             Tokens and cost over every day of the session"),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Daily ", Style::default().fg(theme::HEADER).bold()),
-            Span::styled("(Tab 3)", Style::default().fg(theme::LABEL)),
-        ]),
-        Line::from("  ←/→ h/l       Navigate days"),
-        Line::from("  ↑/↓ j/k       Select session (or scroll breakdown)"),
-        Line::from("  ↑ past top    Focus breakdown, then activity · Enter opens it"),
-        Line::from("  t             Edit session title"),
-        Line::from("  T             Jump to today"),
-        Line::from("  Enter         Session details (also double-click)"),
-        Line::from("                in details: Enter opens the conversation"),
-        Line::from("  ⇧Enter / C    Open conversation in a new pane"),
-        Line::from("  Space         Pin / unpin session"),
-        Line::from("  y             Copy `cd ... && claude -r UUID` to clipboard"),
-        Line::from("  s / S         Session / Day summary (AI)"),
-        Line::from("                in popup: r regenerate · t write resume title"),
-        Line::from("  Glyphs        · started this day · » continued from an earlier day"),
-        Line::from("                * pinned  (same marks on Live and the conversation list)"),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Insights ", Style::default().fg(theme::HEADER).bold()),
-            Span::styled("(Tab 4)", Style::default().fg(theme::LABEL)),
-        ]),
-        Line::from("  ←/→ h/l       Switch panel"),
-        Line::from("  Enter / i     Open detail popup (scroll and ←/→ live there)"),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Conversation ", Style::default().fg(theme::HEADER).bold()),
-            Span::styled("(from Daily / Live)", Style::default().fg(theme::LABEL)),
-        ]),
-        Line::from("  ↑/↓ j/k       Select message"),
-        Line::from("  Enter         Expand / collapse message (compact view)"),
-        Line::from("  c             Toggle compact ↔ full transcript"),
-        Line::from("  d/u           Scroll page (20 lines)"),
-        Line::from("  i             Session details"),
-        Line::from("  s             Session summary (AI)"),
-        Line::from("  y             Copy message (pane) · resume command (list)"),
-        Line::from("  Space / t     (list) Pin / unpin · edit title"),
-        Line::from("  /             Search in conversation (reopen restores the last query)"),
-        Line::from("  Enter/\u{21e7}Enter  Next / previous match \u{b7} Esc ends the search"),
-        Line::from("  n/N           Jump to next / previous message"),
-        Line::from("  g/G           Top / Bottom"),
-        Line::from("  C             Open another session in a new pane"),
-        Line::from("  0-4           Focus list (0) or pane 1-4 · Tab/h/l cycle focus"),
-        Line::from("  ⇧Tab          Cycle list mode (Day / Pinned / All)"),
-        Line::from("  H/L           Previous / next day (Day list mode)"),
-        Line::from("  X             Close the focused pane · C opens one"),
-        Line::from("  Q             Close all panes and leave · q/Esc step out one level"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  CLI Options ",
-            Style::default().fg(theme::HEADER).bold(),
-        )),
-    ];
-    let inner_w = popup_width.saturating_sub(4) as usize;
-    let flag_col = 16;
-    // Wrapped onto the description column rather than cut: a flag's help text
-    // is the whole content of its row, and these are the only rows in the
-    // popup long enough to reach the edge.
-    let desc_w = inner_w.saturating_sub(flag_col + 3).max(16);
-    for (flag, help) in crate::cli_help_lines() {
-        let (wrapped, _) = crate::text::wrap_text_with_continuation(&help, desc_w);
-        let parts = if wrapped.is_empty() {
-            vec![String::new()]
-        } else {
-            wrapped
-        };
-        for (i, part) in parts.iter().enumerate() {
-            let head = if i == 0 { flag.as_str() } else { "" };
-            content.push(Line::from(format!("  {head:<flag_col$} {part}")));
-        }
-    }
-    content.extend_from_slice(&[
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Note ",
-            Style::default().fg(theme::HEADER).bold(),
-        )),
-        Line::from("  Tokens = input + output (excludes cache); also called \"work tokens\""),
-        Line::from("  Costs  = estimated from API pricing"),
-        Line::from("  $/MTok work   = cost ÷ work tokens (input+output)"),
-        Line::from("  $/MTok billed = cost ÷ all billed tokens (input+output+cache)"),
-        Line::from("  Cache TTL: 5m (1.25× base) vs 1h (2× base);"),
-        Line::from("             higher 5m share = cheaper writes"),
-        Line::from("  Cache  = ~/.ccsight/cache-v*.json"),
-        Line::from("  Pins   = ~/.ccsight/pins.json"),
-    ]);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::PRIMARY))
-        .title(Span::styled(
-            " Help [↑↓: scroll] ",
-            Style::default().fg(theme::PRIMARY).bold(),
-        ))
-        .title_bottom(popup_hints(
-            &mut state.layout,
-            popup_area,
-            &[("↑↓", "scroll"), ("?/q/Esc", "close")],
-        ));
-    let inner = block.inner(popup_area);
-    let total_lines = content.len() as u16;
-    let max_scroll = total_lines.saturating_sub(inner.height);
-    state.set_help_scroll(state.help_scroll().min(max_scroll));
-
-    let popup = Paragraph::new(content)
-        .block(block)
-        .scroll((state.help_scroll(), 0));
-
-    frame.render_widget(popup, popup_area);
-
-    draw_scrollbar(
-        frame,
-        popup_area,
-        state.help_scroll() as usize,
-        total_lines as usize,
-        inner.height as usize,
-    );
-}
-
-fn draw_search_popup(frame: &mut Frame, area: Rect, state: &mut crate::AppState) {
-    use ratatui::widgets::Clear;
-
-    let popup_width = (area.width as f32 * 0.8) as u16;
-    let popup_height = 24.min(area.height.saturating_sub(4));
-
-    let popup_area = Rect {
-        x: area.width.saturating_sub(popup_width) / 2,
-        y: 3,
-        width: popup_width,
-        height: popup_height,
-    };
-
-    frame.render_widget(Clear, popup_area);
-
-    let inner = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(popup_area);
-    state.layout.search_results_area = Some(inner[1]);
-
-    // Pre-parse the input so the title can echo back the recognised
-    // filters as bracketed chips. Treats the title as feedback: the
-    // user can tell at a glance whether their `filter:` syntax was
-    // recognised (chip appears) or got mis-typed (chip absent).
-    let (parsed_filters, free_text) = crate::search::parse_search_query(&state.search_input.text);
-    let chip_style = Style::default()
-        .bg(theme::PRIMARY)
-        .fg(theme::TEXT_DARK)
-        .add_modifier(Modifier::BOLD);
-    let mut title_spans: Vec<Span<'static>> = Vec::new();
-    let title: String = if state.searching {
-        " Search [Searching...] ".to_string()
-    } else if state.search_index.is_none() && state.index_build_task.is_some() {
-        " Search [Indexing...] ".to_string()
-    } else if state.search_input.text.is_empty() {
-        " Search (Enter: open, Esc: close) ".to_string()
-    } else {
-        // Results are deduped to one row per session inside the search
-        // pipeline, so the headline is a straight session count.
-        let hits = state.search_results.len();
-        let headline = format!(" Search · {} ", crate::text::count_noun(hits, "session"));
-        title_spans.push(Span::styled(
-            headline.clone(),
-            Style::default().fg(theme::PRIMARY).bold(),
-        ));
-        let mut push_chip = |label: String| {
-            title_spans.push(Span::styled(format!(" {label} "), chip_style));
-            title_spans.push(Span::raw(" "));
-        };
-        if let Some(s) = parsed_filters.state {
-            push_chip(
-                match s {
-                    crate::search::SessionStateFilter::Live => "live",
-                    crate::search::SessionStateFilter::Paused => "paused",
-                    crate::search::SessionStateFilter::Busy => "busy",
-                }
-                .to_string(),
-            );
-        }
-        if let Some(p) = parsed_filters.period {
-            let label = match p {
-                crate::search::PeriodFilter::Today => "today".to_string(),
-                crate::search::PeriodFilter::Week => "week".to_string(),
-                crate::search::PeriodFilter::Month => "month".to_string(),
-                crate::search::PeriodFilter::On(d) => d.format("%Y-%m-%d").to_string(),
-            };
-            push_chip(label);
-        }
-        if let Some(p) = &parsed_filters.project {
-            push_chip(format!("project:{p}"));
-        }
-        if let Some(m) = &parsed_filters.model {
-            push_chip(format!("model:{m}"));
-        }
-        if let Some(b) = &parsed_filters.branch {
-            push_chip(format!("branch:{b}"));
-        }
-        // The view's own filters narrow the search too; name them, in the
-        // chips' quieter form, so a short result list explains itself.
-        let mut view = Vec::new();
-        if state.period_filter != crate::PeriodFilter::All {
-            view.push(format!("f:{}", state.period_filter.label()));
-        }
-        if let Some(p) = &state.project_filter {
-            view.push(format!("p:{}", state.project_label(p)));
-        }
-        if !view.is_empty() {
-            title_spans.push(Span::styled(
-                format!("in {} ", view.join(" ")),
-                Style::default().fg(theme::LABEL),
-            ));
-        }
-        // An unrecognised `filter:` value falls back to a text search, which
-        // finds nothing; say so, with the values that work.
-        if let Some(bad) = free_text
-            .split_whitespace()
-            .find(|t| t.starts_with("filter:"))
-        {
-            title_spans.push(Span::styled(
-                format!("⚠ {bad}? try today·week·month·date:YYYY-MM-DD·live·paused·busy "),
-                Style::default().fg(theme::WARNING),
-            ));
-        }
-        headline
-    };
-
-    // Always-visible filter syntax hint on the input's bottom border —
-    // discoverable even after the empty-state help disappears.
-    let title_line = if title_spans.is_empty() {
-        ratatui::text::Line::from(Span::styled(title, Style::default().fg(theme::PRIMARY)))
-    } else {
-        ratatui::text::Line::from(title_spans)
-    };
-    let input_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::PRIMARY))
-        .title(title_line);
-
-    // Reverse-video query = "selected" (VS Code find widget): the next typed
-    // char replaces the restored text wholesale. Mirrors the pane search bar.
-    let query_style = if state.search_select_all {
-        Style::default().fg(theme::TEXT_BRIGHT).bg(theme::WARM)
-    } else {
-        Style::default().fg(theme::TEXT_BRIGHT)
-    };
-    let input_line = Line::from(state.search_input.render_spans(
-        "/",
-        query_style,
-        Style::default().fg(theme::TEXT_BRIGHT).bg(theme::PRIMARY),
-    ));
-    let input = Paragraph::new(input_line).block(input_block);
-    frame.render_widget(input, inner[0]);
-
-    // Standing key hint: j/k are literal input here (unlike every list
-    // view), and ↑ is context-dependent — without this line both read as
-    // broken keys.
-    let results_block = Block::default()
-        .borders(Borders::LEFT | Borders::RIGHT | Borders::BOTTOM)
-        .border_style(Style::default().fg(theme::PRIMARY))
-        .title_bottom({
-            let footer = popup_footer(&[
-                ("↑↓", "results"),
-                ("↑(empty)", "history"),
-                ("Enter", "open"),
-                ("Esc", "close"),
-            ]);
-            record_hint_areas(&mut state.layout, bottom_border(inner[1]), &footer);
-            footer
-        });
-
-    if state.search_results.is_empty() {
-        let no_results = if state.search_input.text.is_empty() {
-            "Type to search projects, summaries, branches, dates, content...\n\
-             Filters: filter:live|paused|busy|today|week|month  filter:date:Y-M-D\n\
-                      project:NAME · branch:NAME · model:NAME"
-        } else if state.searching {
-            "Searching content..."
-        } else if state.loading {
-            // Nothing is searchable before the first load lands.
-            "Loading sessions — results appear once they are read"
-        } else if state.search_index.is_none() && state.index_build_task.is_some() {
-            // The title says `[Indexing...]` on the same condition; "No
-            // results" here would claim an answer the index has not given.
-            "Indexing — content matches appear once the index is ready"
-        } else {
-            "No results found"
-        };
-        let text = Paragraph::new(no_results)
-            .style(Style::default().fg(theme::PLACEHOLDER))
-            .block(results_block);
-        frame.render_widget(text, inner[1]);
-    } else {
-        let item_height = 2usize;
-        let visible_items = inner[1].height.saturating_sub(2) as usize / item_height;
-        let start = if state.search_selected >= visible_items {
-            state.search_selected - visible_items + 1
-        } else {
-            0
-        };
-
-        let inner_w = inner[1].width.saturating_sub(2) as usize;
-        let items: Vec<ListItem> = state
-            .search_results
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(visible_items)
-            .map(|(i, result)| {
-                let group = &state.daily_groups[result.day_idx];
-                let session = group
-                    .user_sessions()
-                    .nth(result.session_idx)
-                    .unwrap_or_else(|| &group.sessions[0]);
-                let date_str = group.date.format("%Y-%m-%d").to_string();
-                let project = state.project_label(&session.project_name);
-                let branch = session
-                    .git_branch
-                    .as_ref()
-                    .map(|b| format!("#{}", b.split('/').next_back().unwrap_or(b)))
-                    .unwrap_or_default();
-
-                // Untitled sessions promote their opening user message so
-                // line 1 never renders as a blank left column.
-                let summary = resolved_title(&state.session_titles, session)
-                    .or(session.first_user_message.as_deref())
-                    .unwrap_or("");
-                // Line-2 snippet is suppressed when it would just echo the
-                // title on line 1: a [sum] hit that matched at offset 0 gets
-                // no leading ellipsis from extract_snippet, so the snippet
-                // equals the title's prefix character-for-character.
-                let snippet_text = match result.snippet.as_deref() {
-                    Some(s) => {
-                        let echoes_title =
-                            matches!(result.match_type, search::SearchMatchType::Summary)
-                                && !s.starts_with('…')
-                                && !s.starts_with("...");
-                        if echoes_title { "" } else { s }
-                    }
-                    None => "",
-                };
-
-                let selected = i == state.search_selected;
-                let sel_style = Style::default()
-                    .bg(theme::SELECTED_BG)
-                    .fg(theme::TEXT_BRIGHT);
-                let pinned = state.pins.is_pinned(&session.file_path);
-                let model_short = session
-                    .model
-                    .as_deref()
-                    .map_or_else(|| "?".to_string(), crate::aggregator::normalize_model_name);
-
-                // Content-forward layout: the title leads line 1 (bright,
-                // left) so titles scan down a shared edge, with
-                // `project#branch · date` right-aligned and dim; line 2 is the
-                // matched snippet, query bolded. Tokens / cost live in the
-                // Session Detail popup (`i`), off the scan list.
-                use unicode_width::UnicodeWidthStr;
-                // `▶` = selection (as in Daily/Live lists); `▸` stays
-                // reserved for collapse carets so one glyph keeps one job.
-                let marker = if selected {
-                    "▶ "
-                } else if pinned {
-                    "* "
-                } else {
-                    "  "
-                };
-                let right = if branch.is_empty() {
-                    format!("{project} · {date_str}")
-                } else {
-                    format!("{project}{branch} · {date_str}")
-                };
-                let title_avail = inner_w.saturating_sub(2 + right.width() + 2);
-                let title = truncate_with_ellipsis(summary, title_avail);
-                let gap = title_avail.saturating_sub(title.width()) + 2;
-
-                let marker_style = if selected {
-                    sel_style
-                } else if pinned {
-                    Style::default().fg(theme::WARNING)
-                } else {
-                    Style::default().fg(theme::SEPARATOR)
-                };
-                // Query occurrences bold everywhere they appear — title,
-                // snippet, or preview — because quick-path rows (project /
-                // branch / summary matches) carry no snippet at all.
-                let title_base = if selected {
-                    sel_style
-                } else {
-                    Style::default().fg(theme::TEXT_BRIGHT)
-                };
-                let hit_style = |base: Style| base.add_modifier(Modifier::BOLD);
-                let mut line1_spans = vec![Span::styled(marker.to_string(), marker_style)];
-                line1_spans.extend(highlight_terms(
-                    &title,
-                    &free_text,
-                    title_base,
-                    hit_style(title_base),
-                ));
-                line1_spans.push(Span::styled(
-                    " ".repeat(gap),
-                    if selected {
-                        sel_style
-                    } else {
-                        Style::default()
-                    },
-                ));
-                line1_spans.push(Span::styled(
-                    right,
-                    if selected {
-                        sel_style
-                    } else {
-                        Style::default().fg(theme::LABEL)
-                    },
-                ));
-                let line1 = Line::from(line1_spans);
-
-                // Line 2 is the row's context, dim and indented: the matched
-                // snippet (query bolded) for a content hit, else the session's
-                // opening user message as a preview of what it was about, else
-                // the model as a last resort so the row keeps its height.
-                let base2 = if selected {
-                    sel_style
-                } else {
-                    Style::default().fg(theme::SNIPPET)
-                };
-                let line2 = if !snippet_text.is_empty() {
-                    let snip = truncate_with_ellipsis(snippet_text, inner_w.saturating_sub(4));
-                    let hit = if selected {
-                        hit_style(sel_style)
-                    } else {
-                        hit_style(Style::default().fg(theme::ACCENT))
-                    };
-                    let mut spans = vec![Span::styled("    ".to_string(), base2)];
-                    spans.extend(highlight_terms(&snip, &free_text, base2, hit));
-                    Line::from(spans)
-                } else {
-                    let preview = session
-                        .first_user_message
-                        .as_deref()
-                        .filter(|m| *m != summary)
-                        .unwrap_or(&model_short);
-                    let preview = truncate_with_ellipsis(preview, inner_w.saturating_sub(4));
-                    let pv_base = if selected {
-                        sel_style
-                    } else {
-                        Style::default().fg(theme::SNIPPET)
-                    };
-                    let mut spans = vec![Span::styled("    ".to_string(), pv_base)];
-                    spans.extend(highlight_terms(
-                        &preview,
-                        &free_text,
-                        pv_base,
-                        hit_style(pv_base),
-                    ));
-                    Line::from(spans)
-                };
-                ListItem::new(vec![line1, line2])
-            })
-            .collect();
-
-        let list = List::new(items).block(results_block);
-        frame.render_widget(list, inner[1]);
+        format!("{}d", secs / 86400)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::helpers::live_session_fixture;
+    use crate::{ConversationBlock, ConversationMessage};
+    // The tests reach into every view; the views themselves stay apart.
+    use super::{conversation::*, popups::*};
+    use chrono::Local;
+    use unicode_width::UnicodeWidthStr;
 
     mod span_width {
         use super::super::{Span, spans_width, truncate_spans};
@@ -8972,7 +1962,7 @@ mod tests {
         let Some(key) = hint_at(&state.layout, col, row as u16) else {
             return false;
         };
-        crate::dispatch_key(state, key);
+        crate::handlers::dispatch::dispatch_key(state, key);
         true
     }
 
@@ -8994,7 +1984,7 @@ mod tests {
         state.tab = crate::Tab::Daily;
         state.selected_day = state.daily_groups.len() - 1;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         let text = render_to_text(&mut state, 140, 45);
         assert!(
             click_hint(&mut state, &text, "t: title"),
@@ -9016,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_tab_footer_drops_whole_hints_from_the_right() {
+    fn a_narrow_tab_footer_wraps_whole_hints_then_drops_from_the_right() {
         let state = create_test_state();
         let pairs = [
             ("?", "help"),
@@ -9024,17 +2014,17 @@ mod tests {
             ("←→", "day"),
             ("Space", "pin"),
         ];
-        let text = |w| -> String {
-            tab_help_bar(&state, w, &pairs)
-                .spans
+        let text = |w| -> Vec<String> {
+            tab_help_lines(&state, w, &pairs)
                 .iter()
-                .map(|s| s.content.as_ref())
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
                 .collect()
         };
-        assert_eq!(text(u16::MAX), " ?:help q:quit ←→:day Space:pin");
-        assert_eq!(text(24), " ?:help q:quit ←→:day");
+        assert_eq!(text(u16::MAX), [" ?:help q:quit ←→:day Space:pin"]);
+        assert_eq!(text(24), [" ?:help q:quit ←→:day", " Space:pin"]);
+        assert_eq!(text(15), [" ?:help q:quit", " ←→:day"]);
         // The first two stay even when they alone overflow.
-        assert_eq!(text(3), " ?:help q:quit");
+        assert_eq!(text(3), [" ?:help q:quit", " ←→:day"]);
     }
 
     #[test]
@@ -9048,22 +2038,93 @@ mod tests {
             let mut state = create_test_state();
             state.tab = tab;
             let text = render_to_text(&mut state, 60, 20);
-            let footer = text.lines().last().unwrap_or_default().trim_end();
-            assert!(footer.starts_with(" ?:help"), "{name}: {footer:?}");
-            // Ends on a whole `key:action`, never a cut word.
-            let last = footer.rsplit(' ').next().unwrap_or_default();
-            assert!(
-                last.contains(':') && !last.ends_with(':'),
-                "{name} footer cut mid-hint: {footer:?}"
-            );
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines
+                .iter()
+                .rposition(|l| l.starts_with(" ?:help"))
+                .unwrap_or_else(|| panic!("{name}: no footer\n{text}"));
+            assert!(lines.len() - start <= 2, "{name}: {:?}", &lines[start..]);
+            // Each line ends on a whole `key:action`, never a cut word.
+            for footer in &lines[start..] {
+                let last = footer.trim_end().rsplit(' ').next().unwrap_or_default();
+                assert!(
+                    last.contains(':') && !last.ends_with(':'),
+                    "{name} footer cut mid-hint: {footer:?}"
+                );
+            }
         }
+    }
+
+    // A footer too long for one line takes two, so a phone width still shows
+    // every hint; the body gives up the row.
+    #[test]
+    fn a_narrow_footer_takes_a_second_line_instead_of_dropping_hints() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        let text = render_to_text(&mut state, 40, 90);
+        let lines: Vec<&str> = text.lines().collect();
+        let footer = &lines[lines.len() - 2..];
+        assert!(footer[0].starts_with(" ?:help"), "{footer:?}");
+        assert!(footer[1].contains("m:pins"), "{footer:?}");
+    }
+
+    // A cramped header drops its least telling segments first: the cache
+    // count goes before the session count.
+    #[test]
+    fn a_narrow_header_keeps_the_session_count_over_the_cache_count() {
+        let mut state = create_test_state();
+        state.cache_stats = Some(crate::aggregator::stats::CacheStats {
+            cached_files: 9000,
+            parsed_files: 1,
+        });
+        let header = |state: &mut AppState, w| {
+            render_to_text(state, w, 45)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let wide = header(&mut state, 140);
+        assert!(
+            wide.contains("sessions") && wide.contains("cache"),
+            "{wide}"
+        );
+        let narrow = header(&mut state, 40);
+        assert!(
+            narrow.contains("sessions") && !narrow.contains("cache"),
+            "{narrow}"
+        );
+    }
+
+    // With a filter on and no room beside the tabs, the chip gets a row of its
+    // own under them rather than vanishing; a click there still opens it.
+    #[test]
+    fn an_active_filter_keeps_its_chip_on_a_narrow_tab_bar() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.period_filter = crate::PeriodFilter::ALL_VARIANTS[1];
+        let wide = render_to_text(&mut state, 140, 45);
+        assert!(wide.lines().nth(1).unwrap().contains("f:"), "{wide}");
+
+        let text = render_to_text(&mut state, 40, 90);
+        let chips = text.lines().nth(2).unwrap();
+        assert!(chips.contains("f:"), "{text}");
+        let trigger = state.layout.filter_popup_area_trigger.expect("chip");
+        assert_eq!(trigger.y, 2);
+        crate::handlers::mouse::handle_mouse_click(&mut state, trigger.x, trigger.y);
+        assert!(state.show_filter_popup());
+
+        state.active_popup = crate::ActivePopup::None;
+        state.period_filter = crate::PeriodFilter::All;
+        let idle = render_to_text(&mut state, 40, 90);
+        assert!(idle.lines().nth(2).unwrap().starts_with('┌'), "{idle}");
     }
 
     #[test]
     fn search_mode_replaces_the_tab_bar_with_the_search_keys() {
         let mut state = create_test_state();
         let pairs = [("q", "quit"), ("←→", "panel")];
-        let normal: String = tab_help_bar(&state, u16::MAX, &pairs)
+        let normal: String = tab_help_lines(&state, u16::MAX, &pairs)[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
@@ -9071,7 +2132,7 @@ mod tests {
         assert!(normal.contains("q:quit"));
 
         state.search_mode = true;
-        let searching: String = tab_help_bar(&state, u16::MAX, &pairs)
+        let searching: String = tab_help_lines(&state, u16::MAX, &pairs)[0]
             .spans
             .iter()
             .map(|s| s.content.as_ref())
@@ -9205,29 +2266,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_of_a_ccsight_generated_session_shows_the_new_name() {
-        let mut s = crate::test_helpers::helpers::make_session("p", None, None);
-        let (prompt, label) = crate::summary::GENERATED_PROMPTS[0];
-        s.first_user_message = Some(format!("{prompt} …"));
-        let own = s.display_title().map(str::to_string);
-        let mut titles = std::collections::HashMap::new();
-        if let Some(t) = &own {
-            titles.insert(s.file_path.clone(), t.clone());
-        }
-        assert_eq!(
-            resolved_title(&titles, &s),
-            Some(label),
-            "unrenamed keeps its label"
-        );
-        titles.insert(s.file_path.clone(), "my name".to_string());
-        assert_eq!(
-            resolved_title(&titles, &s),
-            Some("my name"),
-            "the rename was hidden"
-        );
-    }
-
-    #[test]
     fn splash_progress_line_is_empty_before_the_walk_publishes_a_total() {
         assert!(progress_spans(0, 0).is_empty());
         assert!(progress_spans(12, 0).is_empty());
@@ -9296,8 +2334,11 @@ mod tests {
     fn test_calc_scroll_zero_height() {
         let (visible, max_scroll, scroll) = calc_scroll(0, 10, 0, 2);
         assert_eq!(visible, 0);
-        assert_eq!(max_scroll, 10);
+        // Still a row index: a `pos/total` title never reads past its total.
+        assert_eq!(max_scroll, 9);
         assert_eq!(scroll, 0);
+        assert_eq!(calc_scroll(0, 10, 50, 2).2, 9);
+        assert_eq!(calc_scroll(0, 0, 5, 2), (0, 0, 0));
     }
 
     #[test]
@@ -9315,7 +2356,7 @@ mod tests {
             .with_ymd_and_hms(2026, 5, 21, 15, 45, 0)
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let s = super::format_session_range(start, last, now_local);
+        let s = super::live::format_session_range(start, last, now_local);
         assert_eq!(s, "[12:30–15:45]");
     }
 
@@ -9334,7 +2375,7 @@ mod tests {
             .with_ymd_and_hms(2026, 5, 19, 11, 30, 0)
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let s = super::format_session_range(start, last, now_local);
+        let s = super::live::format_session_range(start, last, now_local);
         assert_eq!(s, "[05-19 09:00–11:30]");
     }
 
@@ -9378,7 +2419,7 @@ mod tests {
         };
 
         let now = chrono::Utc.with_ymd_and_hms(2026, 5, 22, 0, 0, 0).unwrap();
-        let resolved = super::live_session_last_activity(&state, &live, now);
+        let resolved = crate::view_model::live::live_session_last_activity(&state, &live, now);
         assert_eq!(
             resolved, conv_last,
             "meta.day_last_timestamp must beat updated_at / jsonl_mtime"
@@ -9400,7 +2441,7 @@ mod tests {
             .with_ymd_and_hms(2026, 5, 21, 10, 0, 0)
             .unwrap()
             .with_timezone(&chrono::Utc);
-        let s = super::format_session_range(start, last, now_local);
+        let s = super::live::format_session_range(start, last, now_local);
         assert_eq!(s, "[05-20 20:00–05-21 10:00]");
     }
 
@@ -9779,7 +2820,7 @@ mod tests {
         let popups: Vec<crate::ActivePopup> = vec![
             crate::ActivePopup::None,
             crate::ActivePopup::Help { scroll: 0 },
-            crate::ActivePopup::Detail { back: None },
+            crate::ActivePopup::detail(None),
             crate::ActivePopup::Summary { scroll: 0 },
             crate::ActivePopup::InsightsDetail { scroll: 0 },
             crate::ActivePopup::DashboardDetail,
@@ -9994,6 +3035,105 @@ mod tests {
         }
     }
 
+    // Stamped rows carry no time; a divider above them does, and it closes
+    // the previous row's range so the cursor never lands on it.
+    #[test]
+    fn compact_rows_leave_the_time_to_a_divider() {
+        let t0 = chrono::Utc::now();
+        let mut messages = vec![
+            conv_msg("user", vec![ConversationBlock::Text("first".into())]),
+            conv_msg("assistant", vec![ConversationBlock::Text("second".into())]),
+            conv_msg(
+                "user",
+                vec![ConversationBlock::Text("after a pause".into())],
+            ),
+        ];
+        for (m, mins) in messages.iter_mut().zip([0, 1, 90]) {
+            m.timestamp_utc = Some(t0 + chrono::Duration::minutes(mins));
+        }
+        let (lines, positions, _) =
+            render_compact_lines(&messages, 60, &std::collections::HashSet::new());
+        let text = |i: usize| {
+            lines[i]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let row = |p: usize| text(positions[p].0);
+        assert!(text(0).starts_with("── "), "{}", text(0));
+        assert_eq!(row(0), "▸ You first");
+        assert_eq!(positions[1].0 + 1, positions[2].0 - 1, "divider between");
+        assert!(text(positions[2].0 - 1).starts_with("── "));
+        assert_eq!(row(2), "▸ You after a pause");
+    }
+
+    // The pane's bottom border carries the cursor row's time.
+    #[test]
+    fn the_pane_border_shows_the_cursor_rows_time() {
+        let mut state = create_test_state();
+        state.show_conversation = true;
+        state.active_pane_index = Some(0);
+        let t0 = chrono::Utc::now();
+        let mut msgs = vec![
+            conv_msg("user", vec![ConversationBlock::Text("one".into())]),
+            conv_msg("assistant", vec![ConversationBlock::Text("two".into())]),
+        ];
+        for (m, mins) in msgs.iter_mut().zip([0, 5]) {
+            m.timestamp_utc = Some(t0 + chrono::Duration::minutes(mins));
+        }
+        state.panes = vec![crate::ConversationPane {
+            messages: std::sync::Arc::new(msgs),
+            selected_message: 1,
+            ..Default::default()
+        }];
+        let text = render_to_text(&mut state, 140, 45);
+        let at = (t0 + chrono::Duration::minutes(5))
+            .with_timezone(&Local)
+            .format("%H:%M");
+        assert!(text.contains(&format!("msg 2/2 · {at}")), "{text}");
+    }
+
+    // The `[i]` a pane draws is where a click opens the detail, side by side
+    // or stacked: the draw records the button and the click reads it back.
+    #[test]
+    fn a_click_on_the_drawn_info_button_opens_the_detail() {
+        for (w, h) in [(140u16, 45u16), (40, 90)] {
+            let mut state = create_test_state();
+            state.show_conversation = true;
+            state.active_pane_index = Some(0);
+            let path = state
+                .daily_groups
+                .iter()
+                .flat_map(|g| &g.sessions)
+                .next()
+                .expect("a session")
+                .file_path
+                .clone();
+            let msgs = vec![conv_msg(
+                "user",
+                vec![ConversationBlock::Text("one".into())],
+            )];
+            state.panes = vec![crate::ConversationPane {
+                messages: std::sync::Arc::new(msgs),
+                file_path: Some(path),
+                ..Default::default()
+            }];
+            let buffer = render_buffer(&mut state, w, h);
+            let at = (0..h)
+                .flat_map(|y| (0..w.saturating_sub(2)).map(move |x| (x, y)))
+                .find(|&(x, y)| {
+                    (x..x + 3)
+                        .map(|c| buffer[(c, y)].symbol())
+                        .collect::<String>()
+                        == "[i]"
+                })
+                .unwrap_or_else(|| panic!("{w}x{h}: no [i] drawn"));
+            crate::handlers::mouse::handle_mouse_click(&mut state, at.0 + 1, at.1);
+            assert!(state.show_detail(), "{w}x{h}: the click missed the button");
+        }
+    }
+
     #[test]
     fn compact_lines_one_per_message_until_expanded() {
         let long = "The 5m and 1h cache write split was being dropped in the \
@@ -10055,7 +3195,7 @@ mod tests {
 
     #[test]
     fn reposition_scroll_aligns_by_message_height_and_read_direction() {
-        use super::reposition_scroll_for_selection as r;
+        use super::conversation::reposition_scroll_for_selection as r;
         let vh = 10;
         // Already partly on screen → never moves (decoupled cursor/viewport).
         assert_eq!(r(5, vh, 3, 8), 5, "fully in view stays put");
@@ -10311,119 +3451,6 @@ mod tests {
         assert_eq!(rows[1], "  │     body();", "{rows:#?}");
     }
 
-    // message judgment function tests
-    #[test]
-    fn test_is_tool_only_message_true() {
-        let msg = ConversationMessage {
-            role: "assistant".to_string(),
-            blocks: vec![
-                ConversationBlock::ToolUse {
-                    id: String::new(),
-                    input: Vec::new(),
-                    name: "Read".to_string(),
-                    input_summary: "/path".to_string(),
-                },
-                ConversationBlock::ToolResult {
-                    tool_use_id: String::new(),
-                    content: "content".to_string(),
-                    is_error: false,
-                },
-            ],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert!(is_tool_only_message(&msg));
-    }
-
-    #[test]
-    fn test_is_tool_only_message_false() {
-        let msg = ConversationMessage {
-            role: "assistant".to_string(),
-            blocks: vec![
-                ConversationBlock::Text("Hello".to_string()),
-                ConversationBlock::ToolUse {
-                    id: String::new(),
-                    input: Vec::new(),
-                    name: "Read".to_string(),
-                    input_summary: "/path".to_string(),
-                },
-            ],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert!(!is_tool_only_message(&msg));
-    }
-
-    #[test]
-    fn test_is_thinking_only_message_true() {
-        let msg = ConversationMessage {
-            role: "assistant".to_string(),
-            blocks: vec![ConversationBlock::Thinking("thinking...".to_string())],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert!(is_thinking_only_message(&msg));
-    }
-
-    #[test]
-    fn test_extract_message_text_from_text_block() {
-        let msg = ConversationMessage {
-            role: "assistant".to_string(),
-            blocks: vec![ConversationBlock::Text("Hello world".to_string())],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert_eq!(extract_message_text(&msg), "Hello world");
-    }
-
-    #[test]
-    fn test_extract_message_text_from_tool_result() {
-        let msg = ConversationMessage {
-            role: "user".to_string(),
-            blocks: vec![ConversationBlock::ToolResult {
-                tool_use_id: String::new(),
-                content: "result content".to_string(),
-                is_error: false,
-            }],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert_eq!(extract_message_text(&msg), "result content");
-    }
-
-    #[test]
-    fn test_extract_message_text_error_result() {
-        let msg = ConversationMessage {
-            role: "user".to_string(),
-            blocks: vec![ConversationBlock::ToolResult {
-                tool_use_id: String::new(),
-                content: "error message".to_string(),
-                is_error: true,
-            }],
-            timestamp: None,
-            model: None,
-            tokens: None,
-            timestamp_utc: None,
-            billed: Vec::new(),
-        };
-        assert_eq!(extract_message_text(&msg), "[Error] error message");
-    }
-
     // theme function tests
     #[test]
     fn test_model_color_opus() {
@@ -10580,7 +3607,7 @@ mod tests {
     #[test]
     fn summary_lines_render_the_markdown_the_prompt_asks_for() {
         let text = "## Goal\nship it\n- first item\n* second item\n**none** recorded\nplain";
-        let lines = super::summary_lines(text);
+        let lines = super::popups::summary_lines(text);
         let flat: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
@@ -10614,7 +3641,7 @@ mod tests {
     // A generation cut mid-emphasis must not restyle the rest of the line.
     #[test]
     fn summary_lines_leave_an_unmatched_marker_literal() {
-        let lines = super::summary_lines("**cut off here");
+        let lines = super::popups::summary_lines("**cut off here");
         let flat: String = lines[0]
             .spans
             .iter()
@@ -10664,6 +3691,32 @@ mod tests {
             "guidance leaked into a populated dashboard"
         );
         assert!(text.contains("active days"), "the cards still render");
+        let t = &filled.stats.total_tokens;
+        let (work, total) = (
+            crate::format_number(t.work_tokens()),
+            crate::format_number(t.all_tokens()),
+        );
+        let rows: Vec<&str> = text.lines().collect();
+        let (values, labels) = rows
+            .windows(2)
+            .map(|w| (w[0], w[1]))
+            .find(|(_, l)| l.contains("work tokens"))
+            .expect("token cards");
+        // One value over one label: each number sits over the label naming it.
+        for (value, label) in [(&work, "work tokens"), (&total, "total tokens")] {
+            let l = labels.find(label).expect(label);
+            assert!(
+                values
+                    .get(l..l + label.len())
+                    .is_some_and(|over| over.contains(value.as_str())),
+                "{value} not over {label}:\n{values}\n{labels}"
+            );
+        }
+        let narrow = render_to_text(&mut filled, 60, 45);
+        assert!(
+            narrow.contains("work tokens") && !narrow.contains("total tokens"),
+            "a narrow overview keeps four whole labels: {narrow}"
+        );
 
         // A filter matching nothing empties the view, not the disk.
         filled.daily_groups.clear();
@@ -10707,7 +3760,7 @@ mod tests {
                 cursor: 0,
             },
             ActivePopup::Summary { scroll: 0 },
-            ActivePopup::Detail { back: None },
+            ActivePopup::detail(None),
             ActivePopup::DashboardDetail,
             ActivePopup::InsightsDetail { scroll: 0 },
             ActivePopup::TitleEdit {
@@ -10717,7 +3770,7 @@ mod tests {
             },
         ] {
             state.active_popup = popup;
-            let bar = tab_help_bar(&state, u16::MAX, &pairs);
+            let bar = tab_help_lines(&state, u16::MAX, &pairs).remove(0);
             let text: String = bar.spans.iter().map(|s| s.content.to_string()).collect();
             assert!(
                 bar.spans.len() < full && text.contains("Esc"),
@@ -10735,7 +3788,7 @@ mod tests {
         ] {
             state.active_popup = popup;
             assert_eq!(
-                tab_help_bar(&state, u16::MAX, &pairs).spans.len(),
+                tab_help_lines(&state, u16::MAX, &pairs)[0].spans.len(),
                 full,
                 "non-blocking popup collapsed the tab bar"
             );
@@ -10893,6 +3946,16 @@ mod tests {
         state
     }
 
+    #[test]
+    fn the_dashboard_draws_every_panel() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        let text = render_to_text(&mut state, 140, 45);
+        for title in ["◇ Hourly avg", "◇ Projects ", "◇ Models "] {
+            assert!(text.contains(title), "missing {title}:\n{text}");
+        }
+    }
+
     fn render_to_text(state: &mut crate::AppState, width: u16, height: u16) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -11035,22 +4098,142 @@ mod tests {
         );
     }
 
-    // A resize that hides the focused panel hands focus back to one on
-    // screen, and leaves no click area for the hidden chart.
+    // A narrow Daily stacks its panels instead of hiding the chart: the
+    // focused panel stays on screen, and one stacked off screen keeps a
+    // zero-height rect, so ↑ can reach it while no click lands there.
     #[test]
-    fn a_narrow_daily_drops_focus_and_clicks_from_the_hidden_chart() {
+    fn a_narrow_daily_stacks_its_panels_and_keeps_the_focused_one_on_screen() {
+        use crate::state::DailyPanel;
         let mut state = create_test_state();
         state.tab = crate::Tab::Daily;
-        state.daily_panel = crate::state::DailyPanel::Activity;
-        render_to_text(&mut state, 140, 45);
-        assert!(state.layout.activity_panel_area.is_some());
-        assert_eq!(state.daily_panel, crate::state::DailyPanel::Activity);
+        state.daily_panel = DailyPanel::Activity;
         render_to_text(&mut state, 70, 45);
+        let chart = state.layout.activity_panel_area.expect("chart laid out");
+        assert_eq!((chart.width, state.daily_panel), (70, DailyPanel::Activity));
+        assert!(chart.height > 0);
+
+        state.daily_panel = DailyPanel::Sessions;
+        let text = render_to_text(&mut state, 40, 24);
+        let chart = state.layout.activity_panel_area.expect("chart laid out");
+        assert_eq!(chart.height, 0, "scrolled off:\n{text}");
+        assert!(state.layout.session_list_area.is_some(), "{text}");
+        let (_, chip) = *state
+            .layout
+            .stack_strip
+            .iter()
+            .find(|(t, _)| *t == crate::StripTarget::Daily(DailyPanel::Activity))
+            .expect("strip names the chart");
+        crate::handlers::mouse::handle_mouse_click(&mut state, chip.x, chip.y);
+        assert_eq!(state.daily_panel, DailyPanel::Activity);
+
+        render_to_text(&mut state, 40, 24);
+        state.daily_panel = DailyPanel::Breakdown;
+        let key = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Up);
+        crate::handlers::keyboard::handle_default_key(&mut state, key, |_| {});
+        assert_eq!(state.daily_panel, DailyPanel::Activity);
+    }
+
+    /// The test state on its Daily tab, showing today: the day with sessions.
+    fn daily_state_on_today() -> crate::AppState {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Daily;
+        let today = chrono::Local::now().date_naive();
+        state.selected_day = state
+            .daily_groups
+            .iter()
+            .position(|g| g.date == today)
+            .expect("the test state has today");
+        state
+    }
+
+    // A cramped date header sheds its extras, never the date or the count.
+    #[test]
+    fn a_narrow_daily_header_keeps_the_date_and_the_day_count() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Daily;
+        state.selected_day = 0;
+        let count = format!("(1/{})", state.daily_groups.len());
+        let wide = render_to_text(&mut state, 140, 45);
         assert!(
-            state.layout.activity_panel_area.is_none(),
-            "no stale chart rect"
+            wide.contains("no billable") && wide.contains(&count),
+            "{wide}"
         );
-        assert_ne!(state.daily_panel, crate::state::DailyPanel::Activity);
+        let narrow = render_to_text(&mut state, 40, 90);
+        let header = narrow.lines().nth(3).unwrap();
+        assert!(header.contains(&count), "{header}");
+
+        // One column short of the full header, closing the counter's gap
+        // is enough: the note stays.
+        let full = wide.lines().nth(3).unwrap().trim_matches(['│', ' ']);
+        let width = u16::try_from(UnicodeWidthStr::width(full)).unwrap() + 1;
+        let tight = render_to_text(&mut state, width, 90);
+        let header = tight.lines().nth(3).unwrap();
+        assert!(
+            header.contains("no billable") && header.contains(&count),
+            "{header}"
+        );
+    }
+
+    // A row whose figures would run past the frame moves them to a line of
+    // their own, every row alike, so no cost or model is cut at the border.
+    #[test]
+    fn narrow_daily_rows_move_their_figures_down_a_line() {
+        let mut state = daily_state_on_today();
+        let text = render_to_text(&mut state, 140, 45);
+        assert_eq!(
+            state.layout.session_list_area.map(|a| a.2),
+            Some(2),
+            "{text}"
+        );
+
+        let text = render_to_text(&mut state, 40, 90);
+        assert_eq!(
+            state.layout.session_list_area.map(|a| a.2),
+            Some(3),
+            "{text}"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let figures: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains('$') && l.contains('['))
+            .collect();
+        assert!(!figures.is_empty(), "{text}");
+        assert!(figures.iter().all(|l| l.contains(']')), "{text}");
+        for title in ["Projects(", "Models(", "Tools("] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.trim_start_matches('│').trim_start().starts_with(title)),
+                "{title} heads its own section:\n{text}"
+            );
+        }
+    }
+
+    // The hour axis is as wide as a bar row, scale column included, so the
+    // `0` sits under the first hour's bar at every width.
+    #[test]
+    fn the_daily_hour_axis_starts_under_the_first_bar() {
+        let mut state = daily_state_on_today();
+        for (w, h) in [(140, 45), (40, 90)] {
+            let text = render_to_text(&mut state, w, h);
+            let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
+            let title = lines
+                .iter()
+                .position(|l| l.iter().collect::<String>().contains("Activity"))
+                .unwrap();
+            let scale_row = &lines[title + 1];
+            let label_end = (1..scale_row.len())
+                .find(|&i| {
+                    scale_row[i - 1] != ' ' && scale_row[i - 1] != '│' && scale_row[i] == ' '
+                })
+                .expect("scale label");
+            let axis = lines
+                .iter()
+                .find(|l| l.iter().collect::<String>().contains("0     6    12"))
+                .expect("axis");
+            let zero = axis.iter().position(|c| *c == '0').unwrap();
+            assert_eq!(zero, label_end + 1, "{w}x{h}:\n{text}");
+        }
     }
 
     #[test]
@@ -11298,7 +4481,8 @@ mod tests {
     fn the_weekly_panel_is_a_compact_row_per_weekday() {
         let mut state = create_test_state();
         state.tab = crate::Tab::Insights;
-        for (w, h) in [(140, 45), (60, 20)] {
+        // Side by side; narrower, the panels stack at the full width.
+        for (w, h) in [(140, 45), (80, 20)] {
             let text = render_to_text(&mut state, w, h);
             let top = text.lines().find(|l| l.contains("┌ Weekly avg")).unwrap();
             let corner = top.chars().position(|c| c == '┐').unwrap();
@@ -11357,16 +4541,24 @@ mod tests {
         state.tab = crate::Tab::Insights;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
 
-        let panel_markers = [(0, "Cache Hit Rate"), (1, "Monday"), (2, "avg")];
-        assert_eq!(panel_markers.len(), crate::ui::INSIGHTS_PANELS);
+        let panel_markers = [
+            (crate::InsightsPanel::Metrics, "Cache Hit Rate"),
+            (crate::InsightsPanel::Weekly, "Monday"),
+            (crate::InsightsPanel::Monthly, "avg"),
+        ];
+        assert_eq!(panel_markers.len(), crate::InsightsPanel::ALL.len());
         for (panel, expected) in panel_markers {
             state.insights_panel = panel;
             let text = render_to_text(&mut state, 120, 35);
             assert!(
                 text.contains(expected),
-                "insights detail panel {panel} should contain '{expected}', got:\n{text}"
+                "insights detail panel {panel:?} should contain '{expected}', got:\n{text}"
             );
-            let position = format!("[{}/{}]", panel + 1, crate::ui::INSIGHTS_PANELS);
+            let position = format!(
+                "[{}/{}]",
+                panel as usize + 1,
+                crate::InsightsPanel::ALL.len()
+            );
             assert!(text.contains(&position), "{position} in:\n{text}");
         }
     }
@@ -11567,7 +4759,10 @@ mod tests {
             .tool_usage
             .insert("mcp__server1__do".to_string(), 3);
         state.tools_detail_section = 0;
-        assert_eq!(crate::ui::dashboard::tool_usage_line_count(&state), 5);
+        assert_eq!(
+            crate::view_model::dashboard::tool_usage_line_count(&state),
+            5
+        );
     }
 
     #[test]
@@ -11586,7 +4781,7 @@ mod tests {
         state.daily_costs = dc.clone();
         state.original_daily_costs = dc;
         assert!(
-            crate::ui::dashboard::active_days_body_line_count(&state, today) >= 41,
+            crate::view_model::dashboard::active_days_body_line_count(&state, today) >= 41,
             "40 day rows + at least one month divider"
         );
         state.tab = crate::Tab::Dashboard;
@@ -11621,7 +4816,7 @@ mod tests {
             .stats
             .tool_usage
             .insert("mcp__server1__do".to_string(), 3);
-        state.mcp_status = vec![crate::infrastructure::McpServerStatus {
+        state.mcp_status = vec![crate::derived::McpServerStatus {
             name: "server1".to_string(),
             configured: true,
             last_used: Some(used),
@@ -11768,22 +4963,6 @@ mod tests {
         assert!(billed.contains("standard $4.00"), "{billed}");
     }
 
-    // A session with no active hour lists after every timed one, not first.
-    #[test]
-    fn a_session_without_hours_lists_last_in_day_activity() {
-        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
-        let mut timed = make_session("timed", None, None);
-        timed.file_path = std::path::PathBuf::from("/t/timed.jsonl");
-        timed.day_hourly_work_tokens.insert(0, 10);
-        let mut idle = make_session("idle", None, None);
-        idle.file_path = std::path::PathBuf::from("/t/idle.jsonl");
-        let group = make_daily_group(chrono::Local::now().date_naive(), vec![idle, timed]);
-        let state = make_test_app_state(vec![group.clone()]);
-        let rows = day_activity_rows(&state, &group);
-        let names: Vec<&String> = rows.iter().map(|r| &r.1).collect();
-        assert!(names[0].contains("timed"), "{names:?}");
-    }
-
     // On a short terminal the Models detail still shows the cursor row, and
     // its figures when there is room, never a popup of grid alone.
     #[test]
@@ -11863,27 +5042,6 @@ mod tests {
         );
     }
 
-    // The view moves only when the cursor row leaves it, and then just far
-    // enough to show the row whole; a first row brings the content above it
-    // back only when both fit.
-    #[test]
-    fn follow_row_moves_the_view_only_when_the_row_leaves_it() {
-        assert_eq!(follow_row(5, 7, 1, 10, false), 5, "in view: stays");
-        assert_eq!(follow_row(5, 3, 1, 10, false), 3, "above: row at the top");
-        assert_eq!(
-            follow_row(5, 15, 2, 10, false),
-            7,
-            "below: row at the bottom"
-        );
-        assert_eq!(follow_row(5, 14, 2, 10, false), 6, "half out: whole row in");
-        assert_eq!(follow_row(5, 8, 2, 10, true), 0, "a first row that fits");
-        assert_eq!(
-            follow_row(0, 12, 2, 10, true),
-            4,
-            "a first row below the fold"
-        );
-    }
-
     // A session row in a cursor popup answers the mouse: a click moves the
     // cursor to it, a double-click opens it as Enter does.
     #[test]
@@ -11922,9 +5080,10 @@ mod tests {
         assert!(
             matches!(
                 state.active_popup,
-                crate::ActivePopup::Detail {
-                    back: Some(crate::state::DetailBack::DayActivity { cursor: 2, .. })
-                }
+                crate::ActivePopup::Detail(crate::state::DetailPopup {
+                    back: Some(crate::state::DetailBack::DayActivity { cursor: 2, .. }),
+                    ..
+                })
             ),
             "a double-click opens the row's detail"
         );
@@ -12005,9 +5164,9 @@ mod tests {
                 .map(|x| buffer[(x, rect.y)].symbol())
                 .collect();
             assert!(
-                row_text.contains('▶') || row_text.contains('▼'),
+                row_text.contains('▸') || row_text.contains('▾'),
                 "server {idx} click Rect at y={} must land on a drawn server \
-                 row (▶/▼), got: {row_text:?}",
+                 row (▸/▾), got: {row_text:?}",
                 rect.y
             );
         }
@@ -12281,7 +5440,7 @@ mod tests {
     #[test]
     fn test_mcp_tab_collapsed_by_default_shows_arrow_but_no_tools() {
         // Regression: with `mcp_expanded_servers` empty the MCP tab renders a collapsed
-        // "▶ server …" row and no sub-row for any of the server's tools.
+        // "▸ server …" row and no sub-row for any of the server's tools.
         let mut state = create_test_state();
         state.stats.tool_usage.insert("Bash".to_string(), 1);
         state
@@ -12300,8 +5459,8 @@ mod tests {
 
         let text = render_to_text(&mut state, 140, 35);
         assert!(
-            text.contains("▶ "),
-            "collapsed server row should display the right-pointing arrow. Got:\n{text}"
+            text.contains("▸ "),
+            "collapsed server row should display the right-pointing caret. Got:\n{text}"
         );
         assert!(
             text.contains("server1"),
@@ -12347,8 +5506,8 @@ mod tests {
 
         let text = render_to_text(&mut state, 140, 35);
         assert!(
-            text.contains("▼ "),
-            "expanded server row should display the down-pointing arrow. Got:\n{text}"
+            text.contains("▾ "),
+            "expanded server row should display the down-pointing caret. Got:\n{text}"
         );
         assert!(
             text.contains("action1"),
@@ -12465,7 +5624,14 @@ mod tests {
 
         // Select both rows fully.
         let sel = (inner.x, row1, inner.x + inner.width.saturating_sub(1), row2);
-        let text = crate::extract_selected_text_from_buffer(&sel, &buffer, Some(inner), None, 0, 0);
+        let text = crate::handlers::pane::extract_selected_text_from_buffer(
+            &sel,
+            &buffer,
+            Some(inner),
+            None,
+            0,
+            0,
+        );
 
         assert!(
             text.contains("\\\n"),
@@ -12558,7 +5724,7 @@ mod tests {
         for (model, input) in [("Sonnet 4.6", 100), ("Opus 4.6", 10_000)] {
             state.aggregated_model_tokens.insert(
                 model.to_string(),
-                crate::aggregator::stats::TokenStats {
+                crate::tokens::TokenStats {
                     input_tokens: input,
                     ..Default::default()
                 },
@@ -12576,6 +5742,1538 @@ mod tests {
         let row = |m: &str| table.iter().position(|l| l.contains(m)).unwrap();
         assert!(row("Sonnet 4.6") < row("Opus 4.6"), "{text}");
         assert!(table[row("Opus 4.6")].contains("99%"), "{text}");
+    }
+
+    // Costs and Projects details put the cache-inclusive total beside work,
+    // since their cost follows it; a narrow popup moves the figures under the
+    // row, each still under its heading, and drops none.
+    #[test]
+    fn cost_details_keep_total_under_its_heading_at_every_width() {
+        for panel in [crate::DashPanel::Costs, crate::DashPanel::Projects] {
+            let mut state = create_test_state();
+            state.tab = crate::Tab::Dashboard;
+            state.active_popup = crate::ActivePopup::DashboardDetail;
+            state.dashboard_panel = panel;
+            state.stats.project_stats.insert(
+                "proj".to_string(),
+                crate::aggregator::stats::ProjectStats {
+                    sessions: 1,
+                    tokens: 500_000,
+                    work_tokens: 60_000,
+                },
+            );
+            let (work, total) = match panel {
+                crate::DashPanel::Projects => (60_000, 500_000),
+                _ => {
+                    let newest = state.daily_groups.iter().max_by_key(|g| g.date).unwrap();
+                    (newest.work_tokens(), newest.billable_tokens())
+                }
+            };
+            let (work, total) = (crate::format_number(work), crate::format_number(total));
+            for (w, h) in [(140, 45), (60, 40)] {
+                let text = render_to_text(&mut state, w, h);
+                let lines: Vec<&str> = text.lines().collect();
+                let head = lines
+                    .iter()
+                    .position(|l| l.contains(" work ") && l.contains(" total"))
+                    .unwrap_or_else(|| panic!("{panel:?} {w}: no column header\n{text}"));
+                let row = lines[head + 1..]
+                    .iter()
+                    .find(|l| l.contains(&total) && l.contains('$') && !l.contains("── "))
+                    .unwrap_or_else(|| panic!("{panel:?} {w}: no {total} row\n{text}"));
+                // A right-aligned figure ends where its heading ends.
+                let end = |line: &str, word: &str| {
+                    let at = line
+                        .find(word)
+                        .unwrap_or_else(|| panic!("{word} in {line}"));
+                    line[..at].chars().count() + word.chars().count()
+                };
+                let header = lines[head];
+                assert_eq!(end(header, " work"), end(row, &work), "{header}\n{row}");
+                assert_eq!(end(header, " total"), end(row, &total), "{header}\n{row}");
+            }
+        }
+    }
+
+    // Daily Activity names its columns once and right-aligns each figure
+    // under its name, as Daily Costs does.
+    #[test]
+    fn daily_activity_figures_sit_under_their_headings() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Activity;
+        let text = render_to_text(&mut state, 140, 45);
+        let lines: Vec<&str> = text.lines().collect();
+        let head = lines
+            .iter()
+            .position(|l| l.contains(" work ") && l.contains(" cr "))
+            .unwrap_or_else(|| panic!("no column header\n{text}"));
+        let newest = state.daily_groups.iter().max_by_key(|g| g.date).unwrap();
+        let work = crate::format_number(newest.work_tokens());
+        let row = lines[head + 1..]
+            .iter()
+            .find(|l| {
+                [
+                    "(Mon)", "(Tue)", "(Wed)", "(Thu)", "(Fri)", "(Sat)", "(Sun)",
+                ]
+                .iter()
+                .any(|d| l.contains(d))
+            })
+            .unwrap_or_else(|| panic!("no day row\n{text}"));
+        let end = |line: &str, word: &str| {
+            let at = line
+                .find(word)
+                .unwrap_or_else(|| panic!("{word} in {line}"));
+            line[..at].chars().count() + word.chars().count()
+        };
+        assert_eq!(
+            end(lines[head], " work"),
+            end(row, &work),
+            "{}\n{row}",
+            lines[head]
+        );
+        assert!(!row.contains(" in ") && !row.contains(" cr "), "{row}");
+    }
+
+    // Mondays take the week-start colour wherever days are listed, so a
+    // week reads at a glance; every other day keeps its own colour.
+    #[test]
+    fn mondays_stand_out_in_lists_of_days() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let mon = chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(); // lint-ok: date-literal
+        let tue = mon + chrono::Duration::days(1);
+        let style = Style::default().fg(theme::TIME);
+        let [d, w, _] = super::dated_spans(mon, "%m-%d", style);
+        assert_eq!(
+            (d.style.fg, w.style.fg),
+            (Some(theme::TIME), Some(theme::WEEK_START))
+        );
+        let [_, w, _] = super::dated_spans(tue, "%m-%d", style);
+        assert_eq!(w.style.fg, Some(theme::TIME));
+
+        let groups = [tue, mon]
+            .iter()
+            .map(|d| {
+                make_daily_group(
+                    *d,
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.daily_costs = vec![(tue, 1.0), (mon, 1.0)];
+        state.tab = crate::Tab::Dashboard;
+        // The colours of a drawn row's first date digit and its weekday.
+        let colours = |state: &mut crate::AppState, date: chrono::NaiveDate, fmt: &str| {
+            let label = date.format(fmt).to_string();
+            let buf = render_buffer(state, 140, 45);
+            let area = buf.area;
+            let text: Vec<String> = (0..area.height)
+                .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            let (y, line) = text
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.contains(&label))
+                .unwrap_or_else(|| panic!("{label} not drawn"));
+            let at = line[..line.find(&label).unwrap()].chars().count();
+            let weekday = at + label.chars().count() - 4;
+            (
+                buf[(at as u16, y as u16)].fg,
+                buf[(weekday as u16, y as u16)].fg,
+            )
+        };
+        let check = |state: &mut crate::AppState, fmt: &str| {
+            let (digit, weekday) = colours(state, mon, fmt);
+            assert_eq!(weekday, theme::WEEK_START, "{fmt}: Mon");
+            assert_ne!(digit, theme::WEEK_START, "{fmt}: date digits stay");
+            let (_, weekday) = colours(state, tue, fmt);
+            assert_ne!(weekday, theme::WEEK_START, "{fmt}: Tue");
+        };
+        // Dashboard Costs panel, the Daily Costs and Daily Activity popups,
+        // then the Daily tab's day header.
+        check(&mut state, "%m-%d (%a)");
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Costs;
+        check(&mut state, "%Y-%m-%d (%a)");
+        state.dashboard_panel = crate::DashPanel::Activity;
+        state.activity_view_weekly = false;
+        check(&mut state, "%Y-%m-%d (%a)");
+        state.active_popup = crate::ActivePopup::None;
+        state.tab = crate::Tab::Daily;
+        let dates: Vec<_> = state.daily_groups.iter().map(|g| g.date).collect();
+        for d in [mon, tue] {
+            state.selected_day = dates.iter().position(|g| *g == d).unwrap();
+            let (_, weekday) = colours(&mut state, d, "%Y-%m-%d (%a)");
+            assert_eq!(weekday == theme::WEEK_START, d == mon, "Daily header {d}");
+        }
+    }
+
+    // Weekly avg uses the rows its panel has spare for a column header and
+    // the work-week / weekend split; a panel without them stays as it was.
+    #[test]
+    fn weekly_avg_fills_its_spare_rows() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains(" tok   % "), "{text}");
+        let split = text
+            .lines()
+            .find(|l| l.contains("Mo–Fr "))
+            .expect("split row");
+        assert!(split.contains(" Sa–Su "), "{split}");
+        // The split's own margin: it ends a column short of the border.
+        assert!(split.contains(" ││") || split.ends_with(" │"), "{split}");
+    }
+
+    // Spare rows in the Weekly panel go to separators before any padding:
+    // while they number three or fewer, its header and split row stay on its
+    // first and last rows.
+    #[test]
+    fn weekly_avg_spends_spare_rows_before_padding() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        for h in 30..=57u16 {
+            let text = render_to_text(&mut state, 140, h);
+            let lines: Vec<&str> = text.lines().collect();
+            let top = lines
+                .iter()
+                .position(|l| l.starts_with("┌ Weekly avg"))
+                .unwrap_or_else(|| panic!("no Weekly panel at {h}\n{text}"));
+            let bottom = lines
+                .iter()
+                .position(|l| l.starts_with("└ avg:"))
+                .expect("Weekly bottom");
+            assert!(lines[top + 1].contains(" tok "), "height {h}\n{text}");
+            assert!(lines[bottom - 1].contains("Mo–Fr "), "height {h}\n{text}");
+        }
+    }
+
+    // Monthly shows as many months as the panel fits, back to the first
+    // month with data and never before it.
+    #[test]
+    fn monthly_fills_the_panel_with_history() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap() - chrono::Months::new(17);
+        let groups: Vec<_> = (0..18)
+            .map(|i| {
+                make_daily_group(
+                    first + chrono::Months::new(i),
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .rev()
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = crate::Tab::Insights;
+        let label = |d: chrono::NaiveDate| format!("{:02}-{:02}", d.year() % 100, d.month());
+        let text = render_to_text(&mut state, 220, 45);
+        let monthly = text
+            .lines()
+            .find(|l| l.contains(&label(today)))
+            .expect("month row");
+        assert!(
+            monthly.contains(&label(first)),
+            "oldest month missing: {monthly}"
+        );
+        let before = first - chrono::Months::new(1);
+        assert!(!monthly.contains(&label(before)), "{monthly}");
+        let text = render_to_text(&mut state, 140, 45);
+        let monthly = text
+            .lines()
+            .find(|l| l.contains(&label(today)))
+            .expect("month row");
+        let shown = (0..18)
+            .filter(|&i| monthly.contains(&label(first + chrono::Months::new(i))))
+            .count();
+        assert_eq!(shown, 15, "{monthly}");
+    }
+
+    // A phone-width Insights stacks Metrics, Weekly and Monthly at the full
+    // width; the cards go two to a row, the Ecosystem row splits before its
+    // session counts, and each total's items sit under its label.
+    #[test]
+    fn a_narrow_insights_stacks_with_every_card_and_total_whole() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        // Four-digit counts make even the short Ecosystem row overflow.
+        state.stats.sessions_using_mcp = 1108;
+        state.stats.sessions_using_skills = 1212;
+        state.stats.sessions_using_commands = 1199;
+        state.stats.sessions_using_subagents = 2032;
+        let text = render_to_text(&mut state, 40, 90);
+        let areas = &state.layout.insights_panel_areas;
+        assert!(
+            areas.iter().all(|(_, a)| a.width == 40 && a.height > 0),
+            "{areas:?}"
+        );
+        for card in ["44.4% cache", "90.0% ok", "$10.00 per day", "10 sessions"] {
+            assert!(text.contains(card), "{card}:\n{text}");
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let inner = |l: &str| l.trim_matches(['│', ' ']).to_string();
+        assert!(
+            lines.iter().any(|l| inner(l).starts_with("ses: M")),
+            "{text}"
+        );
+        let label = lines
+            .iter()
+            .position(|l| l.contains("Tokens by kind"))
+            .unwrap();
+        assert!(inner(lines[label + 1]).starts_with("input"), "{text}");
+    }
+
+    // Monthly takes the spare rows, so it asks only its least height: when
+    // the three panels fit, focusing Monthly keeps Metrics on screen.
+    #[test]
+    fn focusing_monthly_keeps_all_three_panels_when_they_fit() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        render_to_text(&mut state, 40, 90);
+        let [(_, metrics), (_, weekly), (_, monthly)] = state.layout.insights_panel_areas[..]
+        else {
+            panic!()
+        };
+        // Monthly fills to the footer here, so the rows past it are the footer.
+        let footer = 90 - monthly.bottom();
+        // Tight enough that a taller Monthly floor would not fit beside them.
+        let h = metrics.y + metrics.height + weekly.height + 11 + footer;
+        let text = render_to_text(&mut state, 40, h);
+        let areas = &state.layout.insights_panel_areas;
+        assert!(areas.iter().all(|(_, a)| a.height > 0), "{areas:?}\n{text}");
+    }
+
+    // Cramped, the Monthly title drops its legend before the window note.
+    #[test]
+    fn a_narrow_monthly_title_keeps_its_window_note() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap() - chrono::Months::new(23);
+        let groups: Vec<_> = (0..24)
+            .map(|i| {
+                make_daily_group(
+                    first + chrono::Months::new(i),
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .rev()
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        let wide = render_to_text(&mut state, 140, 45);
+        assert!(
+            wide.contains("tokens") && wide.contains(" of 24 "),
+            "{wide}"
+        );
+        let text = render_to_text(&mut state, 40, 60);
+        let title = text.lines().find(|l| l.contains("Monthly")).unwrap();
+        assert!(
+            title.contains(" of 24 ") && !title.contains("cost"),
+            "{title}"
+        );
+    }
+
+    // On the main view ↓/↑ move the Monthly panel's window, and its detail
+    // popup opens where the panel stands.
+    // The detail shows more months than the panel, so it reaches less far
+    // back; opening it at the panel's oldest window leaves that window alone.
+    #[test]
+    fn the_monthly_detail_does_not_move_the_panels_window() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        use chrono::Datelike;
+        use crossterm::event::{KeyCode, KeyEvent};
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap() - chrono::Months::new(23);
+        let groups: Vec<_> = (0..24)
+            .map(|i| {
+                make_daily_group(
+                    first + chrono::Months::new(i),
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .rev()
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        let down = KeyEvent::from(KeyCode::Down);
+        render_to_text(&mut state, 140, 45);
+        for _ in 0..40 {
+            crate::handlers::keyboard::handle_default_key(&mut state, down, |_| {});
+        }
+        let oldest = state.insights_months_back;
+        assert_eq!(
+            oldest, state.layout.insights_months_max,
+            "keys stop at the end"
+        );
+        let panel = render_to_text(&mut state, 140, 45);
+
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        render_to_text(&mut state, 140, 45);
+        assert!(
+            state.layout.insights_months_max < oldest,
+            "the detail reaches less far"
+        );
+        assert_eq!(
+            state.insights_months_back, oldest,
+            "drawing it changes nothing"
+        );
+        state.active_popup = crate::ActivePopup::None;
+        assert_eq!(render_to_text(&mut state, 140, 45), panel);
+    }
+
+    #[test]
+    fn the_monthly_panel_steps_months_and_shares_them_with_its_popup() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        use chrono::Datelike;
+        use crossterm::event::{KeyCode, KeyEvent};
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap() - chrono::Months::new(23);
+        let groups: Vec<_> = (0..24)
+            .map(|i| {
+                make_daily_group(
+                    first + chrono::Months::new(i),
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .rev()
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        let label = |d: chrono::NaiveDate| format!("{:02}-{:02}", d.year() % 100, d.month());
+        let month_row = |state: &mut AppState| -> String {
+            let text = render_to_text(state, 140, 45);
+            let row = text
+                .lines()
+                .rev()
+                .find(|l| l.contains(&label(first + chrono::Months::new(20))))
+                .expect("month row");
+            row.to_string()
+        };
+        assert!(month_row(&mut state).contains(&label(today)));
+        for _ in 0..3 {
+            crate::handlers::keyboard::handle_default_key(
+                &mut state,
+                KeyEvent::from(KeyCode::Down),
+                |_| {},
+            );
+        }
+        let stepped = month_row(&mut state);
+        assert!(!stepped.contains(&label(today)), "{stepped}");
+        assert_eq!(state.insights_months_back, 3);
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        let text = render_to_text(&mut state, 140, 45);
+        let range = text
+            .lines()
+            .find_map(|l| l.split("newer months").nth(1))
+            .expect("range");
+        let end: usize = range
+            .trim()
+            .split(['-', ' '])
+            .nth(1)
+            .and_then(|n| n.parse().ok())
+            .expect("range end");
+        assert!(end < 24, "the popup keeps the panel's place: {range}");
+    }
+
+    // ↓/↑ step the month window and stop at either end; the page keys stay
+    // the body's scroll for rows a short popup cannot hold.
+    #[test]
+    fn the_monthly_popup_steps_months_apart_from_its_scroll() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        use chrono::Datelike;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let today = chrono::Local::now().date_naive();
+        let first = today.with_day(1).unwrap() - chrono::Months::new(23);
+        let groups: Vec<_> = (0..24)
+            .map(|i| {
+                make_daily_group(
+                    first + chrono::Months::new(i),
+                    vec![make_session_with_tokens("p", 1_000, 100, "claude-opus-4-6")],
+                )
+            })
+            .rev()
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        let range = |state: &mut AppState| -> String {
+            let text = render_to_text(state, 140, 45);
+            let line = text
+                .lines()
+                .find(|l| l.contains("newer months"))
+                .expect("range");
+            let tail = line.split("newer months").nth(1).unwrap();
+            tail.trim().trim_end_matches('│').trim().to_string()
+        };
+        let press = |state: &mut AppState, code| {
+            crate::handlers::keyboard::handle_insights_detail_key(
+                state,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        };
+        let newest = range(&mut state);
+        let mut seen = vec![newest.clone()];
+        for _ in 0..3 {
+            press(&mut state, KeyCode::Down);
+            seen.push(range(&mut state));
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        for _ in 0..40 {
+            press(&mut state, KeyCode::Down);
+        }
+        let oldest = range(&mut state);
+        assert!(oldest.starts_with("1-"), "{oldest}");
+        press(&mut state, KeyCode::Up);
+        assert!(
+            range(&mut state).starts_with("2-"),
+            "one step back from the end"
+        );
+        for _ in 0..40 {
+            press(&mut state, KeyCode::Up);
+        }
+        assert_eq!(range(&mut state), newest);
+
+        let short = |state: &mut AppState| render_to_text(state, 140, 16);
+        let top = short(&mut state);
+        press(&mut state, KeyCode::PageDown);
+        assert_ne!(
+            short(&mut state),
+            top,
+            "a page key scrolls a body that overflows"
+        );
+        assert_eq!(state.insights_months_back, 0);
+    }
+
+    // A compact panel's figures end on one edge, so a column reads by size.
+    #[test]
+    fn compact_panel_figures_are_right_aligned() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        let text = render_to_text(&mut state, 140, 45);
+        let days = [
+            "(Mon)", "(Tue)", "(Wed)", "(Thu)", "(Fri)", "(Sat)", "(Sun)",
+        ];
+        let ends: Vec<usize> = text
+            .lines()
+            .filter(|l| days.iter().any(|d| l.contains(d)) && l.contains('$'))
+            .map(|l| {
+                let at = l.find('$').unwrap();
+                let len = l[at..].find([' ', '│']).unwrap_or(l.len() - at);
+                l[..at].chars().count() + l[at..at + len].chars().count()
+            })
+            .collect();
+        assert!(ends.len() >= 2, "{text}");
+        assert!(ends.windows(2).all(|w| w[0] == w[1]), "{ends:?}\n{text}");
+    }
+
+    #[test]
+    fn wrap_line_breaks_after_spaces_and_indents_the_rest() {
+        let text = |lines: Vec<Line<'static>>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let line = Line::from(vec![
+            Span::raw("  Time      "),
+            Span::styled("first-day 10:00–11:00", Style::default().fg(theme::TIME)),
+        ]);
+        assert_eq!(
+            text(wrap_line(line.clone(), 40, 12)),
+            ["  Time      first-day 10:00–11:00"],
+            "a fitting line is untouched"
+        );
+        assert_eq!(
+            text(wrap_line(line, 24, 12)),
+            ["  Time      first-day ", "            10:00–11:00"]
+        );
+        let id = Line::from("  ID        0123456789abcdef");
+        assert_eq!(
+            text(wrap_line(id, 20, 12)),
+            ["  ID        01234567", "            89abcdef"],
+            "a value without spaces stays beside its label"
+        );
+        let word = Line::from("abcdefghij");
+        assert_eq!(
+            text(wrap_line(word, 4, 0)),
+            ["abcd", "efgh", "ij"],
+            "no space: mid-word"
+        );
+        let styled = wrap_line(
+            Line::from(vec![
+                Span::raw("aa "),
+                Span::styled("bb", Style::default().bold()),
+            ]),
+            3,
+            0,
+        );
+        assert_eq!(
+            styled[1].spans[0].style,
+            Style::default().bold(),
+            "styles kept"
+        );
+    }
+
+    // A break falls between items (two spaces or after `·`) before it falls
+    // between a label and its value.
+    #[test]
+    fn wrap_line_breaks_between_items_first() {
+        let line = Line::from("  in 2.55M  out 14.2M  cache read 2.95B");
+        let text: Vec<String> = wrap_line(line, 30, 2)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["  in 2.55M  out 14.2M  ", "  cache read 2.95B"]);
+
+        // An item gap that would leave most of the line empty gives way.
+        let line = Line::from("  ab · forecast is long enough to wrap");
+        let first: String = wrap_line(line, 30, 2)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(first, "  ab · forecast is long ");
+
+        let line = Line::from("  avg: $1/mo | this mo: $2");
+        let text: Vec<String> = wrap_line(line, 20, 4)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["  avg: $1/mo | ", "    this mo: $2"]);
+    }
+
+    // On a phone width the Day activity popup draws an hour per column and
+    // puts each session's name and total above its hours, so all 24 show; a
+    // click on either line picks that session.
+    #[test]
+    fn a_narrow_day_activity_popup_shows_every_hour() {
+        let mut state = daily_state_on_today();
+        let mut second = crate::test_helpers::helpers::make_session("~/other", None, Some("dev"));
+        second.day_hourly_work_tokens = [(14, 2_000)].into_iter().collect();
+        state.daily_groups[state.selected_day].sessions.push(second);
+        state.active_popup = crate::ActivePopup::DayActivity {
+            scroll: 0,
+            cursor: 0,
+        };
+        let text = render_to_text(&mut state, 40, 90);
+        assert_eq!(
+            state.layout.active_popup_area,
+            Some(state.layout.popup_body)
+        );
+        assert!(text.contains("0     6     12    18    24"), "{text}");
+        let rows = state.layout.cursor_row_areas.clone();
+        assert!(rows.len() >= 2, "{rows:?}");
+        assert!(rows.iter().all(|(_, a)| a.height == 2), "{rows:?}");
+        let (idx, area) = rows[1];
+        crate::handlers::mouse::handle_mouse_click(&mut state, area.x + 6, area.y + 1);
+        assert_eq!(state.day_activity_cursor(), idx);
+    }
+
+    // Session Detail rows wrap under their value rather than being cut, so
+    // the last token figure survives a phone width.
+    #[test]
+    fn a_narrow_session_detail_wraps_rows_under_their_value() {
+        let mut state = daily_state_on_today();
+        state.active_popup = crate::ActivePopup::detail(None);
+        let wide = render_to_text(&mut state, 140, 45);
+        assert!(wide.contains("cr:"), "{wide}");
+        let text = render_to_text(&mut state, 40, 90);
+        assert!(text.contains("cr:"), "{text}");
+    }
+
+    // Narrow Breakdown rows shorten the name, never the count and share.
+    #[test]
+    fn a_narrow_breakdown_keeps_every_share() {
+        let mut state = daily_state_on_today();
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 0 };
+        let text = render_to_text(&mut state, 40, 90);
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains('█') && l.contains('('))
+            .collect();
+        assert!(!rows.is_empty(), "{text}");
+        assert!(rows.iter().all(|l| l.contains('%')), "{text}");
+    }
+
+    /// Each word of `line` with the column it ends at, borders dropped.
+    fn word_ends(line: &str) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        let mut word = String::new();
+        for (i, c) in line.chars().chain([' ']).enumerate() {
+            if c.is_whitespace() || c == '│' {
+                if !word.is_empty() {
+                    out.push((std::mem::take(&mut word), i));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        out
+    }
+
+    fn dashboard_detail(panel: crate::DashPanel) -> crate::AppState {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = panel;
+        state
+    }
+
+    // The heatmap scrolls by week and the Activity detail by row; each opens
+    // on the other's date, so opening and closing the detail moves neither.
+    #[test]
+    fn the_activity_detail_and_heatmap_hand_over_by_date() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let groups = (0..400)
+            .map(|d| {
+                let date = today - chrono::Duration::days(d);
+                make_daily_group(
+                    date,
+                    vec![make_session_with_tokens("p", 100, 0, "claude-opus")],
+                )
+            })
+            .collect();
+        let mut state = make_test_app_state(groups);
+        state.tab = crate::Tab::Dashboard;
+        state.dashboard_panel = crate::DashPanel::Activity;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        // As ↑ on the heatmap leaves it: three weeks back, the detail to follow.
+        state.activity_weeks_back = 3;
+        state.activity_heatmap_moved = true;
+        let saturday = |weeks: i64| {
+            use chrono::Datelike;
+            let back = i64::from(today.weekday().num_days_from_sunday());
+            today + chrono::Duration::days(6 - back - 7 * weeks)
+        };
+        let ymd = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(
+            text.contains(&ymd(saturday(3))),
+            "opens on the heatmap's week\n{text}"
+        );
+        let sunday_after = saturday(3) + chrono::Duration::days(1);
+        assert!(
+            !text.contains(&ymd(sunday_after)),
+            "nothing newer above it\n{text}"
+        );
+        assert_eq!(state.activity_weeks_back, 3);
+        assert!(!state.activity_heatmap_moved, "followed once");
+
+        // One row at a time in the detail; the heatmap follows its week.
+        let opened = state.dashboard_scroll[crate::DashPanel::Activity];
+        state.dashboard_scroll[crate::DashPanel::Activity] = opened + 9;
+        render_to_text(&mut state, 140, 45);
+        assert_eq!(
+            state.dashboard_scroll[crate::DashPanel::Activity],
+            opened + 9,
+            "the detail's own step stands"
+        );
+        assert_eq!(
+            state.activity_weeks_back, 4,
+            "the heatmap takes the detail's week"
+        );
+
+        state.activity_view_weekly = true;
+        state.dashboard_scroll[crate::DashPanel::Activity] = 0;
+        state.activity_heatmap_moved = true;
+        let text = render_to_text(&mut state, 140, 45);
+        assert_eq!(
+            state.dashboard_scroll[crate::DashPanel::Activity],
+            4,
+            "weekly: row per week\n{text}"
+        );
+        assert_eq!(state.activity_weeks_back, 4);
+    }
+
+    // A narrow Costs or Activity popup moves a day's figures to a line under
+    // its date, each right under its heading, so none is cut off.
+    #[test]
+    fn narrow_day_tables_keep_every_figure_under_its_heading() {
+        for panel in [crate::DashPanel::Costs, crate::DashPanel::Activity] {
+            let mut state = dashboard_detail(panel);
+            let newest = state.daily_groups.iter().max_by_key(|g| g.date).unwrap();
+            let date = newest.date.format("%Y-%m-%d").to_string();
+            let mut figures = vec![newest.work_tokens()];
+            if panel == crate::DashPanel::Costs {
+                figures.push(newest.billable_tokens());
+            } else {
+                let sessions = &newest.sessions;
+                let kinds = |f: fn(&crate::aggregator::TokenStats) -> u64| -> u64 {
+                    sessions
+                        .iter()
+                        .flat_map(|s| s.day_tokens_by_model.values())
+                        .map(f)
+                        .sum()
+                };
+                figures.extend([
+                    sessions.iter().map(|s| s.day_input_tokens).sum(),
+                    sessions.iter().map(|s| s.day_output_tokens).sum(),
+                    kinds(|t| t.cache_creation_tokens),
+                    kinds(|t| t.cache_read_tokens),
+                ]);
+            }
+            let text = render_to_text(&mut state, 40, 60);
+            let lines: Vec<&str> = text.lines().collect();
+            let head = lines
+                .iter()
+                .position(|l| l.contains(" work "))
+                .unwrap_or_else(|| panic!("{panel:?}: no heading\n{text}"));
+            let day = lines
+                .iter()
+                .position(|l| l.contains(&date))
+                .unwrap_or_else(|| panic!("{panel:?}: no {date}\n{text}"));
+            let heading = word_ends(lines[head]);
+            let row = word_ends(lines[day + 1]);
+            assert_eq!(
+                heading.len(),
+                row.len(),
+                "{}\n{}",
+                lines[head],
+                lines[day + 1]
+            );
+            let shown: Vec<&str> = row.iter().map(|(w, _)| w.as_str()).collect();
+            let tokens: Vec<String> = figures.iter().map(|n| crate::format_number(*n)).collect();
+            assert!(
+                shown.ends_with(&tokens.iter().map(String::as_str).collect::<Vec<_>>()),
+                "{shown:?}"
+            );
+            for (h, r) in heading.iter().zip(&row) {
+                assert_eq!(h.1, r.1, "{} over {}", h.0, r.0);
+            }
+        }
+    }
+
+    // A narrow Projects row puts the bar beside the name and every figure on
+    // the next line under its heading, the date span below that.
+    #[test]
+    fn a_narrow_project_row_keeps_every_figure() {
+        let mut state = dashboard_detail(crate::DashPanel::Projects);
+        state.stats.project_stats.insert(
+            "test-project".to_string(),
+            crate::aggregator::stats::ProjectStats {
+                sessions: 7,
+                tokens: 500_000,
+                work_tokens: 60_000,
+            },
+        );
+        let text = render_to_text(&mut state, 40, 60);
+        let lines: Vec<&str> = text.lines().collect();
+        let name = lines
+            .iter()
+            .position(|l| l.contains(" test-project ") && l.contains('█'))
+            .unwrap_or_else(|| panic!("no row with its bar\n{text}"));
+        let heading = word_ends(lines[3]);
+        let row = word_ends(lines[name + 1]);
+        let words: Vec<&str> = row.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(words[..3], ["60.0K", "500K", "7"], "{}", lines[name + 1]);
+        assert!(
+            words[3].starts_with('$') && words[4].ends_with('d'),
+            "{words:?}"
+        );
+        for (h, r) in heading.iter().zip(&row) {
+            assert_eq!(h.1, r.1, "{} over {}", h.0, r.0);
+        }
+        let newest = state.daily_groups.iter().map(|g| g.date).max().unwrap();
+        let span = lines[name + 2];
+        assert!(
+            span.contains(&newest.format("%Y-%m-%d").to_string()),
+            "{span}"
+        );
+    }
+
+    /// Body rows of a popup filling a `w`-wide screen whose text reaches the
+    /// column next to the right border, which is where a too-long row clips.
+    fn rows_touching_the_border(text: &str, w: usize) -> Vec<String> {
+        text.lines()
+            .filter(|l| l.starts_with('│'))
+            .filter(|l| l.chars().nth(w - 2).is_some_and(|c| c != ' '))
+            .map(str::to_string)
+            .collect()
+    }
+
+    // A footer too wide for its border drops whole hints from the end, keeps
+    // its tail, and only the hints shown are clickable.
+    #[test]
+    fn a_narrow_footer_drops_whole_hints_and_keeps_its_tail() {
+        let pairs = [("←→", "switch"), ("↑↓", "scroll"), ("Enter/i/q", "close")];
+        let tail = || vec![Span::raw(" ▼ "), Span::raw("1-3/9 ")];
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(
+            text(&fit_footer(&pairs, tail(), 80)),
+            " ←→: switch  ↑↓: scroll  Enter/i/q: close  ▼ 1-3/9 "
+        );
+        assert_eq!(
+            text(&fit_footer(&pairs, tail(), 40)),
+            " ←→: switch  ↑↓: scroll  ▼ 1-3/9 "
+        );
+        assert_eq!(
+            text(&fit_footer(&pairs, tail(), 28)),
+            " ←→: switch  ▼ 1-3/9 "
+        );
+
+        let mut layout = crate::LayoutAreas::default();
+        popup_hints(&mut layout, Rect::new(0, 0, 40, 10), &pairs, tail());
+        let keys: Vec<_> = layout.hint_areas.iter().map(|(_, k)| k.code).collect();
+        assert_eq!(
+            keys,
+            [
+                crossterm::event::KeyCode::Left,
+                crossterm::event::KeyCode::Right,
+                crossterm::event::KeyCode::Up,
+                crossterm::event::KeyCode::Down,
+            ]
+        );
+    }
+
+    // Narrow help wraps a description under its own column, never cutting it.
+    #[test]
+    fn narrow_help_wraps_every_row_under_its_description_column() {
+        let mut state = create_test_state();
+        state.active_popup = crate::ActivePopup::Help { scroll: 0 };
+        let text = render_to_text(&mut state, 40, 90);
+        assert!(rows_touching_the_border(&text, 40).is_empty(), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("Tab / 1-4     Switch tabs"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            lines[at + 1].starts_with("│                (Dashboard"),
+            "{}",
+            lines[at + 1]
+        );
+        let at = lines
+            .iter()
+            .position(|l| l.contains("↑↓ navigate results"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            lines[at + 1].starts_with("│                · ↑ recalls"),
+            "{}",
+            lines[at + 1]
+        );
+    }
+
+    // A narrow Insights detail wraps or shrinks every row instead of cutting
+    // it, starts right under its title, and keeps 6-character costs apart.
+    #[test]
+    fn narrow_insights_details_keep_every_row_inside_the_border() {
+        let mut state = create_test_state();
+        let today = chrono::Local::now().date_naive();
+        for k in 0..13 {
+            let month = today - chrono::Duration::days(31 * k);
+            state.daily_costs.push((month, 12_345.0));
+        }
+        state.stats.project_stats.insert(
+            "test-project".to_string(),
+            crate::aggregator::stats::ProjectStats {
+                sessions: 1_262,
+                tokens: 900_000_000,
+                work_tokens: 223_000_000,
+            },
+        );
+        state.tab = crate::Tab::Insights;
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        for panel in crate::InsightsPanel::ALL {
+            state.insights_panel = panel;
+            let text = render_to_text(&mut state, 40, 90);
+            let clipped = rows_touching_the_border(&text, 40);
+            assert!(clipped.is_empty(), "panel {panel:?}: {clipped:#?}\n{text}");
+            let lines: Vec<&str> = text.lines().collect();
+            let top = lines.iter().position(|l| l.starts_with('┌')).unwrap();
+            assert!(
+                !lines[top + 1].trim_matches(['│', ' ']).is_empty(),
+                "panel {panel:?} opens on a blank row\n{text}"
+            );
+        }
+        state.insights_panel = crate::InsightsPanel::Metrics;
+        let metrics = render_to_text(&mut state, 40, 90);
+        assert!(metrics.contains("/ses"), "{metrics}");
+        // A project row keeps its figures beside its bar.
+        let bar_rows: Vec<&str> = metrics
+            .lines()
+            .filter(|l| l.contains(" ses ") && !l.starts_with("│  "))
+            .collect();
+        assert!(!bar_rows.is_empty(), "{metrics}");
+        for row in bar_rows {
+            assert!(row.contains('█') || row.contains('░'), "{row}");
+        }
+        assert!(metrics.contains(" 1262 ses 223M"), "{metrics}");
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        let monthly = render_to_text(&mut state, 40, 90);
+        let costs = monthly.lines().find(|l| l.contains("$12345")).unwrap();
+        assert!(!costs.contains("5$"), "{costs}");
+        assert!(monthly.contains("total: $"), "{monthly}");
+    }
+
+    // A narrow project detail packs its lifetime totals whole and splits each
+    // session row after its date and branch.
+    #[test]
+    fn a_narrow_project_detail_keeps_every_figure() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let sessions = (0..3)
+            .map(|i| {
+                let mut s = make_session_with_tokens("proj", 900_000, 800_000, "claude-opus-5");
+                s.file_path = std::path::PathBuf::from(format!("/tmp/proj/s{i}.jsonl"));
+                s.git_branch = Some("feature/a-branch".to_string());
+                s.day_tool_usage.insert(
+                    "mcp__server1__a_tool_name_longer_than_any_narrow_row".to_string(),
+                    7,
+                );
+                s
+            })
+            .collect();
+        let mut state = make_test_app_state(vec![make_daily_group(today, sessions)]);
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::ProjectDetail {
+            path: "proj".to_string(),
+            scroll: 0,
+            cursor: 0,
+        };
+        let text = render_popup_text(&mut state, 40, 60);
+        assert!(
+            text.contains("…(21)"),
+            "a long tool name keeps its count\n{text}"
+        );
+        let clipped = rows_touching_the_border(&text, 40);
+        assert!(clipped.is_empty(), "{clipped:#?}\n{text}");
+        for item in [
+            "Cost ",
+            "Tokens ",
+            "Sessions 3",
+            "Prompts ",
+            "Range ",
+            "Active 1d",
+            "Opus 5",
+        ] {
+            assert!(text.contains(item), "{item}\n{text}");
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let row = lines.iter().position(|l| l.contains("▶  1.")).unwrap();
+        assert!(lines[row].contains("#a-branch"), "{}", lines[row]);
+        assert!(
+            lines[row + 1].contains('$') && lines[row + 1].contains('['),
+            "{}",
+            lines[row + 1]
+        );
+    }
+
+    // A split row is three lines tall; picking the last one scrolls far
+    // enough to show its title too.
+    #[test]
+    fn a_narrow_project_detail_shows_the_whole_last_row() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+        let today = chrono::Local::now().date_naive();
+        let sessions = (0..30)
+            .map(|i| {
+                let mut s = make_session("proj", None, None);
+                s.file_path = std::path::PathBuf::from(format!("/tmp/proj/s{i}.jsonl"));
+                s.custom_title = Some(format!("topic number {i}"));
+                s
+            })
+            .collect();
+        let mut state = make_test_app_state(vec![make_daily_group(today, sessions)]);
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::ProjectDetail {
+            path: "proj".to_string(),
+            scroll: 0,
+            cursor: 29,
+        };
+        let text = render_popup_text(&mut state, 40, 30);
+        assert!(
+            text.contains("▶ 30.") && text.contains("topic number 29"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pack_items_never_splits_an_item() {
+        let item = |s: &'static str| vec![Span::raw(s)];
+        let text = |lines: Vec<Line>| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let items = || vec![item("aaaa bb"), item("cc"), item("dddddd")];
+        assert_eq!(text(pack_items(items(), 80)), ["  aaaa bb   cc   dddddd"]);
+        assert_eq!(
+            text(pack_items(items(), 14)),
+            ["  aaaa bb   cc", "  dddddd"]
+        );
+        assert_eq!(
+            text(pack_items(items(), 13)),
+            ["  aaaa bb", "  cc   dddddd"]
+        );
+    }
+
+    // The Models table keeps two columns at phone width; the cursor model's
+    // detail lists the rest, right under the table rather than a page below.
+    #[test]
+    fn a_narrow_models_detail_lists_the_columns_the_table_drops() {
+        let mut state = dashboard_detail(crate::DashPanel::Models);
+        let text = render_to_text(&mut state, 40, 90);
+        let lines: Vec<&str> = text.lines().collect();
+        let rule = lines
+            .iter()
+            .position(|l| l.contains("  ─ ") && l.contains("───"))
+            .unwrap_or_else(|| panic!("no detail rule\n{text}"));
+        let detail: String = lines[rule..].concat();
+        for label in [
+            "total",
+            "cost",
+            "cache hit",
+            "sessions",
+            "$/ses",
+            "last used",
+        ] {
+            assert!(detail.contains(label), "{label} missing\n{text}");
+        }
+        let blank = |l: &str| l.trim_matches(|c: char| c == '│' || c == ' ').is_empty();
+        assert!(blank(lines[rule - 1]), "the spacer");
+        assert!(
+            !blank(lines[rule - 2]),
+            "a table row sits right above\n{text}"
+        );
+    }
+
+    // A narrow Ecosystem row keeps its name on the first line and moves the
+    // session count and last use to a second, so neither is cut off.
+    #[test]
+    fn a_narrow_ecosystem_row_takes_two_lines() {
+        let mut state = dashboard_detail(crate::DashPanel::Ecosystem);
+        state
+            .stats
+            .tool_usage
+            .insert("mcp__server1__do".to_string(), 3);
+        let text = render_to_text(&mut state, 40, 60);
+        let lines: Vec<&str> = text.lines().collect();
+        for name in ["Built-in", "server1"] {
+            let row = lines
+                .iter()
+                .position(|l| l.contains(name) && l.contains('▸'))
+                .unwrap_or_else(|| panic!("{name} row\n{text}"));
+            assert!(
+                lines[row + 1].contains(" ses · "),
+                "{name}: {}",
+                lines[row + 1]
+            );
+        }
+        let wide = render_to_text(&mut state, 140, 45);
+        assert!(
+            wide.lines()
+                .any(|l| l.contains("server1") && l.contains(" ses · ")),
+            "{wide}"
+        );
+    }
+
+    // Hourly and Languages shrink their bars on a narrow popup, so the hour,
+    // the name and the share all stay.
+    #[test]
+    fn narrow_hourly_and_languages_keep_names_and_shares() {
+        let mut state = dashboard_detail(crate::DashPanel::Hourly);
+        let text = render_to_text(&mut state, 40, 60);
+        let row = text.lines().find(|l| l.contains("12:00-13:00")).unwrap();
+        assert!(row.contains('%'), "{row}");
+
+        let mut state = dashboard_detail(crate::DashPanel::Languages);
+        let text = render_to_text(&mut state, 40, 60);
+        let row = text
+            .lines()
+            .find(|l| l.contains("Rust"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(row.contains('%') && row.contains('█'), "{row}");
+    }
+
+    // A detail popup too wide to centre with a margin fills the body under
+    // the header and tabs instead; a wide screen keeps the centred box.
+    #[test]
+    fn a_narrow_detail_popup_fills_the_body() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        render_to_text(&mut state, 40, 90);
+        let popup = state.layout.active_popup_area.expect("popup");
+        assert_eq!(popup, state.layout.popup_body);
+        assert_eq!((popup.x, popup.y, popup.width), (0, 2, 40));
+        assert_eq!(popup.bottom(), 89, "the footer row stays");
+
+        render_to_text(&mut state, 140, 45);
+        let wide = ratatui::layout::Rect::new(0, 0, 140, 45);
+        assert_eq!(
+            state.layout.active_popup_area,
+            Some(centered(wide, 104, 36))
+        );
+        assert_eq!(
+            detail_popup_area(wide, state.layout.popup_body),
+            Placement::Centered(centered(wide, 104, 36))
+        );
+    }
+
+    // A phone-width dashboard stacks every panel at the full width, and the
+    // Overview cards go two by two so each label shows whole.
+    #[test]
+    fn a_narrow_dashboard_stacks_its_panels_full_width() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        let text = render_to_text(&mut state, 40, 90);
+        for label in ["sessions", "active days", "work tokens", "cost (est.)"] {
+            assert!(text.contains(label), "{label}:\n{text}");
+        }
+        let areas = &state.layout.dashboard_panel_areas;
+        assert!(areas.len() >= 5, "{areas:?}");
+        assert!(areas.iter().all(|(_, a)| a.width == 40), "{areas:?}");
+    }
+
+    // Stacked panels taller than the screen scroll whole panels, so the
+    // focused one is always the one on screen.
+    #[test]
+    fn the_stacked_dashboard_scrolls_to_the_focused_panel() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        for panel in crate::DashPanel::ALL {
+            state.dashboard_panel = panel;
+            let text = render_to_text(&mut state, 40, 40);
+            assert!(
+                state
+                    .layout
+                    .dashboard_panel_areas
+                    .iter()
+                    .any(|(p, _)| *p == panel),
+                "{panel:?}:\n{text}"
+            );
+        }
+        state.dashboard_panel = crate::DashPanel::Languages;
+        let text = render_to_text(&mut state, 40, 40);
+        assert!(!text.contains("Overview"), "{text}");
+    }
+
+    // While stacked panels run off screen, a strip above the footer names
+    // them all; a click on a name or on `▼` focuses that panel, and the
+    // stack scrolls it in. With every panel on screen there is no strip.
+    // The compact view marks time with dividers only at the first row, a new
+    // day and a long pause; anything closer shares the divider above.
+    #[test]
+    fn time_dividers_mark_the_start_pauses_hours_and_days() {
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| {
+            chrono::Local
+                .with_ymd_and_hms(2026, 3, d, h, m, 0) // lint-ok: date-literal
+                .single()
+                .map(|t| t.with_timezone(&chrono::Utc))
+        };
+        let label = |l: Option<Line>| l.map(|l| l.spans[1].content.trim().to_string());
+        let mut clock = TimeDividers::default();
+        assert_eq!(
+            label(clock.before(at(2, 11, 31), 40)),
+            Some("03-02 11:31".into())
+        );
+        assert_eq!(label(clock.before(at(2, 12, 20), 40)), None, "new hour");
+        assert_eq!(label(clock.before(None, 40)), None, "no stamp");
+        assert_eq!(label(clock.before(at(2, 13, 20), 40)), Some("13:20".into()));
+        assert_eq!(label(clock.before(at(2, 14, 19), 40)), None);
+        assert_eq!(label(clock.before(at(2, 23, 50), 40)), Some("23:50".into()));
+        assert_eq!(
+            label(clock.before(at(3, 0, 5), 40)),
+            Some("03-03 00:05".into()),
+            "a new day, however close"
+        );
+        let line = clock.before(at(3, 1, 30), 40).expect("pause");
+        assert_eq!(line.width(), 40, "the rule spans the row");
+    }
+
+    // A popup title too long for a narrow border ends in `…`, never cut bare.
+    #[test]
+    fn a_narrow_project_picker_title_ends_in_an_ellipsis() {
+        let mut state = create_test_state();
+        state.active_popup = crate::ActivePopup::ProjectPopup {
+            selected: 0,
+            scroll: 0,
+            query: crate::state::TextInput::default(),
+        };
+        let text = render_to_text(&mut state, 40, 60);
+        let top = text
+            .lines()
+            .find(|l| l.contains("Filter Project"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(top.ends_with("…┐"), "{top}");
+    }
+
+    // A narrow conversation view puts the list over the panes, one under
+    // another, instead of hiding the list and squeezing the panes side by side.
+    #[test]
+    fn a_narrow_conversation_view_stacks_the_list_over_the_panes() {
+        let mut state = create_test_state();
+        state.show_conversation = true;
+        state.panes = vec![Default::default(), Default::default()];
+        state.active_pane_index = Some(0);
+        render_to_text(&mut state, 40, 90);
+        let (list, _, _) = state.layout.session_list_area.expect("list shown");
+        let panes: Vec<Rect> = state.layout.pane_areas.iter().map(|h| h.area).collect();
+        assert_eq!(panes.len(), 2);
+        assert!(list.bottom() <= panes[0].y && panes[0].bottom() <= panes[1].y);
+        assert!(panes.iter().all(|p| p.width == 40), "{panes:?}");
+        assert!(state.layout.stack_strip.is_empty(), "everything fits");
+
+        // A hidden list leaves the panes the whole height.
+        state.session_list_hidden = true;
+        render_to_text(&mut state, 40, 90);
+        assert!(state.layout.session_list_area.is_none());
+        assert!(state.layout.pane_areas.iter().all(|p| p.area.height >= 12));
+
+        // 140 columns keep the side-by-side layout.
+        state.session_list_hidden = false;
+        render_to_text(&mut state, 140, 45);
+        let panes = &state.layout.pane_areas;
+        assert_eq!(panes[0].area.y, panes[1].area.y);
+    }
+
+    // When the stack runs past the screen the strip names the list and every
+    // pane; a click on one focuses it and scrolls it on screen.
+    #[test]
+    fn the_conversation_strip_focuses_what_it_names() {
+        use crate::handlers::mouse::handle_mouse_click;
+        let mut state = create_test_state();
+        state.show_conversation = true;
+        state.panes = (0..4).map(|_| Default::default()).collect();
+        state.active_pane_index = Some(3);
+        render_to_text(&mut state, 40, 30);
+        assert!(state.layout.session_list_area.is_none(), "scrolled off");
+        assert!(state.layout.pane_areas[3].area.height > 0);
+        let (_, list) = *state
+            .layout
+            .stack_strip
+            .iter()
+            .find(|(t, _)| *t == crate::StripTarget::Conversation(None))
+            .expect("list on the strip");
+        handle_mouse_click(&mut state, list.x, list.y);
+        assert_eq!(state.active_pane_index, None);
+        render_to_text(&mut state, 40, 30);
+        assert!(state.layout.session_list_area.is_some());
+    }
+
+    #[test]
+    fn the_panel_strip_appears_only_when_panels_are_off_screen() {
+        use crate::handlers::mouse::handle_mouse_click;
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        render_to_text(&mut state, 140, 45);
+        assert!(state.layout.stack_strip.is_empty());
+
+        state.dashboard_panel = crate::DashPanel::Activity;
+        let text = render_to_text(&mut state, 40, 40);
+        assert!(text.contains("Act Hour Cost"), "{text}");
+        let shown = |state: &crate::AppState, p| {
+            state
+                .layout
+                .dashboard_panel_areas
+                .iter()
+                .any(|(q, _)| *q == p)
+        };
+        assert!(!shown(&state, crate::DashPanel::Languages));
+        let (down, area) = *state.layout.stack_strip.last().expect("strip");
+        let crate::StripTarget::Dashboard(next) = down else {
+            panic!("{down:?}")
+        };
+        assert!(!shown(&state, next), "▼ points below the shown panels");
+        handle_mouse_click(&mut state, area.x, area.y);
+        assert_eq!(state.dashboard_panel, next);
+        render_to_text(&mut state, 40, 40);
+        assert!(shown(&state, next));
+
+        let (_, lang) = *state
+            .layout
+            .stack_strip
+            .iter()
+            .find(|(t, _)| *t == crate::StripTarget::Dashboard(crate::DashPanel::Languages))
+            .unwrap();
+        handle_mouse_click(&mut state, lang.x, lang.y);
+        render_to_text(&mut state, 40, 40);
+        assert!(shown(&state, crate::DashPanel::Languages));
+    }
+
+    // Moving focus onto a panel already on screen does not scroll: the stack
+    // moves only when the focused panel would leave the screen.
+    #[test]
+    fn focus_within_the_screen_keeps_the_stack_still() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.dashboard_panel = crate::DashPanel::Languages;
+        render_to_text(&mut state, 40, 40);
+        let before = state.layout.dashboard_panel_areas.clone();
+        assert!(
+            before
+                .iter()
+                .any(|(p, _)| *p == crate::DashPanel::Ecosystem)
+        );
+        let left = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Left);
+        crate::handlers::keyboard::handle_default_key(&mut state, left, |_| {});
+        assert_eq!(state.dashboard_panel, crate::DashPanel::Ecosystem);
+        render_to_text(&mut state, 40, 40);
+        assert_eq!(state.layout.dashboard_panel_areas, before);
+    }
+
+    // A month label never runs into the frame: past the last week it is
+    // right-aligned instead, so every label on the month row is whole.
+    #[test]
+    fn heatmap_month_labels_are_whole_at_every_width() {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.dashboard_panel = crate::DashPanel::Activity;
+        for width in 40..=140 {
+            let text = render_to_text(&mut state, width, 45);
+            let lines: Vec<&str> = text.lines().collect();
+            let title = lines.iter().position(|l| l.contains("Activity")).unwrap();
+            let row = lines[title + 1];
+            let inner: String = row.chars().skip(1).take_while(|c| *c != '│').collect();
+            for token in inner.split_whitespace() {
+                let month = token.split_once('/').map_or(token, |(_, m)| m);
+                assert!(MONTHS.contains(&month), "{width}: {token:?} in {row}");
+            }
+        }
+    }
+
+    // On a narrow terminal the name column gives way, never a figure: a
+    // right-aligned number cut at its head reads as a smaller one.
+    #[test]
+    fn narrow_compact_panels_keep_whole_figures() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.aggregated_model_tokens.insert(
+            "Model Long Name".to_string(),
+            crate::tokens::TokenStats {
+                input_tokens: 42_900_000,
+                ..Default::default()
+            },
+        );
+        // A stacked dashboard scrolls to the focused panel.
+        state.dashboard_panel = crate::DashPanel::Models;
+        let text = render_to_text(&mut state, 80, 30);
+        assert!(text.contains("42.9M"), "{text}");
+    }
+
+    // A month divider heads the days it sums: the first body line under the
+    // column header is the newest month's divider.
+    #[test]
+    fn a_month_divider_heads_its_month() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Costs;
+        let text = render_to_text(&mut state, 140, 45);
+        let lines: Vec<&str> = text.lines().collect();
+        let head = lines
+            .iter()
+            .position(|l| l.contains(" cost ") && l.contains(" work "))
+            .unwrap_or_else(|| panic!("no column header\n{text}"));
+        let newest = state.daily_groups.iter().map(|g| g.date).max().unwrap();
+        let month = {
+            use chrono::Datelike;
+            format!("{:02}-{:02}", newest.year() % 100, newest.month())
+        };
+        assert!(
+            lines[head + 1].contains("── ") && lines[head + 1].contains(&month),
+            "{}\n{text}",
+            lines[head + 1]
+        );
+    }
+
+    // Server rows pad the tool count, so the session column stays aligned
+    // whether a server has one tool or many.
+    #[test]
+    fn ecosystem_server_rows_keep_their_columns_aligned() {
+        let mut state = create_test_state();
+        state
+            .stats
+            .tool_usage
+            .insert("mcp__server1__a".to_string(), 5);
+        for t in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            state
+                .stats
+                .tool_usage
+                .insert(format!("mcp__server2__{t}"), 3);
+        }
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Ecosystem;
+        state.tools_detail_section = 0;
+        let text = render_to_text(&mut state, 140, 45);
+        let ses_at: Vec<usize> = text
+            .lines()
+            .filter(|l| l.contains(" tool") && l.contains(" ses"))
+            .map(|l| l[..l.find(" ses").unwrap()].chars().count())
+            .collect();
+        assert!(ses_at.len() >= 2, "{text}");
+        assert!(
+            ses_at.windows(2).all(|w| w[0] == w[1]),
+            "{ses_at:?}\n{text}"
+        );
+    }
+
+    // The table names both figures: work for comparing models, total (cache
+    // included) for reading the cost column beside it.
+    #[test]
+    fn the_model_table_shows_work_and_cache_inclusive_total() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let groups = vec![make_daily_group(
+            today,
+            vec![make_session_with_tokens("p", 1_000, 0, "claude-opus-4-6")],
+        )];
+        let mut state = make_test_app_state(groups);
+        state.aggregated_model_tokens.insert(
+            "Opus 4.6".to_string(),
+            crate::tokens::TokenStats {
+                input_tokens: 1_000,
+                cache_read_tokens: 9_000,
+                ..Default::default()
+            },
+        );
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Models;
+        let text = render_to_text(&mut state, 140, 45);
+        let header = text
+            .lines()
+            .find(|l| l.contains("cache hit"))
+            .expect("header");
+        let words: Vec<&str> = header.split_whitespace().collect();
+        assert!(
+            words.contains(&"work") && words.contains(&"total"),
+            "{header}"
+        );
+        let row = text
+            .lines()
+            .skip_while(|l| !l.contains("cache hit"))
+            .find(|l| l.contains("Opus 4.6"))
+            .expect("row");
+        assert!(row.contains("1.00K") && row.contains("10.0K"), "{row}");
     }
 
     #[test]
@@ -12628,7 +7326,7 @@ mod tests {
         state.active_popup = crate::ActivePopup::DashboardDetail;
         state.dashboard_panel = crate::DashPanel::Models;
         let unknown_model = "claude-future-x".to_string();
-        let tokens = crate::aggregator::stats::TokenStats {
+        let tokens = crate::tokens::TokenStats {
             input_tokens: 1000,
             output_tokens: 500,
             ..Default::default()
@@ -12732,7 +7430,7 @@ mod tests {
             state.daily_costs.push((month, 100.0 * f64::from(k)));
         }
         state.tab = crate::Tab::Insights;
-        state.insights_panel = 3;
+        state.insights_panel = crate::InsightsPanel::Monthly;
         let panel = render_to_text(&mut state, 140, 45);
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
         let popup = render_to_text(&mut state, 140, 45);
@@ -12771,13 +7469,13 @@ mod tests {
                 !panel.contains("of usual"),
                 "{w}x{h}: today against its weekday lives on Daily"
             );
-            state.insights_panel = 1;
+            state.insights_panel = crate::InsightsPanel::Weekly;
             state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
             let popup = render_to_text(&mut state, w, h);
             assert!(popup.contains("Last 12 weeks"), "{w}x{h}:\n{popup}");
         }
         let mut state = create_test_state();
-        state.insights_panel = 1;
+        state.insights_panel = crate::InsightsPanel::Weekly;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
         let popup = render_to_text(&mut state, 140, 45);
         assert!(popup.contains("By hour"), "{popup}");
@@ -13007,7 +7705,7 @@ mod tests {
         state.tab = crate::Tab::Dashboard;
         state.dashboard_panel = crate::DashPanel::Models;
         state.active_popup = crate::ActivePopup::DashboardDetail;
-        let label = crate::ui::insights::short_month(
+        let label = short_month(
             &chrono::Local::now()
                 .date_naive()
                 .format("%Y-%m")
@@ -13044,7 +7742,7 @@ mod tests {
         let area = ratatui::layout::Rect::new(0, 0, 140, 45);
         assert_eq!(
             state.layout.active_popup_area,
-            Some(detail_popup_area(area))
+            Some(detail_popup_area(area, area).rect())
         );
     }
 
@@ -13069,17 +7767,41 @@ mod tests {
 
         state.active_popup = crate::ActivePopup::None;
         state.tab = crate::Tab::Daily;
-        state.daily_breakdown_open = true;
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 0 };
         let text = render_to_text(&mut state, 140, 45);
         assert!(text.contains("Enter/Esc: close"), "{text}");
         let area = ratatui::layout::Rect::new(0, 0, 140, 45);
-        let popup = detail_popup_area(area);
+        let popup = detail_popup_area(area, area).rect();
         let row = text.lines().position(|l| l.contains("┌ Breakdown ("));
         assert_eq!(
             row,
             Some(usize::from(popup.y)),
             "not the shared size:\n{text}"
         );
+    }
+
+    // The breakdown popup overlays the day panels: a click inside keeps it,
+    // a click on a panel behind it closes it without moving the focus.
+    #[test]
+    fn a_click_outside_the_breakdown_popup_closes_it() {
+        use crate::handlers::mouse::handle_mouse_click;
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Daily;
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 0 };
+        render_to_text(&mut state, 140, 45);
+        let popup = state.layout.active_popup_area.expect("popup area recorded");
+        let panel = state.layout.activity_panel_area.expect("activity panel");
+        handle_mouse_click(&mut state, popup.x + 2, popup.y + 2);
+        assert!(state.show_daily_breakdown(), "a click inside keeps it open");
+
+        let before = state.daily_panel;
+        let (col, row) = (0..panel.height)
+            .flat_map(|dy| (0..panel.width).map(move |dx| (panel.x + dx, panel.y + dy)))
+            .find(|&(c, r)| !popup.contains(ratatui::layout::Position::new(c, r)))
+            .expect("part of the activity panel shows beside the popup");
+        handle_mouse_click(&mut state, col, row);
+        assert!(!state.show_daily_breakdown());
+        assert_eq!(state.daily_panel, before);
     }
 
     // The day's activity popup: the day against its usual weekday, then a row
@@ -13129,7 +7851,7 @@ mod tests {
         let area = ratatui::layout::Rect::new(0, 0, 140, 45);
         assert_eq!(
             state.layout.active_popup_area,
-            Some(detail_popup_area(area))
+            Some(detail_popup_area(area, area).rect())
         );
         render_to_text(&mut state, 60, 20);
     }
@@ -13307,6 +8029,28 @@ mod tests {
         }
     }
 
+    // A rate over nothing is not computable: 0% would read as "every tool
+    // call failed" or "nothing was cached for long", both claims about data.
+    #[test]
+    fn a_rate_with_nothing_to_divide_reads_as_a_dash() {
+        let mut state = create_test_state();
+        state.stats.tool_success_count = 0;
+        state.stats.tool_error_count = 0;
+        state.stats.total_tokens = crate::aggregator::TokenStats::default();
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Metrics;
+        let panel = render_to_text(&mut state, 140, 45);
+        assert!(panel.contains("— tool success"), "{panel}");
+        assert!(panel.contains("— cache hit"), "{panel}");
+        assert!(panel.contains("— read per work token"), "{panel}");
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        let popup = render_to_text(&mut state, 140, 45);
+        for label in ["Cache Hit Rate", "Cache 5m/(5m+1h)", "Tool Success Rate"] {
+            let line = popup.lines().find(|l| l.contains(label)).expect(label);
+            assert!(line.contains('—') && !line.contains("0.0%"), "{line}");
+        }
+    }
+
     #[test]
     fn test_insights_metrics_values() {
         let mut state = create_test_state();
@@ -13320,7 +8064,7 @@ mod tests {
         );
         // tool_success_rate = 90 / (90+10) * 100 = 90.0%
         assert!(
-            text.contains("90.0% tool calls succeeded"),
+            text.contains("90.0% tool success"),
             "should show tool success rate 90.0%"
         );
         // avg_cost_per_day = 100.0 / 10 = $10.00
@@ -13333,6 +8077,70 @@ mod tests {
             text.contains("6.00K tokens per day"),
             "should show 6.00K tokens per day"
         );
+        // reread = (50000 + 10000 + 40000) / 60000 = ×1.7; a phone-width card,
+        // even two to a row, is too narrow for the long label.
+        assert!(text.contains("×1.7 read per work token"), "{text}");
+        let narrow = render_to_text(&mut state, 40, 30);
+        assert!(narrow.contains("×1.7 re-read"), "{narrow}");
+        let wide = render_to_text(&mut state, 140, 45);
+        let kinds = state.stats.tool_usage.len();
+        assert!(wide.contains(&format!("{kinds} tools used")), "{wide}");
+        // Both card rows share one grid: each card's text centres over the
+        // card below it.
+        let centre = |line: &str, card: &str| {
+            let chars: Vec<char> = line.chars().collect();
+            let needle: Vec<char> = card.chars().collect();
+            let at = chars
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+                .unwrap();
+            at * 2 + needle.len()
+        };
+        let top = wide
+            .lines()
+            .find(|l| l.contains("cache hit"))
+            .expect("top row");
+        let bottom = wide
+            .lines()
+            .find(|l| l.contains("tokens per day"))
+            .expect("bottom row");
+        let tools = format!("{kinds} tools used");
+        let ups = [
+            "44.4% cache hit",
+            "×1.7 read per work token",
+            "90.0% tool success",
+            &tools,
+        ];
+        let downs = [
+            "$10.00 per day",
+            "6.00K tokens per day",
+            "6.00K tokens per session",
+            "10 sessions",
+        ];
+        for (up, down) in ups.into_iter().zip(downs) {
+            let (a, b) = (centre(top, up), centre(bottom, down));
+            assert!(
+                a.abs_diff(b) <= 4,
+                "{up} centres at {a}/2, {down} at {b}/2\n{top}\n{bottom}"
+            );
+        }
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        let popup = render_to_text(&mut state, 140, 45);
+        let line = popup
+            .lines()
+            .find(|l| l.contains("Re-read"))
+            .expect("popup row");
+        assert!(
+            line.contains("×1.7"),
+            "card and popup quote one figure: {line}"
+        );
+        // The ratio's two sides sit on the line above it.
+        let sides = popup
+            .lines()
+            .find(|l| l.contains(" Work "))
+            .expect("work row");
+        let total = crate::format_number(state.stats.total_tokens.all_tokens());
+        assert!(sides.contains("60.0K") && sides.contains(&total), "{sides}");
     }
 
     #[test]
@@ -13431,13 +8239,13 @@ mod tests {
         state.stats = crate::aggregator::Stats::default();
 
         state.tab = crate::Tab::Insights;
-        for panel in 0..4 {
+        for panel in crate::InsightsPanel::ALL {
             state.insights_panel = panel;
             render_to_text(&mut state, 120, 35);
         }
 
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        for panel in 0..4 {
+        for panel in crate::InsightsPanel::ALL {
             state.insights_panel = panel;
             render_to_text(&mut state, 120, 35);
         }
@@ -13448,7 +8256,7 @@ mod tests {
         let mut state = create_test_state();
         state.tab = crate::Tab::Insights;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        state.insights_panel = 0;
+        state.insights_panel = crate::InsightsPanel::Metrics;
 
         let text = render_to_text(&mut state, 120, 35);
         // Popup-specific text: "/day   tokens" (with extra spaces) is unique to detail popup
@@ -13473,7 +8281,7 @@ mod tests {
         let mut state = create_test_state();
         state.tab = crate::Tab::Insights;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        state.insights_panel = 0;
+        state.insights_panel = crate::InsightsPanel::Metrics;
 
         let text = render_to_text(&mut state, 140, 45);
         assert!(
@@ -13507,6 +8315,21 @@ mod tests {
         assert!((skip_baseline.unwrap() - sum / 2.0).abs() < f64::EPSILON);
     }
 
+    // A window reaching back past the filter's first day leaves those days
+    // out of the series rather than averaging them in as zeros.
+    #[test]
+    fn metric_per_day_leaves_out_days_the_filter_excludes() {
+        use super::insights::{DailyTrendValue, MissingDay, metric_per_day};
+        let mut state = create_test_state();
+        let today = chrono::Local::now().date_naive();
+        state.period_filter =
+            crate::state::PeriodFilter::Custom(today - chrono::Duration::days(3), None);
+        let sample = |_: &crate::aggregator::DailyGroup| DailyTrendValue { num: 1.0, den: 1.0 };
+        let zero = metric_per_day(&state, today, 10, MissingDay::Zero, sample);
+        assert_eq!(zero.len(), 10, "the window keeps its shape");
+        assert_eq!(zero.iter().filter(|(_, v)| v.is_some()).count(), 4);
+    }
+
     /// Churn reaches all three popups it is exposed in. A render assertion
     /// because there is no other user-visible surface: wiring the aggregator
     /// without a panel would leave the number unreachable.
@@ -13530,7 +8353,7 @@ mod tests {
 
         state.tab = crate::Tab::Insights;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        state.insights_panel = 0;
+        state.insights_panel = crate::InsightsPanel::Metrics;
         let text = render_to_text(&mut state, 140, 45);
         assert!(
             text.contains("+1.20K / -700 lines"),
@@ -13542,7 +8365,7 @@ mod tests {
         // does or it renders nothing at all.
         state.selected_day = state.daily_groups.len() - 1;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         let text = render_to_text(&mut state, 140, 45);
         assert!(text.contains("+12 / -7 lines"), "session detail: {text}");
 
@@ -13591,7 +8414,7 @@ mod tests {
         // Verify it doesn't panic on Dashboard or Daily tabs
         let mut state = create_test_state();
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        state.insights_panel = 0;
+        state.insights_panel = crate::InsightsPanel::Metrics;
 
         state.tab = crate::Tab::Dashboard;
         render_to_text(&mut state, 120, 35);
@@ -13652,11 +8475,11 @@ mod tests {
         let mut state = create_test_state();
         state.tab = crate::Tab::Insights;
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
-        state.insights_panel = 3;
+        state.insights_panel = crate::InsightsPanel::Monthly;
         let text = render_to_text(&mut state, 120, 35);
         assert!(
             text.contains("this mo:"),
-            "Insights detail popup panel 3 should label current month, got:\n{text}"
+            "the Monthly detail should label the current month, got:\n{text}"
         );
     }
 
@@ -14097,7 +8920,7 @@ mod tests {
         state.tab = crate::Tab::Daily;
         state.selected_day = 1;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
 
         let text = render_popup_text(&mut state, 140, 40);
         let expected = past_date.format("[%Y-%m-%d (%a)]").to_string();
@@ -14109,7 +8932,8 @@ mod tests {
         assert!(
             !text.contains("[Today]"),
             "past-day popup must not label its slice as [Today] — got:\n{text}"
-        );
+        ); // Two active days, whatever the calendar span between them.
+        assert!(text.contains("· 2 active days ·"), "{text}");
     }
 
     // A mixed-model session (one priced, one unpriced) must mark BOTH the
@@ -14134,7 +8958,7 @@ mod tests {
         state.tab = crate::Tab::Daily;
         state.selected_day = 0;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
 
         let text = render_popup_text(&mut state, 140, 40);
         assert!(
@@ -14160,7 +8984,7 @@ mod tests {
         state.tab = crate::Tab::Daily;
         state.selected_day = 0;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
 
         // Loaded → section renders the messages with role glyphs. Scope to
         // the popup rect so background panels can't satisfy the assertions.
@@ -14203,27 +9027,188 @@ mod tests {
     // Live discovery needs real disk state, so tests inject pre-built
     // `LiveSession` records into `live_active` / `live_paused` directly.
 
-    fn live_session_fixture(
-        id: &str,
-        cwd: &str,
-        status: Option<&str>,
-        updated_at_secs_ago: i64,
-    ) -> crate::infrastructure::live_sessions::LiveSession {
-        use chrono::Utc;
-        use std::path::PathBuf;
-        crate::infrastructure::live_sessions::LiveSession {
-            session_id: id.to_string(),
-            jsonl_path: Some(PathBuf::from(format!("/tmp/{id}.jsonl"))),
-            cwd: PathBuf::from(cwd),
-            name: None,
-            status: status.map(str::to_string),
-            pid: 0,
-            started_at: None,
-            updated_at: Some(Utc::now() - chrono::Duration::seconds(updated_at_secs_ago)),
-            jsonl_mtime: None,
-            is_live: status.is_some(),
-            was_recently_live: false,
+    // A Live row that cannot keep its model and cache mark on one line moves
+    // its figures to a line of their own; every row alike, and the click
+    // math reads the recorded height.
+    #[test]
+    fn narrow_live_rows_move_their_figures_down_a_line() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let mut session = make_session("~/proj", None, Some("main"));
+        session.file_path = std::path::PathBuf::from("/tmp/wrap-row.jsonl");
+        session.model = Some("claude-opus-4-6".to_string());
+        let mut state = create_test_state();
+        state.original_daily_groups = vec![make_daily_group(
+            chrono::Local::now().date_naive(),
+            vec![session],
+        )];
+        state.tab = crate::Tab::Live;
+        state.live_active = vec![live_session_fixture("wrap-row", "/p", Some("busy"), 5)];
+
+        render_to_text(&mut state, 140, 45);
+        assert_eq!(state.layout.live_list_area.map(|a| a.3), Some(3));
+
+        let text = render_to_text(&mut state, 40, 45);
+        assert_eq!(state.layout.live_list_area.map(|a| a.3), Some(4), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        let head = lines.iter().position(|l| l.contains(" 1 ▶")).expect("row");
+        let figures = lines[head + 1];
+        assert!(
+            figures.contains('Σ') && figures.contains('$') && figures.contains("[Opus"),
+            "{text}"
+        );
+        // Wherever a row stays on one line, its model is on it.
+        for width in 40..=140 {
+            let text = render_to_text(&mut state, width, 45);
+            if state.layout.live_list_area.map(|a| a.3) == Some(3) {
+                assert!(text.contains("[Opus"), "{width}:\n{text}");
+            }
         }
+    }
+
+    fn proc_sample(pid: u32, name: &str, rss: u64) -> crate::infrastructure::processes::ProcSample {
+        crate::infrastructure::processes::ProcSample {
+            pid,
+            parent: Some(1),
+            name: name.to_string(),
+            script: None,
+            rss_bytes: rss,
+            cpu_percent: Some(5.0),
+            start_time: 0,
+            claude_pid: None,
+            session_id: None,
+        }
+    }
+
+    fn proc_group(
+        samples: Vec<crate::infrastructure::processes::ProcSample>,
+    ) -> crate::infrastructure::processes::ProcessGroup {
+        crate::infrastructure::processes::ProcessGroup { processes: samples }
+    }
+
+    // A live row totals its process tree, giving way before the model does;
+    // an ended session's leftovers get their own strip, names and pids shown.
+    #[test]
+    fn live_rows_total_their_processes_and_leftovers_get_a_strip() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Live;
+        state.live_active = vec![live_session_fixture("usage-row", "/p", Some("busy"), 5)];
+        state.live_processes.live.insert(
+            "usage-row".to_string(),
+            proc_group(vec![
+                proc_sample(10, "claude", 300_000_000),
+                proc_sample(11, "srv", 20_000_000),
+            ]),
+        );
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains("mem 320 MB cpu 10%"), "{text}");
+        assert!(!text.contains("Left running"), "{text}");
+
+        state.live_processes.leftovers = vec![(
+            "pid 77".to_string(),
+            proc_group(vec![proc_sample(88, "devserver", 5_000_000)]),
+        )];
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains("Left running after exit (1)"), "{text}");
+        assert!(
+            text.contains("pid 77") && text.contains("devserver 88 mem 5.0 MB cpu 5%"),
+            "{text}"
+        );
+
+        for width in [40, 60, 120] {
+            let text = render_to_text(&mut state, width, 20);
+            assert!(!text.contains("320 MB 10%…"), "{width}:\n{text}");
+        }
+    }
+
+    // Resuming a session a process still holds opens a second copy, so the
+    // detail says which it is, and stays silent while no poll vouches for it.
+    #[test]
+    fn the_session_detail_says_whether_a_process_holds_the_session() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+        use std::time::{Duration, Instant};
+        let mut session = make_session("~/proj", None, Some("main"));
+        session.file_path = std::path::PathBuf::from("/tmp/held-session.jsonl");
+        let groups = vec![make_daily_group(
+            chrono::Local::now().date_naive(),
+            vec![session],
+        )];
+        let mut state = make_test_app_state(groups.clone());
+        state.original_daily_groups = groups;
+        state.tab = crate::Tab::Daily;
+        state.active_popup = crate::ActivePopup::detail(None);
+        let row = |state: &mut AppState| {
+            render_popup_text(state, 140, 45)
+                .lines()
+                .find(|l| l.contains("Process   "))
+                .map(str::to_string)
+        };
+
+        assert_eq!(row(&mut state), None, "no poll yet");
+        state.live_polled_at = Some(Instant::now());
+        let idle = row(&mut state).expect("a poll answered");
+        assert!(idle.contains("not running"), "{idle}");
+
+        let mut live = live_session_fixture("held-session", "/p", Some("busy"), 5);
+        live.pid = 4242;
+        state.live_active = vec![live];
+        let held = row(&mut state).expect("held");
+        assert!(
+            held.contains("running") && held.contains("pid 4242"),
+            "{held}"
+        );
+        assert!(!held.contains("not running"), "{held}");
+        state.live_processes.live.insert(
+            "held-session".to_string(),
+            proc_group(vec![
+                proc_sample(4242, "claude", 300_000_000),
+                proc_sample(4300, "srv", 20_000_000),
+            ]),
+        );
+        let popup = render_popup_text(&mut state, 140, 45);
+        assert!(
+            popup.contains("pid 4242") && popup.contains("mem 320 MB cpu 10% · 2 processes"),
+            "{popup}"
+        );
+        // The tree trails the popup, so the resume line keeps its place.
+        let at = |needle: &str| popup.lines().position(|l| l.contains(needle));
+        assert!(at("Resume") < at("Processes  (2)"), "{popup}");
+        assert!(
+            popup
+                .lines()
+                .any(|l| l.contains("srv") && l.contains("4300") && l.contains("mem 20 MB cpu 5%")),
+            "{popup}"
+        );
+
+        state.live_polled_at = Instant::now().checked_sub(Duration::from_secs(120));
+        assert_eq!(row(&mut state), None, "a stale poll vouches for nothing");
+    }
+
+    #[test]
+    fn a_pane_title_marks_a_session_a_process_holds() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let path = std::path::PathBuf::from("/tmp/held-pane.jsonl");
+        let mut session = make_session("~/proj", None, Some("main"));
+        session.file_path = path.clone();
+        let mut state = create_test_state();
+        state.original_daily_groups = vec![make_daily_group(
+            chrono::Local::now().date_naive(),
+            vec![session],
+        )];
+        state.show_conversation = true;
+        state.active_pane_index = Some(0);
+        state.panes = vec![crate::ConversationPane {
+            file_path: Some(path),
+            loading: true,
+            ..Default::default()
+        }];
+        state.live_polled_at = Some(std::time::Instant::now());
+        assert!(!render_to_text(&mut state, 140, 45).contains("◉ live"));
+
+        let mut live = live_session_fixture("held-pane", "/p", None, 60);
+        live.is_live = true;
+        state.live_active = vec![live];
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains("◉ live"), "{text}");
     }
 
     #[test]
@@ -14297,14 +9282,51 @@ mod tests {
         );
     }
 
+    // The paused panel's note keeps the margin the Active-now summary has,
+    // with or without a restorable count before it.
+    #[test]
+    fn the_paused_note_keeps_its_margin() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Live;
+        state.live_paused = vec![live_session_fixture("p", "/Users/me/p", None, 3600)];
+        let text = render_to_text(&mut state, 140, 50);
+        assert!(text.contains("│  last 24h + prior-run snapshot"), "{text}");
+    }
+
+    // A long last prompt ends where a long title does, not on the border.
+    #[test]
+    fn a_live_rows_prompt_line_ends_with_its_title_line() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Live;
+        let mut s = live_session_fixture("p", "/Users/me/p", None, 3600);
+        s.name = Some("t".repeat(300));
+        state.live_paused = vec![s];
+        state.original_daily_groups = state.daily_groups.clone();
+        let sess = state
+            .original_daily_groups
+            .iter_mut()
+            .flat_map(|g| g.sessions.iter_mut())
+            .next()
+            .expect("a fixture session");
+        sess.file_path = std::path::PathBuf::from("/tmp/p.jsonl");
+        sess.last_user_message = Some("m".repeat(300));
+        let text = render_to_text(&mut state, 140, 50);
+        let end = |needle: char| {
+            text.lines()
+                .find(|l| l.contains(&needle.to_string().repeat(20)))
+                .map(|l| l.trim_end_matches(['│', ' ']).chars().count())
+        };
+        assert_eq!(end('t'), end('m'), "{text}");
+    }
+
     #[test]
     fn the_session_detail_spells_out_the_prompt_cache_state() {
         let mut state = create_test_state();
         state.tab = crate::Tab::Daily;
         state.selected_day = state.daily_groups.len() - 1;
         state.selected_session = 0;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
-        let path = crate::handlers::pane::detail_session(&state)
+        state.active_popup = crate::ActivePopup::detail(None);
+        let path = crate::view_model::session::detail_session(&state)
             .map(|s| s.file_path)
             .unwrap();
         let id = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -14356,29 +9378,6 @@ mod tests {
         assert!(tight.contains('$'), "the cost stays: {tight}");
     }
 
-    /// The active list orders by the activity its glyph and age show, not by
-    /// the transcript's mtime, which a subagent touches without a turn.
-    #[test]
-    fn active_live_rows_order_by_their_shown_activity() {
-        let mut state = create_test_state();
-        let now = chrono::Utc::now();
-        let row = |id: &str, last_secs: i64, mtime_secs: i64| {
-            let mut s = live_session_fixture(id, "/tmp", None, 0);
-            s.jsonl_path = None;
-            s.updated_at = Some(now - chrono::Duration::seconds(last_secs));
-            s.jsonl_mtime = Some(now - chrono::Duration::seconds(mtime_secs));
-            s
-        };
-        state.live_active = vec![row("touched", 600, 1), row("worked", 60, 900)];
-        sort_active_by_recency(&mut state);
-        let ids: Vec<&str> = state
-            .live_active
-            .iter()
-            .map(|s| s.session_id.as_str())
-            .collect();
-        assert_eq!(ids, ["worked", "touched"]);
-    }
-
     #[test]
     fn a_live_row_shows_whether_its_prompt_cache_is_still_warm() {
         let mut state = create_test_state();
@@ -14407,7 +9406,10 @@ mod tests {
             .unwrap();
         let usd = p.cache_write_1h_cost_per_mtok - p.cache_read_cost_per_mtok;
         let cold = row(&mut state, 7200, Some(3600));
-        assert!(cold.contains(&format!("↻${usd:.1}")), "{cold}");
+        assert!(
+            cold.contains(&format!("↻{}", format_cost(usd, 0))),
+            "{cold}"
+        );
         assert!(row(&mut state, 10, None).contains(" ? "));
     }
 
@@ -14540,27 +9542,6 @@ mod tests {
     }
 
     #[test]
-    fn resolved_title_prefers_cache_over_slice() {
-        // Rename updates only the single-source cache, so it must win over the
-        // slice's own title; a cache miss falls back to the slice for sessions
-        // not yet aggregated into the map.
-        let mut s = crate::test_helpers::helpers::make_session_with_tokens("p", 1, 1, "m");
-        s.custom_title = Some("slice-old".to_string());
-        let mut titles = std::collections::HashMap::new();
-        assert_eq!(
-            resolved_title(&titles, &s),
-            Some("slice-old"),
-            "miss -> slice"
-        );
-        titles.insert(s.file_path.clone(), "cache-new".to_string());
-        assert_eq!(
-            resolved_title(&titles, &s),
-            Some("cache-new"),
-            "hit -> cache"
-        );
-    }
-
-    #[test]
     fn test_title_edit_popup_renders_prefilled() {
         // ASCII title: TestBackend pads a wide (CJK) glyph with a space in its
         // continuation cell, so an ASCII string round-trips cleanly here; the
@@ -14668,52 +9649,6 @@ mod tests {
         assert!(
             !row_line.contains("3.80K"),
             "Live must not show only the latest day's tokens (3.80K), got:\n{text}"
-        );
-    }
-
-    #[test]
-    fn paused_sorted_by_last_activity_with_restorable_pinned() {
-        use crate::aggregator::DailyGroup;
-        use chrono::{Duration, Utc};
-        // Three paused sessions with distinct last-activity (day_last_timestamp
-        // in groups). All jsonl_mtime are None so only last-activity (and the
-        // restorable pin) can order them. The OLDEST is restorable → it must
-        // pin to the top despite being least recent; the rest go newest-first.
-        let now = Utc::now();
-        let mk_session = |id: &str, last: chrono::DateTime<Utc>| {
-            let mut s = crate::test_helpers::helpers::make_session("~/proj", None, Some("main"));
-            s.file_path = std::path::PathBuf::from(format!("/tmp/{id}.jsonl"));
-            s.day_last_timestamp = last;
-            s
-        };
-        let groups = vec![DailyGroup {
-            date: now.date_naive(),
-            sessions: vec![
-                mk_session("p-old", now - Duration::days(3)),
-                mk_session("p-new", now - Duration::hours(1)),
-                mk_session("p-mid", now - Duration::days(1)),
-            ],
-        }];
-        let mut state = crate::test_helpers::helpers::make_test_app_state(groups.clone());
-        state.original_daily_groups = groups;
-
-        let mut old = live_session_fixture("p-old", "/Users/me/r", None, 0);
-        old.was_recently_live = true;
-        let mid = live_session_fixture("p-mid", "/Users/me/r", None, 0);
-        let new = live_session_fixture("p-new", "/Users/me/r", None, 0);
-        // Inject deliberately out of order to prove the sort reorders them.
-        state.live_paused = vec![mid, old, new];
-
-        sort_paused_by_recency(&mut state);
-        let order: Vec<&str> = state
-            .live_paused
-            .iter()
-            .map(|s| s.session_id.as_str())
-            .collect();
-        assert_eq!(
-            order,
-            vec!["p-old", "p-new", "p-mid"],
-            "restorable pinned first, then last-activity desc"
         );
     }
 
@@ -14872,7 +9807,7 @@ mod tests {
             "project total carries the subagent: {project}"
         );
 
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         let popup = render_popup_text(&mut state, 140, 45);
         let split = format!(
             "(session {} + subagents {})",
@@ -14880,7 +9815,12 @@ mod tests {
             format_cost(own, 2)
         );
         assert!(popup.contains(&split), "{split}: {popup}");
-        assert!(popup.contains("+ subagents work:1.00M"), "{popup}");
+        // The Tokens headline is the row's figure; the split mirrors Cost's.
+        assert!(
+            popup.contains("work:2.00M (session 1.00M + subagents 1.00M)"),
+            "{popup}"
+        );
+        assert!(popup.contains("session in:"), "{popup}");
         assert!(popup.contains(&format_cost(2.0 * own, 2)), "{popup}");
     }
 
@@ -14965,6 +9905,71 @@ mod tests {
             }
         }
         assert!(bold_hit, "query term must render bold somewhere");
+
+        // A narrow screen gives the meta its own row, so the title stays whole.
+        let text = render_to_text(&mut state, 40, 60);
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains("scheduler lock rework"))
+            .unwrap_or_else(|| panic!("whole title: {text}"));
+        assert!(lines[at + 1].contains("test-project#smp-sch"), "{text}");
+        assert!(lines[at + 2].contains("run-queue"), "{text}");
+    }
+
+    // The search box hangs from the top of the body, so a warning banner or
+    // a two-row tab bar above pushes it down instead of being covered.
+    #[test]
+    fn the_search_box_starts_below_the_banner_and_tabs() {
+        let mut state = create_test_state();
+        state.search_mode = true;
+        state.retention_warning = Some(crate::infrastructure::RetentionWarning {
+            days: 30,
+            is_default: true,
+        });
+        let text = render_to_text(&mut state, 140, 45);
+        let body = state.layout.popup_body;
+        let (results, _, _) = state.layout.search_results_area.expect("drawn");
+        assert!(body.y > 3, "the banner takes rows above the body");
+        assert_eq!(
+            results.y,
+            body.y + 1 + 3,
+            "a row down, input box, then results\n{text}"
+        );
+    }
+
+    // A click picks the result drawn under it, scrolled or not, at any width:
+    // the draw records where the rows went and the click reads that back.
+    #[test]
+    fn a_search_click_selects_the_result_drawn_under_it() {
+        for width in [40u16, 140] {
+            let mut state = create_test_state();
+            let day = state.daily_groups.len() - 1;
+            state.search_mode = true;
+            state.search_results = (0..12)
+                .map(|_| crate::search::SearchResult {
+                    day_idx: day,
+                    session_idx: 0,
+                    snippet: None,
+                    match_type: crate::search::SearchMatchType::GitBranch,
+                    session_path: Some("/tmp/test.jsonl".to_string()),
+                    message_date: None,
+                })
+                .collect();
+            state.search_selected = 11;
+            render_buffer(&mut state, width, 30);
+            let (area, start, rows) = state.layout.search_results_area.expect("drawn");
+            assert!(start > 0, "{width}: scrolled to the last result");
+            let y = area.y + u16::try_from(rows).unwrap();
+            crate::handlers::mouse::handle_mouse_click(&mut state, area.x + 2, y);
+            assert_eq!(state.search_selected, start + 1, "{width}");
+            let buffer = render_buffer(&mut state, width, 30);
+            assert_eq!(
+                buffer[(area.x + 2, y)].style().bg,
+                Some(theme::SELECTED_BG),
+                "{width}"
+            );
+        }
     }
 
     #[test]
@@ -15131,7 +10136,7 @@ mod tests {
                     cursor: 0,
                 },
                 3 => P::Summary { scroll: 0 },
-                4 => P::Detail { back: None },
+                4 => P::detail(None),
                 5 => P::DashboardDetail,
                 6 => P::InsightsDetail { scroll: 0 },
                 7 => P::FilterPopup {
@@ -15198,6 +10203,87 @@ mod tests {
             }
         }
 
+        /// Keys with no effect outside the process. AI summaries, clipboard,
+        /// pins, title writes and the search index sit behind keys left out.
+        fn arb_key() -> impl Strategy<Value = crossterm::event::KeyEvent> {
+            use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
+            proptest::sample::select(vec![
+                K::Char('j'),
+                K::Char('k'),
+                K::Char('h'),
+                K::Char('l'),
+                K::Char('g'),
+                K::Char('G'),
+                K::Char('1'),
+                K::Char('2'),
+                K::Char('3'),
+                K::Char('4'),
+                K::Char('?'),
+                K::Char('f'),
+                K::Char('p'),
+                K::Char('i'),
+                K::Char('x'),
+                K::Char('q'),
+                K::Tab,
+                K::BackTab,
+                K::Up,
+                K::Down,
+                K::Left,
+                K::Right,
+                K::PageUp,
+                K::PageDown,
+                K::Home,
+                K::End,
+                K::Enter,
+                K::Esc,
+            ])
+            .prop_map(|code| KeyEvent::new(code, KeyModifiers::NONE))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            // A single key is tested where it is handled; a sequence reaches
+            // states no fixture sets up. After every key the screen draws at
+            // both sizes and the cursor names a row that exists, and Esc
+            // always finds a way back out of every overlay.
+            #[test]
+            fn any_key_sequence_keeps_the_view_drawable_and_escapable(
+                groups in arb_groups(),
+                keys in proptest::collection::vec(arb_key(), 0..40),
+            ) {
+                let mut state = make_test_app_state(groups);
+                for key in keys {
+                    if crate::handlers::dispatch::dispatch_key(&mut state, key) {
+                        return Ok(());
+                    }
+                    let _ = render_to_text(&mut state, 140, 45);
+                    let _ = render_to_text(&mut state, 60, 20);
+                    let days = state.daily_groups.len();
+                    prop_assert!(days == 0 || state.selected_day < days, "day {} of {}", state.selected_day, days);
+                    // The conversation view's Pinned / All / Live lists index
+                    // their own rows; only the Day list shares the Daily rows.
+                    let day_rows = !state.show_conversation
+                        || state.conv_list_mode == crate::state::ConvListMode::Day;
+                    if let Some(group) = state.daily_groups.get(state.selected_day).filter(|_| day_rows) {
+                        let rows = group.user_sessions().count();
+                        prop_assert!(rows == 0 || state.selected_session < rows, "row {} of {}", state.selected_session, rows);
+                    }
+                }
+                let esc = crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Esc,
+                    crossterm::event::KeyModifiers::NONE,
+                );
+                for _ in 0..10 {
+                    if !crate::has_blocking_popup(&state) {
+                        break;
+                    }
+                    prop_assert!(!crate::handlers::dispatch::dispatch_key(&mut state, esc));
+                }
+                prop_assert!(!crate::has_blocking_popup(&state), "{:?}", state.active_popup);
+            }
+        }
+
         fn make_message(i: usize) -> crate::ConversationMessage {
             crate::ConversationMessage {
                 role: if i.is_multiple_of(2) {
@@ -15216,5 +10302,58 @@ mod tests {
                 billed: Vec::new(),
             }
         }
+    }
+
+    // The banner names its dismiss key; a mouse user must reach it as well.
+    #[test]
+    fn the_retention_banner_dismiss_hint_is_clickable() {
+        let mut state = create_test_state();
+        state.retention_warning = Some(crate::infrastructure::RetentionWarning {
+            days: 30,
+            is_default: true,
+        });
+        state.retention_warning_dismissed = false;
+        let text = render_to_text(&mut state, 140, 45);
+        let (row, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("x to dismiss"))
+            .expect("banner drawn");
+        let col = line[..line.find("x to dismiss").unwrap()].chars().count() as u16;
+        let key = hint_at(&state.layout, col, row as u16);
+        assert_eq!(
+            key.map(|k| k.code),
+            Some(crossterm::event::KeyCode::Char('x'))
+        );
+    }
+
+    // A border title past its block is cut by the renderer with no mark;
+    // fitted, it ends in `…` and keeps every span's style up to the cut.
+    #[test]
+    fn a_title_too_long_for_its_block_ends_in_an_ellipsis() {
+        let line = Line::from(vec![
+            Span::styled(" Models 1/18", Style::default().fg(theme::PRIMARY)),
+            Span::raw(" · recent "),
+        ]);
+        let fitted = fit_title(line.clone(), 16);
+        let text: String = fitted.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, " Models 1/18 …");
+        assert_eq!(fitted.spans[0].style, Style::default().fg(theme::PRIMARY));
+        assert_eq!(
+            fit_title(line.clone(), 40),
+            line,
+            "a title that fits is left alone"
+        );
+        assert_eq!(spans_width(&fit_title(line, 5).spans), 3);
+    }
+
+    // The trend divides each day by that day's sessions, the headline by
+    // distinct sessions: the trend's name says which, so the two read apart.
+    #[test]
+    fn the_per_session_trend_names_its_session_days() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains("Tokens per session-day"), "{text}");
     }
 }

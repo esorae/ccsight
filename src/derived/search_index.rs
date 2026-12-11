@@ -25,7 +25,7 @@ use crate::domain::{EntryType, Role};
 use crate::parser::JsonlParser;
 use crate::search::{SearchMatchType, SearchResult, extract_snippet};
 
-const INDEX_VERSION: u32 = 8;
+const INDEX_VERSION: u32 = 9;
 
 fn is_index_dir(name: &str) -> bool {
     name == "index" || name.starts_with("index-v")
@@ -50,6 +50,8 @@ struct Manifest {
 
 struct Fields {
     session_path: Field,
+    /// The session a hit belongs to: a subagent's parent, else `session_path`.
+    owner_path: Field,
     day_idx: Field,
     session_idx: Field,
     role: Field,
@@ -59,6 +61,7 @@ struct Fields {
 
 struct ParsedDoc {
     session_path: String,
+    owner_path: String,
     day_idx: u64,
     session_idx: u64,
     role: String,
@@ -131,12 +134,11 @@ fn register_tokenizer(index: &Index) {
 }
 
 fn build_file_map(daily_groups: &[DailyGroup]) -> HashMap<String, u64> {
-    daily_groups
-        .iter()
-        .flat_map(crate::aggregator::DailyGroup::user_sessions)
-        .map(|s| {
-            let key = s.file_path.to_string_lossy().to_string();
-            let mtime = fs::metadata(&s.file_path)
+    index_tasks(daily_groups)
+        .into_iter()
+        .map(|t| {
+            let key = t.path.to_string_lossy().to_string();
+            let mtime = fs::metadata(&t.path)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
@@ -154,11 +156,13 @@ fn changed_file_count(old: &HashMap<String, u64>, current: &HashMap<String, u64>
         .count()
 }
 
-fn parse_session(session_path: &Path, day_idx: usize, session_idx: usize) -> Vec<ParsedDoc> {
-    let Ok(entries) = JsonlParser::parse_file(session_path) else {
+fn parse_session(task: &IndexTask) -> Vec<ParsedDoc> {
+    let Ok(entries) = JsonlParser::parse_file(&task.path) else {
         return Vec::new();
     };
-    let path_str = session_path.to_string_lossy().to_string();
+    let path_str = task.path.to_string_lossy().to_string();
+    let owner_str = task.owner.to_string_lossy().to_string();
+    let subagent = task.owner != task.path;
 
     entries
         .iter()
@@ -169,15 +173,18 @@ fn parse_session(session_path: &Path, day_idx: usize, session_idx: usize) -> Vec
             if text.is_empty() {
                 return None;
             }
-            let role = match message.role {
-                Role::User => "User",
-                Role::Assistant => "AI",
+            let role = match (message.role.clone(), subagent) {
+                (Role::User, false) => "User",
+                (Role::Assistant, false) => "AI",
+                (Role::User, true) => "To subagent",
+                (Role::Assistant, true) => "Subagent",
                 _ => return None,
             };
             Some(ParsedDoc {
                 session_path: path_str.clone(),
-                day_idx: day_idx as u64,
-                session_idx: session_idx as u64,
+                owner_path: owner_str.clone(),
+                day_idx: task.day_idx as u64,
+                session_idx: task.session_idx as u64,
                 role: role.to_string(),
                 text,
                 msg_ts: e.timestamp.map(|t| t.timestamp()),
@@ -201,6 +208,7 @@ fn write_docs(writer: &IndexWriter, fields: &Fields, docs: &[ParsedDoc]) -> anyh
     for d in docs {
         let mut document = doc!(
             fields.session_path => d.session_path.clone(),
+            fields.owner_path => d.owner_path.clone(),
             fields.day_idx => d.day_idx,
             fields.session_idx => d.session_idx,
             fields.role => d.role.clone(),
@@ -214,24 +222,46 @@ fn write_docs(writer: &IndexWriter, fields: &Fields, docs: &[ParsedDoc]) -> anyh
     Ok(())
 }
 
-/// One task per session file, at its newest day. A file appears in every day
-/// group it was active on, and each task parses the whole file, so a task per
-/// appearance indexes a long-running session once per active day — its copies
-/// then crowd every other session out of a result page.
-fn collect_tasks(daily_groups: &[DailyGroup]) -> Vec<(usize, usize, PathBuf)> {
+/// One transcript to index, placed at its owning session's newest day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexTask {
+    day_idx: usize,
+    session_idx: usize,
+    path: PathBuf,
+    /// The user session a hit is reported as: a subagent's parent, else `path`.
+    owner: PathBuf,
+}
+
+/// One task per transcript, at its owner's newest day. A file appears in every
+/// day group it was active on, and each task parses the whole file, so a task
+/// per appearance indexes a long-running session once per active day — its
+/// copies then crowd every other session out of a result page. A subagent is
+/// indexed under its parent; one without a parent session is not indexed.
+fn index_tasks(daily_groups: &[DailyGroup]) -> Vec<IndexTask> {
+    let mut owners: HashMap<&Path, (usize, usize)> = HashMap::new();
+    for (day_idx, group) in daily_groups.iter().enumerate() {
+        for (session_idx, s) in group.user_sessions().enumerate() {
+            owners.entry(&s.file_path).or_insert((day_idx, session_idx));
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     daily_groups
         .iter()
-        .enumerate()
-        .flat_map(|(day_idx, group)| {
-            group
-                .sessions
-                .iter()
-                .filter(|s| !s.is_subagent)
-                .enumerate()
-                .map(move |(session_idx, s)| (day_idx, session_idx, s.file_path.clone()))
+        .flat_map(|g| g.sessions.iter())
+        .filter_map(|s| {
+            let owner = if s.is_subagent {
+                s.parent_path.as_deref()?
+            } else {
+                &s.file_path
+            };
+            let &(day_idx, session_idx) = owners.get(owner)?;
+            seen.insert(&s.file_path).then(|| IndexTask {
+                day_idx,
+                session_idx,
+                path: s.file_path.clone(),
+                owner: owner.to_path_buf(),
+            })
         })
-        .filter(|(_, _, path)| seen.insert(path.clone()))
         .collect()
 }
 
@@ -253,13 +283,10 @@ const INDEX_PARSE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 fn index_in_chunks(
     writer: &IndexWriter,
     fields: &Fields,
-    tasks: &[(usize, usize, PathBuf)],
+    tasks: &[IndexTask],
 ) -> anyhow::Result<()> {
     for chunk in byte_budget_chunks(tasks, INDEX_PARSE_BUDGET_BYTES) {
-        let parsed: Vec<ParsedDoc> = chunk
-            .par_iter()
-            .flat_map(|(day_idx, session_idx, path)| parse_session(path, *day_idx, *session_idx))
-            .collect();
+        let parsed: Vec<ParsedDoc> = chunk.par_iter().flat_map(parse_session).collect();
         write_docs(writer, fields, &parsed)?;
     }
     Ok(())
@@ -268,15 +295,12 @@ fn index_in_chunks(
 /// Split `tasks` into runs whose transcripts sum to at most `budget` bytes.
 /// An unreadable file counts as zero rather than ending the run: the budget is
 /// a memory guard, and a stat failure is not a reason to change batching.
-fn byte_budget_chunks(
-    tasks: &[(usize, usize, PathBuf)],
-    budget: u64,
-) -> Vec<&[(usize, usize, PathBuf)]> {
+fn byte_budget_chunks(tasks: &[IndexTask], budget: u64) -> Vec<&[IndexTask]> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut acc = 0u64;
-    for (i, (_, _, path)) in tasks.iter().enumerate() {
-        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+    for (i, task) in tasks.iter().enumerate() {
+        let size = std::fs::metadata(&task.path).map_or(0, |m| m.len());
         if i > start && acc.saturating_add(size) > budget {
             out.push(&tasks[start..i]);
             start = i;
@@ -399,7 +423,7 @@ impl SearchIndex {
         let mut writer: IndexWriter = index.writer(500_000_000)?;
         install_merge_policy(&writer);
 
-        let tasks = collect_tasks(daily_groups);
+        let tasks = index_tasks(daily_groups);
         let (head, tail) = tasks.split_at(tasks.len().min(first_chunk));
         index_in_chunks(&writer, &fields, head)?;
         writer.commit()?;
@@ -488,30 +512,11 @@ impl SearchIndex {
             writer.delete_term(Term::from_field_text(fields.session_path, path));
         }
 
-        let session_map: HashMap<String, (usize, usize)> = daily_groups
-            .iter()
-            .enumerate()
-            .flat_map(|(day_idx, group)| {
-                group
-                    .sessions
-                    .iter()
-                    .filter(|s| !s.is_subagent)
-                    .enumerate()
-                    .map(move |(session_idx, s)| {
-                        (
-                            s.file_path.to_string_lossy().to_string(),
-                            (day_idx, session_idx),
-                        )
-                    })
-            })
-            .collect();
-
-        let add_tasks: Vec<(usize, usize, PathBuf)> = to_add_paths
-            .iter()
-            .filter_map(|path| {
-                let (day_idx, session_idx) = session_map.get(path)?;
-                Some((*day_idx, *session_idx, PathBuf::from(path)))
-            })
+        let to_add: std::collections::HashSet<&str> =
+            to_add_paths.iter().map(String::as_str).collect();
+        let add_tasks: Vec<IndexTask> = index_tasks(daily_groups)
+            .into_iter()
+            .filter(|t| to_add.contains(t.path.to_string_lossy().as_ref()))
             .collect();
 
         index_in_chunks(&writer, &fields, &add_tasks)?;
@@ -552,8 +557,12 @@ impl SearchIndex {
         from: Option<NaiveDate>,
         to: Option<NaiveDate>,
     ) -> Vec<SearchResult> {
+        let mut literal = None;
         let text_query = match self.query_parser.parse_query(query_str) {
-            Ok(q) => q,
+            Ok(q) => {
+                literal = crate::search::LiteralQuery::parse(query_str);
+                q
+            }
             Err(_) => {
                 let escaped = regex::escape(query_str);
                 match self.query_parser.parse_query(&format!("/.*{escaped}.*/")) {
@@ -576,7 +585,14 @@ impl SearchIndex {
 
         let searcher = self.reader.searcher();
         let now = chrono::Utc::now().timestamp();
-        let collector = TopDocs::with_limit(limit).tweak_score(move |segment: &SegmentReader| {
+        // Hits the literal check drops would otherwise shrink the answer below
+        // `limit` matching messages, so fetch extra and stop at `limit` kept.
+        let fetch = if literal.is_some() {
+            limit.saturating_mul(4)
+        } else {
+            limit
+        };
+        let collector = TopDocs::with_limit(fetch).tweak_score(move |segment: &SegmentReader| {
             let written = segment
                 .fast_fields()
                 .i64(MSG_TS_FIELD)
@@ -600,26 +616,38 @@ impl SearchIndex {
         // two sessions can share one.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut results = Vec::new();
+        let mut kept = 0;
 
         for (_score, doc_address) in top_docs {
+            if kept >= limit {
+                break;
+            }
             let Ok(doc) = searcher.doc::<TantivyDocument>(doc_address) else {
                 continue;
             };
+            let text = get_str(&doc, self.fields.text);
+            if literal.as_ref().is_some_and(|l| !l.matches(&text)) {
+                continue;
+            }
+            kept += 1;
 
             let day_idx = get_u64(&doc, self.fields.day_idx) as usize;
             let session_idx = get_u64(&doc, self.fields.session_idx) as usize;
-            let session_path = get_str(&doc, self.fields.session_path);
+            let session_path = get_str(&doc, self.fields.owner_path);
 
             if !seen.insert(session_path.clone()) {
                 continue;
             }
 
             let role = get_str(&doc, self.fields.role);
-            let text = get_str(&doc, self.fields.text);
             let message_date = get_i64(&doc, self.fields.msg_ts)
                 .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
                 .map(|t| t.with_timezone(&Local).date_naive());
-            let snippet = extract_snippet(&text, query_str, snippet_len);
+            let focus = literal
+                .as_ref()
+                .and_then(|l| l.first_positive())
+                .unwrap_or(query_str);
+            let snippet = extract_snippet(&text, focus, snippet_len);
 
             results.push(SearchResult {
                 day_idx,
@@ -640,7 +668,7 @@ impl SearchIndex {
 
     /// Every version's index, for `--clear-cache`.
     pub fn clear_index() -> anyhow::Result<()> {
-        let base = super::index_dir()?;
+        let base = crate::infrastructure::index_dir()?;
         let Some(dir) = base.parent() else {
             return Ok(());
         };
@@ -660,6 +688,7 @@ impl SearchIndex {
     fn create_schema() -> (Schema, Fields) {
         let mut schema_builder = Schema::builder();
         let session_path = schema_builder.add_text_field("session_path", STRING | STORED);
+        let owner_path = schema_builder.add_text_field("owner_path", STRING | STORED);
         let day_idx = schema_builder.add_u64_field("day_idx", STORED);
         let session_idx = schema_builder.add_u64_field("session_idx", STORED);
         let role = schema_builder.add_text_field("role", STRING | STORED);
@@ -676,6 +705,7 @@ impl SearchIndex {
         let schema = schema_builder.build();
         let fields = Fields {
             session_path,
+            owner_path,
             day_idx,
             session_idx,
             role,
@@ -688,13 +718,14 @@ impl SearchIndex {
     /// One directory per index version, for the reason `Cache` keeps one
     /// file per version: an older build still running rebuilds only its own.
     fn index_path() -> anyhow::Result<PathBuf> {
-        let path = super::index_dir()?.with_file_name(format!("index-v{INDEX_VERSION}"));
+        let path =
+            crate::infrastructure::index_dir()?.with_file_name(format!("index-v{INDEX_VERSION}"));
         if let Some(dir) = path.parent() {
-            super::cache::prune_stale_versions(
+            crate::infrastructure::prune_stale_versions(
                 dir,
                 &path,
                 is_index_dir,
-                super::cache::STALE_VERSION_AFTER,
+                crate::infrastructure::STALE_VERSION_AFTER,
             );
         }
         Ok(path)
@@ -749,13 +780,17 @@ mod tests {
             make_daily_group(newer, vec![at("/s/multi")]),
             make_daily_group(older, vec![at("/s/old"), at("/s/multi")]),
         ];
-        let tasks = collect_tasks(&groups);
+        let tasks = index_tasks(&groups);
         let multi: Vec<_> = tasks
             .iter()
-            .filter(|(_, _, p)| p == Path::new("/s/multi"))
+            .filter(|t| t.path == Path::new("/s/multi"))
             .collect();
         assert_eq!(multi.len(), 1, "indexed once per active day");
-        assert_eq!((multi[0].0, multi[0].1), (0, 0), "not at its newest day");
+        assert_eq!(
+            (multi[0].day_idx, multi[0].session_idx),
+            (0, 0),
+            "not at its newest day"
+        );
         assert_eq!(tasks.len(), 2);
     }
 
@@ -782,6 +817,40 @@ mod tests {
         drop(writer);
         assert!(SearchIndex::build_in(&index_dir, &[], &|_| {}, FIRST_COMMIT_SESSIONS).is_ok());
         let _ = fs::remove_dir_all(&index_dir);
+    }
+
+    // A hit names who wrote the message, and a subagent's side reads as such.
+    #[test]
+    fn each_message_is_labelled_by_its_writer_and_session_kind() {
+        let dir = std::env::temp_dir().join(format!("ccsight-roles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let line = |kind: &str, uuid: &str| {
+            format!(
+                r#"{{"type":"{kind}","uuid":"{uuid}","timestamp":"2026-01-10T10:00:00Z","message":{{"role":"{kind}","content":"hi"}}}}"# // lint-ok: date-literal
+            )
+        };
+        fs::write(
+            &path,
+            [line("user", "u1"), line("assistant", "a1")].join("\n"),
+        )
+        .unwrap();
+        let roles = |owner: &Path| -> Vec<String> {
+            let task = IndexTask {
+                day_idx: 0,
+                session_idx: 0,
+                path: path.clone(),
+                owner: owner.to_path_buf(),
+            };
+            parse_session(&task).into_iter().map(|d| d.role).collect()
+        };
+        assert_eq!(roles(&path), ["User", "AI"]);
+        assert_eq!(
+            roles(&dir.join("parent.jsonl")),
+            ["To subagent", "Subagent"]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -836,10 +905,18 @@ mod tests {
         // The first entry is over budget on its own: without the "at least one
         // task per batch" guard that produces an empty leading batch.
         let sizes = [500usize, 100, 100, 100, 500, 100];
-        let tasks: Vec<(usize, usize, PathBuf)> = sizes
+        let tasks: Vec<IndexTask> = sizes
             .iter()
             .enumerate()
-            .map(|(i, b)| (0usize, i, make(&format!("f{i}"), *b)))
+            .map(|(i, b)| {
+                let path = make(&format!("f{i}"), *b);
+                IndexTask {
+                    day_idx: 0,
+                    session_idx: i,
+                    owner: path.clone(),
+                    path,
+                }
+            })
             .collect();
 
         let chunks = byte_budget_chunks(&tasks, 250);
@@ -852,7 +929,7 @@ mod tests {
         for c in &chunks {
             let bytes: u64 = c
                 .iter()
-                .map(|(_, _, p)| std::fs::metadata(p).map_or(0, |m| m.len()))
+                .map(|t| std::fs::metadata(&t.path).map_or(0, |m| m.len()))
                 .sum();
             assert!(
                 bytes <= 250 || c.len() == 1,
@@ -975,6 +1052,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // The n-gram index answers "every fragment occurs somewhere", so a hit
+    // stands only when its message really holds the words and phrases asked.
+    #[test]
+    fn a_hit_needs_the_query_words_not_just_their_fragments() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let dir = std::env::temp_dir().join(format!("ccsight-literal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let session = |name: &str, text: &str| {
+            let p = dir.join(format!("{name}.jsonl"));
+            std::fs::write(
+                &p,
+                format!(
+                    r#"{{"type":"user","uuid":"{name}","timestamp":"{at}","message":{{"role":"user","content":"{text}"}}}}"#
+                ),
+            )
+            .unwrap();
+            let mut s = make_session("p", None, None);
+            s.file_path = p;
+            s
+        };
+        let groups = vec![make_daily_group(
+            Local::now().date_naive(),
+            vec![
+                session("word", "the Needle is here"),
+                session("fragments", "nee eed edl dle"),
+                session("phrase", "a red apple"),
+                session("reversed", "apple is red"),
+                session("both", "needle and hay"),
+            ],
+        )];
+        let index =
+            SearchIndex::build_in(&dir.join("index"), &groups, &|_| {}, FIRST_COMMIT_SESSIONS)
+                .unwrap();
+        let names = |q: &str| {
+            let mut v: Vec<String> = index
+                .search(q, 50, 50)
+                .into_iter()
+                .filter_map(|r| r.session_path)
+                .map(|p| {
+                    p.rsplit('/')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches(".jsonl")
+                        .to_string()
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("needle"), ["both", "word"]);
+        assert_eq!(names("\"red apple\""), ["phrase"]);
+        assert_eq!(names("+needle +hay"), ["both"]);
+        assert_eq!(
+            names("needle apple"),
+            ["both", "phrase", "reversed", "word"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A subagent's words are part of its parent session: a hit there names the
+    // parent. A subagent with no parent session has nowhere to be reported.
+    #[test]
+    fn a_subagent_hit_is_reported_as_its_parent_session() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let dir = std::env::temp_dir().join(format!("ccsight-subhit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = chrono::Utc::now().to_rfc3339();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(format!("{name}.jsonl"));
+            std::fs::write(
+                &p,
+                format!(
+                    r#"{{"type":"assistant","uuid":"{name}","timestamp":"{at}","message":{{"role":"assistant","content":[{{"type":"text","text":"{text}"}}]}}}}"#
+                ),
+            )
+            .unwrap();
+            p
+        };
+        let mut parent = make_session("p", None, None);
+        parent.file_path = file("parent", "plain words");
+        let mut sub = make_session("p", None, None);
+        sub.file_path = file("agent-a1", "needle inside");
+        sub.is_subagent = true;
+        sub.parent_path = Some(parent.file_path.clone());
+        let mut orphan = make_session("p", None, None);
+        orphan.file_path = file("orphan", "needle too");
+        orphan.is_subagent = true;
+        let groups = vec![make_daily_group(
+            Local::now().date_naive(),
+            vec![parent.clone(), sub, orphan],
+        )];
+
+        let index =
+            SearchIndex::build_in(&dir.join("index"), &groups, &|_| {}, FIRST_COMMIT_SESSIONS)
+                .unwrap();
+        let hits = index.search("needle", 10, 50);
+        assert_eq!(hits.len(), 1, "the orphan is not indexed");
+        assert_eq!(
+            hits[0].session_path.as_deref(),
+            Some(parent.file_path.to_string_lossy().as_ref())
+        );
+        assert_eq!((hits[0].day_idx, hits[0].session_idx), (0, 0));
+        assert!(
+            hits[0]
+                .snippet
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("[Subagent]")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_sessions_sharing_a_stale_position_both_come_back() {
         use crate::test_helpers::helpers::{make_daily_group, make_session};
@@ -1082,6 +1274,7 @@ mod tests {
         );
         assert_eq!(hits(Some(day(3)), None, 10), vec![(path(&a), Some(day(3)))]);
         assert_eq!(hits(None, None, 10).len(), 2);
+        assert_eq!(hits(None, None, 1).len(), 1, "the limit admitted more");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

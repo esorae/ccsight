@@ -9,7 +9,7 @@
 # Tab order: 1=Dashboard, 2=Live, 3=Daily, 4=Insights.
 #
 # Watch the captures for: rightmost column truncation, popup borders without
-# `border_style`, `▼/▶` arrow inversion, "Searching..." stuck after Enter,
+# `border_style`, `▸/▾` fold-caret inversion, "Searching..." stuck after Enter,
 # Live row glyphs (🟢/◉/○/⏸/⟳) reflecting actual session state.
 
 set -e

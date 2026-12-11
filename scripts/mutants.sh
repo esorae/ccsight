@@ -6,6 +6,8 @@
 #   scripts/mutants.sh                      lines changed since origin/main
 #   scripts/mutants.sh diff <base> [<rev>]  since <base>, in the work tree or <rev>
 #   scripts/mutants.sh file <path>...       every mutant in those files
+# A run skips mutants the last run caught; --fresh (first) runs them all, as
+# a gate must: a test weakened since then would no longer catch them.
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
@@ -14,6 +16,12 @@ cd "$REPO_ROOT"
 if ! command -v cargo-mutants >/dev/null 2>&1; then
     echo "cargo-mutants is not installed: cargo install --locked cargo-mutants" >&2
     exit 1
+fi
+
+iterate=(--iterate)
+if [ "${1:-}" = "--fresh" ]; then
+    iterate=()
+    shift
 fi
 
 mode="${1:-diff}"
@@ -31,7 +39,7 @@ case "$mode" in
         for f in "$@"; do target+=(--file "$f"); done
         ;;
     *)
-        echo "usage: scripts/mutants.sh [diff [base [rev]] | file <path>...]" >&2
+        echo "usage: scripts/mutants.sh [--fresh] [diff [base [rev]] | file <path>...]" >&2
         exit 1
         ;;
 esac
@@ -51,12 +59,12 @@ HOME="$scratch_home" \
     CARGO_HOME="$cargo_home" \
     RUSTUP_HOME="$rustup_home" \
     CCSIGHT_NO_HOOK_INSTALL=1 \
-    cargo mutants -j 2 "${target[@]}" --output target/mutants || status=$?
+    cargo mutants -j 2 ${iterate[@]+"${iterate[@]}"} "${target[@]}" --output target/mutants || status=$?
 
 missed=target/mutants/mutants.out/missed.txt
 if [ -s "$missed" ]; then
     echo
-    echo "Survived (add a check, or list an equivalent mutant in .cargo/mutants.toml):"
+    echo "Survived (add a check, delete code no input reaches, or list an equivalent mutant in .cargo/mutants.toml):"
     cat "$missed"
 fi
 exit "$status"

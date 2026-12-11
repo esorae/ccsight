@@ -10,6 +10,7 @@
 //!   ~/.ccsight/index/       — tantivy full-text index segments
 //!   ~/.ccsight/pins.json    — pinned-session list
 //!   ~/.ccsight/generated/   — cwd of ccsight's own `claude -p` calls
+//!   ~/.ccsight/messages/    — text-only mirror of each transcript
 //!
 //! `migrate_legacy_state_dirs()` runs once at startup and renames leftover
 //! index and pins files from `~/.cache/ccsight/` and `~/.config/ccsight/`
@@ -56,6 +57,11 @@ pub fn generated_dir() -> Result<PathBuf> {
     Ok(state_root()?.join("generated"))
 }
 
+/// One text-only JSONL per transcript, laid out as `~/.claude/projects/` is.
+pub fn messages_dir() -> Result<PathBuf> {
+    Ok(state_root()?.join("messages"))
+}
+
 pub fn search_history_path() -> Result<PathBuf> {
     Ok(state_root()?.join("search_history.json"))
 }
@@ -86,7 +92,7 @@ pub fn ensure_private_state_root() {
 /// instances freely) strands a tmp no later writer truncates — a cache tmp is
 /// tens of MB and would otherwise accumulate forever. The mtime guard keeps a
 /// concurrently-writing process's in-flight tmp safe.
-fn sweep_stale_tmps(dir: &std::path::Path) {
+pub fn sweep_stale_tmps(dir: &std::path::Path) {
     const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -186,4 +192,14 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // The MCP instructions point shell tools at `~/.ccsight/messages/`.
+    #[test]
+    fn the_message_mirror_sits_where_the_mcp_instructions_say() {
+        let root = super::state_root().unwrap();
+        assert_eq!(super::messages_dir().unwrap(), root.join("messages"));
+    }
 }

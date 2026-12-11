@@ -100,6 +100,29 @@ pub mod helpers {
         DailyGroup { date, sessions }
     }
 
+    pub fn live_session_fixture(
+        id: &str,
+        cwd: &str,
+        status: Option<&str>,
+        updated_at_secs_ago: i64,
+    ) -> crate::infrastructure::live_sessions::LiveSession {
+        use chrono::Utc;
+        use std::path::PathBuf;
+        crate::infrastructure::live_sessions::LiveSession {
+            session_id: id.to_string(),
+            jsonl_path: Some(PathBuf::from(format!("/tmp/{id}.jsonl"))),
+            cwd: PathBuf::from(cwd),
+            name: None,
+            status: status.map(str::to_string),
+            pid: 0,
+            started_at: None,
+            updated_at: Some(Utc::now() - chrono::Duration::seconds(updated_at_secs_ago)),
+            jsonl_mtime: None,
+            is_live: status.is_some(),
+            was_recently_live: false,
+        }
+    }
+
     pub fn make_test_app_state(groups: Vec<DailyGroup>) -> crate::AppState {
         let daily_costs: Vec<(NaiveDate, f64)> = groups.iter().map(|g| (g.date, 1.0)).collect();
         // The figures fold from the groups, as a load folds them: a view never
@@ -121,8 +144,6 @@ pub mod helpers {
             selected_day: 0,
             selected_session: 0,
             active_popup: crate::ActivePopup::None,
-            session_detail_override: None,
-            session_detail_live_extra: None,
             live_active: Vec::new(),
             live_paused: Vec::new(),
             live_selected: 0,
@@ -131,7 +152,10 @@ pub mod helpers {
             live_paused_scroll: 0,
             live_has_snapshot_history: false,
             live_sessions_task: None,
+            live_processes: Default::default(),
+            process_scanner: None,
             live_last_update: None,
+            live_polled_at: None,
             live_cache: crate::state::LiveCaches::new(),
             prior_run_alive: std::collections::HashMap::new(),
             live_view_snapshot_offset: 0,
@@ -149,10 +173,7 @@ pub mod helpers {
             show_conversation: false,
             summary_content: String::new(),
             summary_type: None,
-            daily_breakdown_open: false,
             daily_panel: crate::state::DailyPanel::Sessions,
-            daily_breakdown_scroll: 0,
-            daily_breakdown_max_scroll: 0,
             generating_summary: false,
             summary_task: None,
             loading: false,
@@ -160,6 +181,8 @@ pub mod helpers {
             cache_stats: None,
             dashboard_panel: crate::DashPanel::Costs,
             dashboard_scroll: crate::state::PerPanel::default(),
+            activity_weeks_back: 0,
+            activity_heatmap_moved: false,
             dashboard_viewport: crate::state::PerPanel::default(),
             activity_view_weekly: false,
             show_empty_days: false,
@@ -172,6 +195,7 @@ pub mod helpers {
             search_select_all: false,
             search_results: Vec::new(),
             search_selected: 0,
+            search_scroll: 0,
             search_task: None,
             searching: false,
             search_preview_mode: false,
@@ -200,12 +224,13 @@ pub mod helpers {
             animation_frame: 0,
             retention_warning: None,
             retention_warning_dismissed: false,
-            session_detail_scroll: 0,
             session_detail_recent: None,
             session_detail_recent_task: None,
             session_detail_recent_for: None,
             session_detail_cache: None,
-            insights_panel: 0,
+            insights_panel: crate::InsightsPanel::Metrics,
+            insights_months_back: 0,
+            stack_start: crate::StackStart::default(),
             toast_message: None,
             toast_time: None,
             toast_warning: false,
@@ -236,5 +261,63 @@ pub mod helpers {
         // sees the project rows the real one would.
         state.rebuild_project_list();
         state
+    }
+
+    /// One assistant response: (file, day, hour, model, input, output,
+    /// cache write, cache read). Files 0-1 sit in one project, 2-3 in another.
+    pub type UsageRow = (usize, u32, u32, usize, u64, u64, u64, u64);
+
+    pub fn usage_rows() -> impl proptest::strategy::Strategy<Value = Vec<UsageRow>> {
+        proptest::collection::vec(
+            (
+                0usize..4,
+                0u32..6,
+                0u32..24,
+                0usize..2,
+                0u64..100_000,
+                0u64..100_000,
+                0u64..100_000,
+                0u64..100_000,
+            ),
+            0..24,
+        )
+    }
+
+    /// The per-day slices the one entry walk builds from `rows` written as
+    /// transcripts, files in `order`; nothing is left on disk.
+    pub fn walk_usage_rows(rows: &[UsageRow], order: &[usize]) -> Vec<DailyGroup> {
+        use std::io::Write;
+        static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ccsight-usage-{}-{run}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        const MODELS: [&str; 2] = ["claude-opus-4-8", "claude-sonnet-4-6"];
+        let mut files = Vec::new();
+        for &idx in order {
+            let project = if idx < 2 { "a" } else { "b" };
+            let path = dir
+                .join(format!("-p-{project}"))
+                .join(format!("s{idx}.jsonl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut f = std::fs::File::create(&path).unwrap();
+            for (i, &(file, day, hour, model, inp, out, cw, cr)) in rows.iter().enumerate() {
+                if file != idx {
+                    continue;
+                }
+                let model = MODELS[model];
+                let day = day + 1;
+                writeln!(
+                    f,
+                    r#"{{"type":"assistant","uuid":"u{i}","timestamp":"2026-01-{day:02}T{hour:02}:00:00Z","sessionId":"s{idx}","cwd":"/p/{project}","requestId":"req-{i}","message":{{"id":"msg-{i}","role":"assistant","model":"{model}","content":[{{"type":"text","text":"x"}}],"usage":{{"input_tokens":{inp},"output_tokens":{out},"cache_creation_input_tokens":{cw},"cache_read_input_tokens":{cr},"cache_creation":{{"ephemeral_5m_input_tokens":{cw},"ephemeral_1h_input_tokens":0}}}}}}}}"#
+                )
+                .unwrap();
+            }
+            files.push(path);
+        }
+        let mut cache = Some(crate::infrastructure::Cache::new_empty());
+        let groups =
+            crate::aggregator::DailyGrouper::group_by_date_with_shared_cache(&files, &mut cache);
+        let _ = std::fs::remove_dir_all(&dir);
+        groups
     }
 }

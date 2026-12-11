@@ -14,7 +14,7 @@ bash scripts/lint.sh         # Project lint (UI patterns, safety)
 ```
 
 `scripts/hooks/` pre-commit runs `cargo fmt --check` + test + clippy + lint +
-shellcheck + audit; CI runs that plus a release build, the TUI smoke test, and
+shellcheck + audit + copied-code check (`scripts/dup-check.sh`); CI runs that plus a release build, the TUI smoke test, and
 a Linux runner. pre-push re-runs the per-commit set and adds what only a
 developer machine can do: a deeper property search, `clippy --tests`, and the
 exhaustive real-data agreement pass.
@@ -29,7 +29,7 @@ size popup-width math assumes; smaller terminals truncate rightmost columns).
 Wait `sleep 5` after launch for data + tantivy index, `sleep 0.3`–`1` between keys.
 A reference scenario covering Tools popup, search → conv pane, filter / project
 popups, and Insights detail lives in `scripts/smoke.sh`. Watch for: rightmost
-column truncation, popup borders missing `border_style`, `▼/▶` arrow inversion,
+column truncation, popup borders missing `border_style`, `▸/▾` fold-caret inversion,
 "Searching..." stuck after Enter (index not committed — see lint #26).
 
 ## Monkey test
@@ -65,39 +65,26 @@ before fixing — fixes often fan out into multiple sites that share a value.
 `ls src/` shows the file tree; this section only covers modules whose purpose
 isn't obvious from the filename.
 
+Modules layer one way: each references only lower layers, never a sibling in
+its own, so code two siblings need moves down. `ui` and `handlers` are such
+siblings — what a screen lists lives in `view_model` beneath both. Lint #55
+holds the layer list and enforces it.
+
 | Module | Non-obvious invariant |
 |--------|------------------------|
 | `aggregator/mod.rs` | `extract_session_model` walks entries reverse — mid-session `/model` switches must reflect in the badge. |
 | `aggregator/pricing.rs` | `models_without_pricing` surfaces unpriced models (`*` mark) instead of silently rendering $0. |
 | `aggregator/tool_category.rs` | UI section order: **Tools → Skills → Commands → Subagents**. `format_tool_short` strips category prefix (section already conveys it). |
-| `infrastructure/mcp_config.rs` | `is_underutilized(stale_reference(view_end), 30)` is the canonical "stale" predicate — judged at the view's last day, so a past period is not all stale. Servers absent from current config are **inactive**, not stale. |
+| `derived/mcp_config.rs` | `is_underutilized(stale_reference(view_end), 30)` is the canonical "stale" predicate — judged at the view's last day, so a past period is not all stale. Servers absent from current config are **inactive**, not stale. |
 | `infrastructure/live_sessions.rs` | `is_today()` is the single source of truth shared between sort tier and row glyph (busy / today / older). |
 | `infrastructure/live_snapshots.rs` | Per-poll alive-set history at `~/.ccsight/live_snapshots/<YYYY-MM-DD>-<HHMM>.json`. Diff-detected + 30-min debounce: a poll that sees no change is a no-op; same-window changes overwrite the latest file; cross-window changes create a new one. Drives the Live tab's `⟳ restorable` flag and `←/→ h/l` time-travel. Singular `LiveSnapshot` struct here = one historical record; the diagnostic singleton (latest alive-set + `last_refresh_at`) lives in `live_diagnostic.rs`. |
+| `infrastructure/processes.rs` | TUI and MCP assign processes to sessions through the one `attribute`; its evidence order and why sit on `resolve`. |
 | `infrastructure/live_diagnostic.rs` | Singleton `~/.ccsight/live_snapshot.json`. Diagnostic only: stores the last poll's alive metadata so external readers (MCP, debug scripts) can answer "when did the TUI last refresh". The Live tab's restorable logic does NOT read this file. |
 | `infrastructure/cache.rs` | `CachedFileStats` is single-shape (no partial flag), written by the one entry walk (`DailyGrouper`). Bump `CACHE_VERSION` when adding a field, and store a derived total in ONE place: a second copy is a second definition that can drift. |
-| One entry walk | `DailyGrouper` is the only walk; TUI, `--daily` and MCP all read its per-day slices, and `Stats::from_groups` folds the whole-view figures from them (filtered or not). A per-entry figure a view needs goes into the per-day slice, never a whole-file counter. A slice is only ever built from its cache entry (a fresh parse writes the entry first), so a new field earns its assertion in `grouping.rs::a_cache_entry_rebuilds_the_slices_its_fresh_parse_built`, and the fresh-vs-cached checks below guard its disk round trip. |
+| One entry walk | `DailyGrouper` is the only walk; TUI, `--daily` and MCP all read its per-day slices, and `Stats::from_groups` folds the whole-view figures from them (filtered or not). A per-entry figure a view needs goes into the per-day slice, never a whole-file counter. A slice is only ever built from its cache entry (a fresh parse writes the entry first), so a new field earns its assertion in `grouping.rs::a_cache_entry_rebuilds_the_slices_its_fresh_parse_built`, and the fresh-vs-cached checks (`cache-agreement.md`) guard its disk round trip. |
 | `shell.rs` | `posix_shell_quote` is the only sanctioned interpolation for `cd ... && claude -r ...`. Lint #28 enforces. |
 | `state.rs` | Adding a field is compiler-checked at every exhaustive `AppState { ... }` literal (`new_initial` + `test_helpers::make_test_app_state`). |
-
-### Library / binary split
-
-`src/lib.rs` (crate `ccsight`) holds the byte seams plus their bounded
-dependency closure — `parser`, `pins`, and the leaf
-`infrastructure::{atomic, state_dir}` / `domain` they need. The TUI, MCP,
-aggregator, and run loops stay in the binary. **Nothing outside the binary
-consumes the lib**, so the split earns its keep only if a second consumer
-appears — but `ccsight` publishes to crates.io with those modules `pub`, so
-collapsing it is a semver break for any downstream library user, not a free
-simplification.
-**Invariant while it stands:** the binary re-exports the lib modules so
-`crate::…` paths resolve identically in both crates — moving a module into the
-lib means adding the matching `pub(crate) use ccsight::…` re-export (and
-lib-side `pub` for anything the binary calls). The seams are `pub fn(&[u8])`:
-`parser::JsonlParser::parse_entries`,
-`pins::Pins::from_bytes`. `session_state.rs` (binary) holds the pure
-session-state detection (JSONL tail read + classification) shared by the MCP
-`live_sessions` tool and `--wait`; the one-shot `--wait` loop lives in
-`wait_run.rs`.
+| `ui/` | One-way layers: each view (a tab's or popup's file) draws from the shared layer — `ui/mod.rs` and the modules lint #54 lists — and imports it by name, never from another view. A helper a second view needs moves down into the shared layer. Lint #54 enforces. |
 
 ## Rules
 
@@ -107,33 +94,15 @@ session-state detection (JSONL tail read + classification) shared by the MCP
 rg '^# [0-9]+\.' scripts/lint.sh   # current rule list
 ```
 
-Add new rules by copying an existing block and bumping the number.
-
-**When to add a lint rule** — only patterns likely to recur. Use these gates:
-
-- *Plausible regression*: a future contributor (or AI) would naturally reach
-  for the wrong pattern (it autocompletes, it's the obvious helper, etc.).
-- *Silent failure*: the wrong pattern doesn't produce a compile/test error,
-  and the bug surfaces only later — wrong number on a rare popup, broken
-  visual at a rare width, regression after some other change.
-- *Single canonical pattern*: there's one right way to do it that's
-  expressible as a substring / regex check.
-- *Low false-positive rate*: legitimate exceptions are few and easily
-  allowlisted.
-
-If a pattern fails any gate (one-shot mistake, compiler/test catches it,
-many legitimate variants, or noisy in practice), prefer a doc comment next
-to the canonical site or trust review — don't add a lint.
-
 **Not lint-enforceable** — these live as doc comments next to the code they
 govern, so they're seen at the moment of violation:
 
-- Popup overlay guards (4 sites) → `main.rs::dismiss_overlay`
+- Popup overlay guards (4 sites) → `handlers::dispatch::dismiss_overlay`
 - TextInput / UTF-8 safety → `state.rs::TextInput`
 - Scroll / cursor coord unity → `handlers::mcp_popup::mcp_pre_server_offset`
 - Session-representative value → `aggregator::extract_session_model`
 - Footer span format → `ui/mod.rs::help_bar` (every tab's bar routes through it).
-  A tab's bar goes through `tab_help_bar`, which collapses it while a
+  A tab's bar goes through `draw_tab_help_bar`, which collapses it while a
   blocking popup is up — key dispatch is exclusive, so the tab's own keys
   cannot fire there.
 
@@ -160,12 +129,6 @@ denylisted term itself must never appear here either. Because that file is
 git-ignored, **#17 exists only on the machine that has it** — CI evaluates zero
 terms. Credential shapes are the one part of this that is enforced everywhere:
 lint #48 pattern-matches provider token formats over every tracked file.
-
-`docs/assets/*.png` is the one leak surface no lint reaches — a screenshot is
-pixels. Regenerate only via `scripts/demo-assets.sh`, which points `HOME` at a
-synthetic fixture built by `scripts/demo_data.py`; capturing against the real
-`~/.claude` puts project names into a public image. Never press `s` (AI
-summary) during a capture — it shells out and pulls real paths into the frame.
 
 **Suppressing warnings (`#[allow(...)]`)**: never apply on a guess. Before
 adding `#[allow(dead_code)]` / `#[allow(clippy::...)]` / `#[allow(unused)]`,
@@ -225,89 +188,20 @@ only when every line is load-bearing.
 | Smoke (tmux) | Real-data, async paths (index build, summary), cross-popup key sequences. | `scripts/smoke.sh`; capture with `tmux capture-pane -p`. |
 
 Pick the lowest layer that exercises what you changed.
-
-The fresh-parse ↔ cache-rebuild agreement check (the cache passes through its
-on-disk shape between the two walks) runs at three intensities so
-the per-commit gate stays fast without losing real-data coverage: **commit** —
-`fresh_and_cached_walks_agree_on_sampled_real_files` samples a few quiet real
-`~/.claude` files, fast, no-ops on CI; **push** — the pre-push hook runs the
-`#[ignore]`d `test_fresh_and_cached_walks_agree_on_real_data`: every per-slice
-field equal over every real file not written recently, identity-checked after
-both walks so a file that moved mid-run makes the result inconclusive instead
-of a false pass; **CI** — `fresh_and_cached_walks_agree_on_fixture`
-(deterministic 2-file fixture, also pins absolute values), since CI has no real data. No
-real `~/.claude` content is ever committed. CI smoke (`scripts/smoke-ci.sh`)
-drives the TUI through every tab + a popup under tmux with poll-until-ready,
-not just a first-frame capture.
-
-### Mutation testing (manual)
-
-Line coverage says a line ran, not that a test checked it. `scripts/mutants.sh`
-(cargo-mutants) breaks one line at a time over the lines changed since
-`origin/main`; a survivor is code no test checks. A run takes minutes, so it is
-no gate or CI job: pre-push only reports how many mutants a push carries, and
-`CCSIGHT_MUTANTS=1 git push` runs them there, a survivor stopping the push. Close a
-survivor with a property test against a reference model built alongside the
-input (`search.rs::a_query_parses_into_the_filters_its_tokens_name`); list one
-that cannot change behaviour in `.cargo/mutants.toml` with its reason.
-
-### Byte-seam hardening (two drivers)
-
-`parse_entries` and `Pins::from_bytes` take bytes straight off disk — a JSONL
-read while Claude Code is mid-write, a hand-edited `pins.json`. Both are
-guarded two ways, next to the seam:
-
-- **Property tests** (`proptest!`) carry the invariants a non-panic oracle
-  can't express — "a read failure yields `None`, never an empty pin set";
-  "an accepted entry re-parses". They run on the per-commit gate, where a
-  seam regression has to surface; `release-verify.yml` re-runs the suite with
-  a large `PROPTEST_CASES` for depth. Reach for `#[ignore]` only when a test
-  is genuinely slow or needs an environment CI lacks — measure before
-  assuming, and say which it is in the attribute's reason string.
-- **Seam regression tests** (`SEAM_INPUTS` in each seam's `mod tests`): a
-  fixed table of adversarial blobs, each row carrying its expected outcome —
-  a table asserting only "did not panic" passes for a seam that silently
-  drops everything. Pick blobs from the shapes that seam's own input takes.
-  Inline `&[u8]` literals rather than files on disk so a review diff shows
-  the bytes; a corpus directory would render as "Binary files differ".
-
-Reading a new value out of a foreign payload on `LogEntry` (`toolUseResult`
-and friends) is a seam change: those fields carry third-party JSON of unknown
-shape and depth. `#[serde(untagged)]` and `serde_json::Value` both buffer the
-value through a depth-limited path, so a nested payload fails the WHOLE entry
-and takes its tokens with it — write a `deserialize_map` visitor that
-`IgnoredAny`s everything it does not need.
-
-Adding a seam invariant = add it to the proptest AND the `SEAM_INPUTS` table.
-Coverage-guided fuzzing (cargo-fuzz) is deliberately absent: a seam's input
-arrives on the same machine, from Claude Code or the user's own editor —
-never over a network, never from a third party — so the exploration it buys
-is narrow next to its cost, and a promoted crash carries whatever bytes
-reproduced it (real paths included) inside a file `git diff` renders as
-"Binary files differ". Transcripts do embed third-party payloads (fetched
-pages, MCP responses), so treat their *content* as untrusted even though
-their *provenance* is local.
+CI smoke (`scripts/smoke-ci.sh`) drives the TUI through every tab + a popup
+under tmux with poll-until-ready, not just a first-frame capture.
 
 **`cargo clippy -- -D warnings` (CI gate) does NOT check `#[cfg(test)]` code.**
 Unused vars and dead_code in test blocks slip through it. pre-push runs
 `cargo clippy --tests -- -D warnings`, so a push catches them — run it by hand
 first if you want the failure before the commit is written.
 
-## Verifying logic changes
+## Scoped rules
 
-Green unit tests are not proof that a fix lands in production. For changes
-that depend on on-disk state (snapshot, cache, ~/.claude files), open the
-actual files and verify the fix engages:
-
-- `~/.ccsight/live_snapshot.json` — diagnostic singleton; dump with `python3 -c "import json; ..."`
-- `~/.ccsight/live_snapshots/<YYYY-MM-DD>-<HHMM>.json` — alive-set history; `ls` to see frozen poll moments, `cat` to inspect a specific snapshot
-- `~/.claude/sessions/*.json` — `ls -la` + `cat <pid>.json`, check `kill -0`
-- `~/.claude/projects/*/<id>.jsonl` — `wc -l`, `head -1` / `tail -1`
-
-The conversation history has several incidents where a fix passed all unit
-tests but did nothing on real data because the test fixtures didn't match
-the on-disk shape. When in doubt, dump the actual file before claiming the
-fix worked.
+`.claude/rules/project/` holds what one area needs, loaded when Claude touches
+its files: byte seams, the lib split, adding a lint rule, screenshots, cache
+agreement and fold properties, mutation testing, verifying on-disk changes,
+and the UI / aggregation conventions no lint checks.
 
 ## Key Patterns
 

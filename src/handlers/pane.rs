@@ -1,184 +1,10 @@
-//! Conversation-pane helpers: load conversation messages off-thread, look up
-//! the file path / count of the currently visible session, open/preview a
-//! conversation in a pane, plus text-selection extraction shared by the mouse
-//! Up handler and the Session Detail popup.
+//! Conversation-pane helpers: open/preview a conversation in a pane, plus
+//! text-selection extraction shared by the mouse Up handler and the Session
+//! Detail popup.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
-
-use crate::aggregator::DailyGroup;
-use crate::state::{ConvListMode, ConversationPane};
-use crate::{AppState, ConversationMessage};
-
-type CachedMessages = Arc<Vec<ConversationMessage>>;
-
-/// Parsed-conversation cache keyed by (path, mtime): reopening the same
-/// unchanged session skips the full JSONL re-parse. The buffer is shared
-/// by `Arc`, so a cache hit is a refcount bump, not a deep copy.
-/// Module-global (like `CostCalculator::global()`) so no call site has to
-/// thread it through.
-static CONV_CACHE: OnceLock<Mutex<Vec<(PathBuf, u64, CachedMessages)>>> = OnceLock::new();
-const CONV_CACHE_CAP: usize = 8;
-
-fn conv_cache() -> &'static Mutex<Vec<(PathBuf, u64, CachedMessages)>> {
-    CONV_CACHE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn conv_cache_get(path: &std::path::Path, mtime: u64) -> Option<CachedMessages> {
-    let cache = conv_cache().lock().ok()?;
-    cache
-        .iter()
-        .find(|(p, m, _)| p == path && *m == mtime)
-        .map(|(_, _, msgs)| Arc::clone(msgs))
-}
-
-fn conv_cache_put(path: PathBuf, mtime: u64, messages: CachedMessages) {
-    let Ok(mut cache) = conv_cache().lock() else {
-        return;
-    };
-    cache.retain(|(p, _, _)| p != &path);
-    cache.push((path, mtime, messages));
-    if cache.len() > CONV_CACHE_CAP {
-        cache.remove(0);
-    }
-}
-
-/// `read` counts the bytes parsed so far, for the loading view.
-pub(crate) fn spawn_load_conversation(
-    file_path: &std::path::Path,
-    read: Arc<std::sync::atomic::AtomicU64>,
-) -> mpsc::Receiver<CachedMessages> {
-    let fp = file_path.to_path_buf();
-    let (tx, rx) = mpsc::channel();
-    // mtime captured BEFORE the parse: a file that grows mid-parse lands in
-    // the cache under the old stamp, so the next open re-parses correctly.
-    let mtime = crate::infrastructure::get_file_modified_secs(&fp);
-    if mtime != 0
-        && let Some(hit) = conv_cache_get(&fp, mtime)
-    {
-        let _ = tx.send(hit);
-        return rx;
-    }
-    std::thread::spawn(move || {
-        let messages = Arc::new(
-            crate::conversation::load_conversation_tracked(&fp, &read).unwrap_or_default(),
-        );
-        if mtime != 0 {
-            conv_cache_put(fp, mtime, Arc::clone(&messages));
-        }
-        let _ = tx.send(messages);
-    });
-    rx
-}
-
-/// Owned clone of the user-session currently highlighted in the Daily tab —
-/// the value most "summary" / "regen" key bindings need. Returns `None` if
-/// the selection points outside the visible (subagent-filtered) list.
-pub(crate) fn current_selected_session(state: &AppState) -> Option<crate::aggregator::SessionInfo> {
-    state
-        .daily_groups
-        .get(state.selected_day)
-        .and_then(|g| g.user_sessions().nth(state.selected_session))
-        .cloned()
-}
-
-/// The session the detail popup shows, which every detail key then acts on:
-/// the Live tab's override when it opened the popup; in the conversation view,
-/// the focused pane's transcript (else the list cursor's); otherwise the Daily
-/// cursor's. Unfiltered groups, so an override-free lookup still finds it.
-pub(crate) fn detail_session(state: &AppState) -> Option<crate::aggregator::SessionInfo> {
-    if let Some(s) = &state.session_detail_override {
-        return Some(s.clone());
-    }
-    if !state.show_conversation {
-        return current_selected_session(state);
-    }
-    let path = conv_focused_path(state)?;
-    state
-        .original_daily_groups
-        .iter()
-        .find_map(|g| g.sessions.iter().find(|s| s.file_path == path))
-        .cloned()
-}
-
-/// [`detail_session`]'s transcript path, without cloning the session.
-pub(crate) fn detail_session_path(state: &AppState) -> Option<std::path::PathBuf> {
-    if let Some(s) = &state.session_detail_override {
-        return Some(s.file_path.clone());
-    }
-    if state.show_conversation {
-        return conv_focused_path(state);
-    }
-    current_selected_session(state).map(|s| s.file_path)
-}
-
-/// In the conversation view: the focused pane's transcript, else the list
-/// cursor's under the list's current mode.
-pub(crate) fn conv_focused_path(state: &AppState) -> Option<std::path::PathBuf> {
-    state
-        .active_pane_index
-        .and_then(|i| state.panes.get(i))
-        .and_then(|p| p.file_path.clone())
-        .or_else(|| get_conv_session_file(state, state.selected_session))
-}
-
-/// Locate a session by its on-disk path, returning `(day, sess, raw_idx)` where
-/// `sess` is the user-session (subagent-filtered) index and `raw_idx` is the
-/// subagent-inclusive slot — the shape `start_jsonl_regen` needs to splice a
-/// regenerated title back. Lets the Summary popup's resume-title write find
-/// its target without relying on the current selection still pointing at it.
-pub(crate) fn find_session_indices_by_path(
-    state: &AppState,
-    path: &std::path::Path,
-) -> Option<(usize, usize, usize)> {
-    for (day, group) in state.daily_groups.iter().enumerate() {
-        let mut sess = 0;
-        for (raw_idx, s) in group.sessions.iter().enumerate() {
-            if s.is_subagent {
-                continue;
-            }
-            if s.file_path == path {
-                return Some((day, sess, raw_idx));
-            }
-            sess += 1;
-        }
-    }
-    None
-}
-
-pub(crate) fn get_conv_session_file(state: &AppState, idx: usize) -> Option<std::path::PathBuf> {
-    match state.conv_list_mode {
-        ConvListMode::Day => state
-            .daily_groups
-            .get(state.selected_day)
-            .and_then(|g| g.user_sessions().nth(idx))
-            .map(|s| s.file_path.clone()),
-        ConvListMode::Pinned => state.pins.entries().get(idx).map(|e| e.path.clone()),
-        ConvListMode::All => state
-            .original_daily_groups
-            .iter()
-            .flat_map(DailyGroup::user_sessions)
-            .nth(idx)
-            .map(|s| s.file_path.clone()),
-        ConvListMode::Live => crate::live_row(state, idx).and_then(|s| s.jsonl_path.clone()),
-    }
-}
-
-pub(crate) fn get_conv_session_count(state: &AppState) -> usize {
-    match state.conv_list_mode {
-        ConvListMode::Day => state
-            .daily_groups
-            .get(state.selected_day)
-            .map_or(0, |g| g.user_sessions().count()),
-        ConvListMode::Pinned => state.pins.entries().len(),
-        ConvListMode::All => state
-            .original_daily_groups
-            .iter()
-            .flat_map(DailyGroup::user_sessions)
-            .count(),
-        ConvListMode::Live => crate::live_visible_count(state),
-    }
-}
+use crate::AppState;
+use crate::state::ConversationPane;
+use crate::view_model::session::get_conv_session_file;
 
 pub(crate) fn preview_conversation_in_pane(state: &mut AppState) {
     let saved = state.active_pane_index;
@@ -251,34 +77,20 @@ pub(crate) fn find_indexed_session_by_path(
 
 /// Open the Session Detail popup for the selected Live session. Live sessions
 /// can sit outside the active filter, so it looks up in `original_daily_groups`
-/// and stashes via `session_detail_override`. Returns false (and toasts) when
+/// and hands it to the popup. Returns false (and toasts) when
 /// the session isn't indexed yet. Shared by the detail's keyboard and mouse
 /// entry points so both behave identically.
 pub(crate) fn open_live_session_detail(state: &mut AppState) -> bool {
-    let live_info = crate::live_selected_session(state).map(|live| {
-        let started = live
-            .started_at
-            .map(|t| {
-                t.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        (
-            live.jsonl_path.clone(),
-            live.pid,
-            live.status.clone().unwrap_or_else(|| "—".to_string()),
-            started,
-        )
-    });
-    let Some((Some(jsonl), pid, status, started)) = live_info else {
+    let Some(jsonl) =
+        crate::view_model::live::live_selected_session(state).and_then(|s| s.jsonl_path.clone())
+    else {
         return false;
     };
     if let Some(session) = find_indexed_session_by_path(state, &jsonl) {
-        state.session_detail_override = Some(session);
-        state.session_detail_live_extra = Some((pid, status, started));
-        state.active_popup = crate::ActivePopup::Detail { back: None };
-        state.session_detail_scroll = 0;
+        state.active_popup = crate::ActivePopup::Detail(crate::state::DetailPopup {
+            session: Some(Box::new(session)),
+            ..Default::default()
+        });
         true
     } else {
         state.toast("Session not yet indexed; ccsight reloads every 30s");
@@ -437,86 +249,4 @@ pub(crate) fn join_conversation_lines(
     }
 
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use chrono::NaiveDate;
-
-    use std::sync::Arc;
-
-    use super::{CONV_CACHE_CAP, conv_cache_get, conv_cache_put, find_session_indices_by_path};
-    use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
-
-    #[test]
-    fn should_return_subagent_filtered_and_raw_indices() {
-        // Day 0: [user A, subagent, user B]. user B is user-index 1 but raw slot 2.
-        let mut sub = make_session("p", None, None);
-        sub.is_subagent = true;
-        sub.file_path = PathBuf::from("/tmp/sub.jsonl");
-        let a = {
-            let mut s = make_session("p", None, Some("a"));
-            s.file_path = PathBuf::from("/tmp/a.jsonl");
-            s
-        };
-        let b = {
-            let mut s = make_session("p", None, Some("b"));
-            s.file_path = PathBuf::from("/tmp/b.jsonl");
-            s
-        };
-        let day0 = make_daily_group(
-            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), // lint-ok: date-literal
-            vec![a, sub, b],
-        );
-        let c = {
-            let mut s = make_session("p", None, Some("c"));
-            s.file_path = PathBuf::from("/tmp/c.jsonl");
-            s
-        };
-        let day1 = make_daily_group(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(), vec![c]); // lint-ok: date-literal
-        let state = make_test_app_state(vec![day0, day1]);
-
-        assert_eq!(
-            find_session_indices_by_path(&state, &PathBuf::from("/tmp/b.jsonl")),
-            Some((0, 1, 2))
-        );
-        assert_eq!(
-            find_session_indices_by_path(&state, &PathBuf::from("/tmp/c.jsonl")),
-            Some((1, 0, 0))
-        );
-        // Subagent sessions are skipped entirely — never a valid title target.
-        assert_eq!(
-            find_session_indices_by_path(&state, &PathBuf::from("/tmp/sub.jsonl")),
-            None
-        );
-        assert_eq!(
-            find_session_indices_by_path(&state, &PathBuf::from("/tmp/missing.jsonl")),
-            None
-        );
-    }
-
-    #[test]
-    fn conv_cache_hits_same_mtime_misses_on_change_and_evicts_at_cap() {
-        // Unique paths so the process-global cache can't collide with other
-        // tests that load conversations concurrently.
-        let base = std::env::temp_dir().join(format!("ccsight-convcache-{}", std::process::id()));
-        let p = |i: usize| base.join(format!("{i}.jsonl"));
-
-        conv_cache_put(p(0), 1, Arc::new(Vec::new()));
-        assert!(
-            conv_cache_get(&p(0), 1).is_some(),
-            "same (path, mtime) hits"
-        );
-        assert!(conv_cache_get(&p(0), 2).is_none(), "mtime change misses");
-
-        for i in 1..=CONV_CACHE_CAP {
-            conv_cache_put(p(i), 1, Arc::new(Vec::new()));
-        }
-        assert!(
-            conv_cache_get(&p(0), 1).is_none(),
-            "oldest entry falls out once the cap is exceeded"
-        );
-    }
 }

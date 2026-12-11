@@ -12,7 +12,9 @@ Claude Code session analytics in the terminal, read from your local
 - **Find & resume past work** — full-text search over every conversation,
   open the transcript, copy a ready-to-paste `claude -r` resume command.
 - **Know when a session needs you** — the Live tab tracks busy / paused
-  sessions across reboots; `--wait` blocks until a session awaits input,
+  sessions across reboots, whether each prompt cache is still warm, and the
+  CPU / memory of every process a session started, including ones left
+  running after it ended; `--wait` blocks until a session awaits input,
   stalls, errors, or ends.
 - **Audit your setup** — every MCP server, skill, command, and subagent
   marked active, stale, or never used.
@@ -61,14 +63,16 @@ ccsight --wait <id> && say "done"    # block until that session needs you
 ccsight --mcp                        # MCP server over stdio
 ```
 
-`ccsight --help` lists every flag; `?` in the TUI lists the key bindings.
+`ccsight --help` lists every flag; `?` in the TUI lists the key bindings,
+and every key hint on screen is also clickable.
 
 ### Reading the numbers
 
-**Work** tokens and the headline token totals are input + output; cache
-traffic would drown them. **Cost** includes everything, each request priced at
-the rate it got (fast mode, size tiers, dated price changes, fallback
-attempts). `$?` or a trailing `*` marks a figure with unknown pricing.
+**Work** tokens are input + output, since cache traffic would drown them;
+a token **total** adds the cache. **Cost** includes everything,
+each request priced at the rate it got (fast mode, size tiers, dated price
+changes, fallback attempts). `$?` or a trailing `*` marks a figure with
+unknown pricing.
 
 ### Search
 
@@ -112,8 +116,11 @@ Tools: `stats`, `sessions`, `search`, `live_sessions`. The first three take
 - `~/Library/Application Support/Claude/local-agent-mode-sessions/` (macOS) —
   Claude Desktop Cowork sessions; one that fails to parse is skipped.
 
-State lives under `~/.ccsight/` (cache, search index, pins, live history);
-`--clear-cache` keeps pins and history.
+State lives under `~/.ccsight/` (cache, search index, pins, live history, and
+`messages/`: each transcript as text-only JSONL for `rg` / `jq`);
+`--clear-cache` keeps pins and history. AI titles and summaries run
+`claude --safe-mode -p` in `~/.ccsight/generated/`, so their spend shows as
+that project.
 
 ## License
 

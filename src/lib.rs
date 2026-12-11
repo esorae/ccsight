@@ -7,19 +7,22 @@
 //! need. The TUI / MCP / aggregator / run loop stay in the binary (`main.rs`),
 //! which re-exports these modules so `crate::` paths resolve in both crates.
 //!
-//! Nothing outside the binary consumes this crate, so the split earns its keep
-//! only if a second consumer appears — but the modules are `pub`, so a release
-//! that collapses it is a semver break for anyone depending on `ccsight` as a
-//! library.
+//! Not a stable API: the modules are `pub` only so the binary can reach them,
+//! and `#[doc(hidden)]` keeps them out of the semver contract, so a field added
+//! to a seam's type ships in a patch release.
 
+#[doc(hidden)]
 pub mod domain;
+#[doc(hidden)]
 pub mod parser;
+#[doc(hidden)]
 pub mod pins;
 
 /// Light path / atomic-write helpers the config-loader seam needs. The heavy
 /// infrastructure (live_sessions, cache, search_index, …) stays in the binary;
 /// only these two self-contained leaves move here, re-exported by the binary's
 /// `infrastructure` module so `crate::infrastructure::…` paths are unchanged.
+#[doc(hidden)]
 pub mod infrastructure {
     pub mod atomic;
     pub mod state_dir;

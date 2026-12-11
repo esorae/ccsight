@@ -6,6 +6,9 @@ mod tests {
     };
     use chrono::Datelike;
     use std::time::Instant;
+use crate::handlers::pane::extract_selected_text_from_buffer;
+use crate::handlers::dispatch::dismiss_overlay;
+use crate::handlers::search::return_to_search;
 
     /// A walk from an empty cache, then one rebuilding every file from that
     /// cache after a disk-shape round trip; nothing reaches disk. The count is
@@ -486,7 +489,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_search_index() {
-        let _ = infrastructure::SearchIndex::clear_index(); // lint-ok: real-index
+        let _ = derived::SearchIndex::clear_index(); // lint-ok: real-index
         let result = load_data_with(0, real_cache_read_only()).unwrap();
         if result.daily_groups.is_empty() {
             return;
@@ -499,7 +502,7 @@ mod tests {
         println!("Sessions: {session_count}");
 
         let start = Instant::now();
-        let index = infrastructure::SearchIndex::update_or_build(groups).unwrap(); // lint-ok: real-index
+        let index = derived::SearchIndex::update_or_build(groups).unwrap(); // lint-ok: real-index
         let build_time = start.elapsed();
         println!("Index build: {build_time:?}");
 
@@ -547,7 +550,7 @@ mod tests {
 
         println!("\n--- 2nd update_or_build (no changes) ---");
         let start = Instant::now();
-        let _index2 = infrastructure::SearchIndex::update_or_build(groups).unwrap(); // lint-ok: real-index
+        let _index2 = derived::SearchIndex::update_or_build(groups).unwrap(); // lint-ok: real-index
         println!("Open existing: {:?}", start.elapsed());
     }
 
@@ -1312,9 +1315,9 @@ mod tests {
 
             // Independent per-entry re-sum (computed here, via neither
             // aggregator) equals the folded total. Unique request/message
-            // ids prevent dedup so every usage bills once; the cache_creation
-            // breakdown is always present so 5m/1h take the structured branch
-            // (input/output/cw/cr/e5/e1 are then independent and sum exactly).
+            // ids prevent dedup so every usage bills once. The breakdown is
+            // always present: a non-empty one is the cache write, an empty one
+            // leaves the flat field as 5m, so the column matches the cost.
             #[test]
             fn stats_total_equals_independent_resum(
                 rows in proptest::collection::vec(
@@ -1341,10 +1344,11 @@ mod tests {
                 for (i, (inp, out, cw, cr, e5, e1)) in rows.iter().enumerate() {
                     ni += inp;
                     no += out;
-                    ncw += cw;
                     ncr += cr;
-                    n5 += e5;
-                    n1 += e1;
+                    let (m5, h1) = if e5 + e1 > 0 { (*e5, *e1) } else { (*cw, 0) };
+                    ncw += m5 + h1;
+                    n5 += m5;
+                    n1 += h1;
                     writeln!(
                         f,
                         r#"{{"type":"assistant","uuid":"u{i}","timestamp":"2026-01-01T10:00:00Z","sessionId":"s","requestId":"req-{i}","message":{{"id":"msg-{i}","role":"assistant","model":"claude-opus-4-8","content":[{{"type":"text","text":"x"}}],"usage":{{"input_tokens":{inp},"output_tokens":{out},"cache_creation_input_tokens":{cw},"cache_read_input_tokens":{cr},"cache_creation":{{"ephemeral_5m_input_tokens":{e5},"ephemeral_1h_input_tokens":{e1}}}}}}}}}"#
@@ -1375,6 +1379,124 @@ mod tests {
                     stats2.total_tokens.cache_creation_tokens,
                     t.cache_creation_tokens
                 );
+            }
+        }
+    }
+
+    // ── Metamorphic properties: how the figures move with their input ─────────
+    // The re-sum above pins one total against an oracle; these pin how folds
+    // relate across a split, a filter and a reordering, which no single
+    // expected value can check.
+    mod metamorphic {
+        use crate::aggregator::{cost_summary, DailyGroup, Stats, TokenStats};
+        use crate::test_helpers::helpers::{make_test_app_state, usage_rows, walk_usage_rows};
+        use proptest::prelude::*;
+
+        type Six = [u64; 6];
+        fn six(t: &TokenStats) -> Six {
+            [
+                t.input_tokens,
+                t.output_tokens,
+                t.cache_creation_tokens,
+                t.cache_read_tokens,
+                t.cache_creation_5m_tokens,
+                t.cache_creation_1h_tokens,
+            ]
+        }
+        fn plus(a: Six, b: Six) -> Six {
+            std::array::from_fn(|i| a[i] + b[i])
+        }
+        fn close(a: f64, b: f64) -> bool {
+            (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+        }
+        const ALL: [usize; 4] = [0, 1, 2, 3];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            // A period filter keeps some days; the days it drops hold the
+            // rest. Sums split exactly, and a session spanning both halves
+            // counts once in the whole.
+            #[test]
+            fn splitting_the_days_splits_every_sum(
+                rows in usage_rows(),
+                keep in proptest::collection::vec(any::<bool>(), 8),
+            ) {
+                let all = walk_usage_rows(&rows, &ALL);
+                let half = |kept: bool| -> Vec<DailyGroup> {
+                    all.iter()
+                        .enumerate()
+                        .filter(|(i, _)| keep[i % keep.len()] == kept)
+                        .map(|(_, g)| g.clone())
+                        .collect()
+                };
+                let (a, b) = (half(true), half(false));
+                let (sa, sb, s) = (Stats::from_groups(&a), Stats::from_groups(&b), Stats::from_groups(&all));
+                prop_assert_eq!(plus(six(&sa.total_tokens), six(&sb.total_tokens)), six(&s.total_tokens));
+                for (model, t) in &s.model_tokens {
+                    let part = |st: &Stats| st.model_tokens.get(model).map_or([0; 6], six);
+                    prop_assert_eq!(plus(part(&sa), part(&sb)), six(t), "{}", model);
+                }
+                prop_assert!(close(cost_summary(&a).total + cost_summary(&b).total, cost_summary(&all).total));
+                prop_assert!(s.total_sessions_count <= sa.total_sessions_count + sb.total_sessions_count);
+                prop_assert!(s.total_sessions_count >= sa.total_sessions_count.max(sb.total_sessions_count));
+            }
+
+            // Every session has one project, so the project filters partition
+            // the view: each is no larger than the whole and together they
+            // are the whole, sessions included.
+            #[test]
+            fn the_project_filters_partition_the_view(rows in usage_rows()) {
+                let groups = walk_usage_rows(&rows, &ALL);
+                let whole_cost = cost_summary(&groups).total;
+                let mut state = make_test_app_state(groups);
+                let whole = (six(&state.stats.total_tokens), state.stats.total_sessions_count);
+                let projects: Vec<String> = state.project_list.iter().map(|p| p.0.clone()).collect();
+                let (mut tokens, mut sessions, mut cost) = ([0; 6], 0, 0.0);
+                for project in projects {
+                    state.project_filter = Some(project);
+                    state.apply_filter();
+                    let part = six(&state.stats.total_tokens);
+                    prop_assert!((0..6).all(|i| part[i] <= whole.0[i]));
+                    prop_assert!(state.stats.total_sessions_count <= whole.1);
+                    tokens = plus(tokens, part);
+                    sessions += state.stats.total_sessions_count;
+                    cost += state.total_cost;
+                }
+                prop_assert_eq!(tokens, whole.0);
+                prop_assert_eq!(sessions, whole.1);
+                prop_assert!(close(cost, whole_cost));
+            }
+
+            // Nothing a figure means depends on the order files are read or
+            // days and sessions are listed in.
+            #[test]
+            fn the_order_of_files_days_and_sessions_changes_no_figure(rows in usage_rows()) {
+                let forward = walk_usage_rows(&rows, &ALL);
+                let reversed_files = walk_usage_rows(&rows, &[3, 2, 1, 0]);
+                let mut reversed_lists = forward.clone();
+                reversed_lists.reverse();
+                for g in &mut reversed_lists {
+                    g.sessions.reverse();
+                }
+                let s = Stats::from_groups(&forward);
+                let costs = cost_summary(&forward);
+                for other in [&reversed_files, &reversed_lists] {
+                    let o = Stats::from_groups(other);
+                    prop_assert_eq!(&o.total_tokens, &s.total_tokens);
+                    prop_assert_eq!(&o.model_tokens, &s.model_tokens);
+                    prop_assert_eq!(o.total_sessions_count, s.total_sessions_count);
+                    let other_costs = cost_summary(other);
+                    prop_assert!(close(other_costs.total, costs.total));
+                    let mut a = costs.daily.clone();
+                    let mut b = other_costs.daily.clone();
+                    a.sort_by_key(|d| d.0);
+                    b.sort_by_key(|d| d.0);
+                    prop_assert_eq!(a.len(), b.len());
+                    for (x, y) in a.iter().zip(&b) {
+                        prop_assert!(x.0 == y.0 && close(x.1, y.1));
+                    }
+                }
             }
         }
     }
@@ -1495,7 +1617,7 @@ mod tests {
             vec![make_session("~/proj-x", None, None)],
         )]);
         state.search_input.set("proj-x".to_string());
-        crate::rerun_search(&mut state, |_| {});
+        crate::handlers::search::rerun_search(&mut state, |_| {});
         let (_tx, rx) = mpsc::channel();
         state.search_task = Some((rx, state.search_input.text.clone()));
         state.searching = true;
@@ -1545,11 +1667,13 @@ mod tests {
             s
         });
         let (tx, rx) = mpsc::channel();
-        tx.send((
-            rows.collect(),
-            Vec::new(),
-            crate::state::LiveCaches::new(),
-        ))
+        tx.send(crate::state::LivePoll {
+            active: rows.collect(),
+            paused: Vec::new(),
+            caches: crate::state::LiveCaches::new(),
+            processes: Default::default(),
+            scanner: None,
+        })
         .unwrap();
         state.live_sessions_task = Some(rx);
         poll_live_sessions_task(state);
@@ -1588,11 +1712,13 @@ mod tests {
         state.live_active = vec![live("a"), live("b"), live("c")];
         state.live_selected = 2; // on "c", which goes idle below
         let (tx, rx) = mpsc::channel();
-        tx.send((
-            vec![live("a"), live("b")],
-            vec![live("c")],
-            crate::state::LiveCaches::new(),
-        ))
+        tx.send(crate::state::LivePoll {
+            active: vec![live("a"), live("b")],
+            paused: vec![live("c")],
+            caches: crate::state::LiveCaches::new(),
+            processes: Default::default(),
+            scanner: None,
+        })
         .unwrap();
         state.live_sessions_task = Some(rx);
         poll_live_sessions_task(&mut state);
@@ -1605,7 +1731,7 @@ mod tests {
     fn an_index_arriving_under_an_open_search_reruns_the_query() {
         let dir = std::env::temp_dir().join(format!("ccsight-idxarrive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let index = infrastructure::SearchIndex::build_for_test(&dir, &[]).unwrap();
+        let index = derived::SearchIndex::build_for_test(&dir, &[]).unwrap();
         let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
         state.search_mode = true;
         state.search_input.set("needle".to_string());
@@ -1614,6 +1740,74 @@ mod tests {
         state.index_build_task = Some(rx);
         poll_index_build_task(&mut state);
         assert!(state.search_task.is_some(), "the open query was not re-run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Only an open query re-runs: a closed popup or one previewing a hit
+    // keeps what it shows.
+    #[test]
+    fn an_index_arriving_without_an_open_query_runs_no_search() {
+        for (search_mode, preview) in [(false, false), (true, true)] {
+            let dir = std::env::temp_dir().join(format!(
+                "ccsight-idxquiet-{}-{search_mode}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let index = derived::SearchIndex::build_for_test(&dir, &[]).unwrap();
+            let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+            state.search_mode = search_mode;
+            state.search_preview_mode = preview;
+            state.search_input.set("needle".to_string());
+            let (tx, rx) = mpsc::channel();
+            tx.send(std::sync::Arc::new(index)).unwrap();
+            state.index_build_task = Some(rx);
+            poll_index_build_task(&mut state);
+            assert!(state.search_task.is_none(), "{search_mode} {preview}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    // An index swap re-runs the open query from its metadata rows: merging
+    // the new content hits onto the last ones listed every session twice.
+    #[test]
+    fn an_index_swap_relists_content_hits_instead_of_adding_them_again() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let dir = std::env::temp_dir().join(format!("ccsight-idxswap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = derived::SearchIndex::build_for_test(&dir, &[]).unwrap();
+        let at = |p: &str| {
+            let mut s = make_session("~/projects/a", None, None);
+            s.file_path = std::path::PathBuf::from(p);
+            s
+        };
+        let day = chrono::Local::now().date_naive();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![make_daily_group(
+            day,
+            vec![at("/a"), at("/b")],
+        )]);
+        state.search_mode = true;
+        state.search_input.set("needle".to_string());
+        let hit = |i: usize, p: &str| crate::search::SearchResult {
+            day_idx: 0,
+            session_idx: i,
+            snippet: None,
+            match_type: crate::search::SearchMatchType::Content,
+            session_path: Some(p.to_string()),
+            message_date: None,
+        };
+        state.search_results = vec![hit(0, "/a"), hit(1, "/b")];
+        state.search_selected = 1;
+        let (tx, rx) = mpsc::channel();
+        tx.send(std::sync::Arc::new(index)).unwrap();
+        state.index_build_task = Some(rx);
+        poll_index_build_task(&mut state);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![hit(0, "/a"), hit(1, "/b")]).unwrap();
+        state.search_task = Some((rx, state.search_input.text.clone()));
+        poll_search_task(&mut state);
+        assert_eq!(state.search_results.len(), 2, "each session listed once");
+        assert_eq!(state.search_selected, 1, "the cursor stays on /b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1744,7 +1938,7 @@ fn a_reload_keeps_the_cursor_on_a_content_hit() {
         session_path: Some("/c".to_string()),
         message_date: None,
     };
-    crate::rerun_search(&mut state, |_| {});
+    crate::handlers::search::rerun_search(&mut state, |_| {});
     state.search_results.push(content_hit());
     state.search_selected = 2;
 
@@ -1828,4 +2022,16 @@ fn a_reload_keeps_the_bottom_in_view_when_the_reader_was_there() {
     draw(&mut state);
     reload(&mut state, 200);
     assert!(!at_bottom(&state), "a reader higher up is not dragged down");
+}
+
+// One signal asks the loop to leave through the restore path; the process
+// itself keeps running until it does.
+#[cfg(unix)]
+#[test]
+fn a_quit_signal_raises_the_flag_without_ending_the_process() {
+    use signal_hook::consts::SIGUSR2;
+    let quit = quit_on_signals(&[SIGUSR2]).unwrap();
+    assert!(!quit.load(Ordering::Relaxed));
+    signal_hook::low_level::raise(SIGUSR2).unwrap();
+    assert!(quit.load(Ordering::Relaxed));
 }

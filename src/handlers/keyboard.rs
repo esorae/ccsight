@@ -1,8 +1,7 @@
-//! Popup-state-specific keyboard handlers extracted from `main.rs::run`.
+//! Keyboard handlers, one per surface that can own the keyboard.
 //!
-//! Each handler owns one `else if state.show_X { match key.code { ... } }`
-//! branch from the main event loop. They are dispatched only when their
-//! corresponding popup flag is true (caller does the routing).
+//! `dispatch::dispatch_key` picks the one handler whose surface is open, so a
+//! handler never checks whether its popup is showing.
 //!
 //! Conventions:
 //! - All handlers take `&mut AppState` and a `KeyEvent`.
@@ -17,7 +16,7 @@ use crate::handlers;
 use crate::infrastructure::live_sessions::LiveSession;
 use crate::infrastructure::live_snapshots::LiveSnapshot;
 use crate::state::{ConvListMode, ConversationPane, DailyPanel, MAX_PANES, SummaryType};
-use crate::{AppState, PeriodFilter, Tab, search, ui};
+use crate::{AppState, PeriodFilter, Tab, search};
 
 /// Live tab snapshot stepper. `delta = +1` walks back one snapshot
 /// (older), `-1` walks forward (newer / toward today). The snapshot list
@@ -184,27 +183,27 @@ pub(crate) fn handle_project_detail_key(state: &mut AppState, key: KeyEvent) {
 pub(crate) fn open_project_session_detail(state: &mut AppState) {
     let path = state.project_detail_path().to_string();
     let (scroll, cursor) = (state.project_detail_scroll(), state.project_detail_cursor());
-    let Some(session) = crate::ui::project_session_rows(state, &path)
+    let Some(session) = crate::view_model::projects::project_session_rows(state, &path)
         .get(cursor)
         .map(|(_, s)| (*s).clone())
     else {
         return;
     };
-    state.session_detail_override = Some(session);
-    state.session_detail_live_extra = None;
-    state.session_detail_scroll = 0;
-    state.active_popup = crate::ActivePopup::Detail {
+    state.active_popup = crate::ActivePopup::Detail(crate::state::DetailPopup {
         back: Some(crate::state::DetailBack::ProjectDetail {
             path,
             scroll,
             cursor,
         }),
-    };
+        session: Some(Box::new(session)),
+        scroll: 0,
+    });
 }
 
 /// Move the project detail's cursor, kept on a session row.
 pub(crate) fn move_project_detail_cursor(state: &mut AppState, action: ScrollAction) {
-    let rows = crate::ui::project_session_rows(state, state.project_detail_path()).len();
+    let rows =
+        crate::view_model::projects::project_session_rows(state, state.project_detail_path()).len();
     let next = apply_scroll_usize(state.project_detail_cursor(), action);
     state.set_project_detail_cursor(next.min(rows.saturating_sub(1)));
 }
@@ -221,9 +220,27 @@ fn step_daily_day(state: &mut AppState, older: bool) {
         return;
     }
     state.selected_session = 0;
-    state.daily_breakdown_scroll = 0;
+    state.set_daily_breakdown_scroll(0);
     state.set_day_activity_scroll(0);
     state.set_day_activity_cursor(0);
+}
+
+/// `ActivePopup::DailyBreakdown` branch — ↑↓ scroll, ←→ step the day,
+/// Enter / Esc / q close.
+pub(crate) fn handle_daily_breakdown_key(state: &mut AppState, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+            state.active_popup = crate::ActivePopup::None;
+        }
+        KeyCode::Left | KeyCode::Char('h') => step_daily_day(state, true),
+        KeyCode::Right | KeyCode::Char('l') => step_daily_day(state, false),
+        _ => {
+            if let Some(action) = scroll_action_for_key(&key) {
+                let scroll = apply_scroll_usize(state.daily_breakdown_scroll(), action);
+                state.set_daily_breakdown_scroll(scroll);
+            }
+        }
+    }
 }
 
 /// `ActivePopup::DayActivity` branch — ↑↓ pick a session, Enter opens its
@@ -264,14 +281,25 @@ pub(crate) fn open_day_activity_session(state: &mut AppState) {
         scroll: state.day_activity_scroll(),
         cursor: state.day_activity_cursor(),
     };
-    state.active_popup = crate::ActivePopup::Detail { back: Some(back) };
-    state.session_detail_scroll = 0;
+    state.active_popup = crate::ActivePopup::detail(Some(back));
+}
+
+/// Move the Monthly window a month older or newer, within what the last
+/// drawn Monthly view holds; the panel and its detail share the window.
+pub(super) fn step_months_back(state: &mut AppState, older: bool) {
+    let max = state.layout.insights_months_max;
+    let back = state.insights_months_back.min(max);
+    state.insights_months_back = if older {
+        (back + 1).min(max)
+    } else {
+        back.saturating_sub(1)
+    };
 }
 
 /// The session the Activity popup's cursor sits on.
 fn day_activity_selected_path(state: &AppState) -> Option<std::path::PathBuf> {
     let group = state.daily_groups.get(state.selected_day)?;
-    let rows = crate::ui::day_activity_rows(state, group);
+    let rows = crate::view_model::daily::day_activity_rows(state, group);
     rows.into_iter()
         .nth(state.day_activity_cursor())
         .map(|(path, _, _)| path)
@@ -289,16 +317,13 @@ pub(crate) fn move_day_activity_cursor(state: &mut AppState, action: ScrollActio
 
 /// Insights ←/→: the previous / next panel, wrapping at either end.
 fn step_insights_panel(state: &mut AppState, back: bool) {
-    let n = crate::ui::INSIGHTS_PANELS;
-    state.insights_panel = if back {
-        (state.insights_panel + n - 1) % n
-    } else {
-        (state.insights_panel + 1) % n
-    };
+    state.insights_panel = state.insights_panel.step(!back);
 }
 
 /// `ActivePopup::InsightsDetail` branch — Esc/q/Enter/i close,
-/// ←/→ h/l cycle through the panels (wrap), ↑/↓ j/k scroll the body.
+/// ←/→ h/l cycle through the panels (wrap), ↑/↓ j/k scroll the body —
+/// on Monthly they step the month window, the chart's hidden part, and
+/// the page keys keep the body's scroll.
 pub(crate) fn handle_insights_detail_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('i') => {
@@ -311,6 +336,16 @@ pub(crate) fn handle_insights_detail_key(state: &mut AppState, key: KeyEvent) {
         KeyCode::Right | KeyCode::Char('l') => {
             step_insights_panel(state, false);
             state.set_insights_detail_scroll(0);
+        }
+        KeyCode::Down | KeyCode::Char('j')
+            if state.insights_panel == crate::InsightsPanel::Monthly =>
+        {
+            step_months_back(state, true);
+        }
+        KeyCode::Up | KeyCode::Char('k')
+            if state.insights_panel == crate::InsightsPanel::Monthly =>
+        {
+            step_months_back(state, false);
         }
         _ => {
             if let Some(action) = scroll_action_for_key(&key) {
@@ -430,14 +465,14 @@ pub(crate) fn handle_filter_popup_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
-/// `ActivePopup::Detail { back: None }` branch — Session detail popup. Esc/q/i close,
+/// `ActivePopup::detail(None)` branch — Session detail popup. Esc/q/i close,
 /// Enter opens the conversation, ↑↓/j/k scroll, Space toggles pin, y copies
 /// the resume command, C opens a new pane, s opens the summary, t the title.
 pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => state.close_detail(),
         KeyCode::Enter => {
-            let Some(path) = crate::handlers::pane::detail_session_path(state) else {
+            let Some(path) = crate::view_model::session::detail_session_path(state) else {
                 return;
             };
             // From the tab views the list follows the tab (Live, else Day); from
@@ -462,27 +497,28 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
                     state.conv_list_mode = ConvListMode::Day;
                 }
                 state.active_popup = crate::ActivePopup::None;
-                state.session_detail_override = None;
-                state.session_detail_live_extra = None;
             } else if state.panes.iter().any(|p| p.loading) {
                 state.toast("A conversation is still loading".to_string());
             }
         }
         KeyCode::Char(' ') => {
-            if let Some(session) = crate::handlers::pane::detail_session(state) {
+            if let Some(session) = crate::view_model::session::detail_session(state) {
                 crate::handlers::pane::toggle_pin(state, &session.file_path);
             }
         }
         KeyCode::Char('y') => {
             // Mirror the Live tab `y` binding: copy `cd ... && claude -r UUID`.
-            if let Some(path) = crate::handlers::pane::detail_session(state).map(|s| s.file_path) {
+            if let Some(path) =
+                crate::view_model::session::detail_session(state).map(|s| s.file_path)
+            {
                 copy_resume_command(state, &path);
                 state.needs_draw = true;
             }
         }
         KeyCode::Char('C') => {
             let no_loading_panes = state.panes.iter().all(|p| !p.loading);
-            if no_loading_panes && let Some(session) = crate::handlers::pane::detail_session(state)
+            if no_loading_panes
+                && let Some(session) = crate::view_model::session::detail_session(state)
             {
                 // The list follows where the detail came from, as Enter's does.
                 let from_tab = !state.show_conversation;
@@ -497,8 +533,6 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
                 }
                 state.show_conversation = true;
                 state.active_popup = crate::ActivePopup::None;
-                state.session_detail_override = None;
-                state.session_detail_live_extra = None;
             }
         }
         // `s` opens the AI summary popup (where `r` regenerates); `t` writes a
@@ -506,7 +540,7 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
         // writing a title doesn't require the summary-generation detour first.
         KeyCode::Char('s') => {
             if state.summary_task.is_none()
-                && let Some(session) = crate::handlers::pane::detail_session(state)
+                && let Some(session) = crate::view_model::session::detail_session(state)
             {
                 handlers::tasks::start_session_summary(state, session, false);
             }
@@ -514,18 +548,17 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
         // `t` opens the title editor prefilled with the current title. Enter
         // saves the typed text; clearing it and pressing Enter AI-generates.
         KeyCode::Char('t') => {
-            if let Some(session) = crate::handlers::pane::detail_session(state) {
-                let back = match &state.active_popup {
-                    crate::ActivePopup::Detail { back } => back.clone(),
-                    _ => None,
-                };
-                open_title_editor(state, &session, crate::TitleEditReturn::Detail(back));
+            if let Some(session) = crate::view_model::session::detail_session(state) {
+                let detail = state.detail_popup().cloned().unwrap_or_default();
+                open_title_editor(state, &session, crate::TitleEditReturn::Detail(detail));
             }
         }
         _ => {
             if let Some(action) = scroll_action_for_key(&key) {
-                state.session_detail_scroll =
-                    apply_scroll_usize(state.session_detail_scroll, action);
+                state.set_session_detail_scroll(apply_scroll_usize(
+                    state.session_detail_scroll(),
+                    action,
+                ));
             }
         }
     }
@@ -556,7 +589,7 @@ fn copy_resume_command(state: &mut AppState, jsonl_path: &std::path::Path) {
 /// Resume command for Live row `idx` (the tab and the conversation view's Live
 /// list share the index).
 fn copy_live_row_resume(state: &mut AppState, idx: usize) {
-    let Some((jsonl_path, pid_cwd, session_id)) = crate::live_row(state, idx)
+    let Some((jsonl_path, pid_cwd, session_id)) = crate::view_model::live::live_row(state, idx)
         .map(|s| (s.jsonl_path.clone(), s.cwd.clone(), s.session_id.clone()))
     else {
         return;
@@ -583,10 +616,7 @@ fn copy_resume(state: &mut AppState, session_id: &str, cmd: String) {
 }
 
 fn running_elsewhere(state: &AppState, session_id: &str) -> Option<String> {
-    let s = state
-        .live_active
-        .iter()
-        .find(|s| s.is_live && s.session_id == session_id)?;
+    let s = state.running_session(session_id)?;
     let dir = s.cwd.file_name().map_or_else(
         || s.cwd.to_string_lossy().into_owned(),
         |n| n.to_string_lossy().into_owned(),
@@ -604,7 +634,9 @@ const CONV_LINE_STEP: usize = 3;
 /// Opens the Live cursor's transcript in the active pane, with the
 /// conversation list switched to Live so j/k walks the live sessions.
 fn open_live_conversation(state: &mut AppState) -> bool {
-    let Some(jsonl) = crate::live_selected_session(state).and_then(|s| s.jsonl_path.clone()) else {
+    let Some(jsonl) =
+        crate::view_model::live::live_selected_session(state).and_then(|s| s.jsonl_path.clone())
+    else {
         return false;
     };
     // `active_pane_index` carries keyboard focus: an empty-panes open that
@@ -799,7 +831,7 @@ pub(crate) fn set_ecosystem_section(state: &mut AppState, section: usize) {
 
 /// Expand / collapse MCP server row `idx` of the Tools section.
 pub(crate) fn toggle_mcp_server(state: &mut AppState, idx: usize) {
-    let servers = crate::collect_mcp_servers(state);
+    let servers = crate::view_model::dashboard::collect_mcp_servers(state);
     if let Some(name) = servers.get(idx)
         && !state.mcp_expanded_servers.remove(name)
     {
@@ -931,7 +963,7 @@ pub(crate) fn handle_title_edit_key(state: &mut AppState, key: KeyEvent) {
             return;
         };
         state.active_popup = return_to.restore();
-        match handlers::pane::find_session_indices_by_path(state, &path).and_then(
+        match crate::view_model::session::find_session_indices_by_path(state, &path).and_then(
             |(day, sess, idx)| {
                 let s = state.daily_groups.get(day)?.sessions.get(idx)?.clone();
                 Some((s, day, sess))
@@ -1053,7 +1085,7 @@ pub(crate) fn handle_conversation_key(
                     } else {
                         pane.search_input.delete_back();
                     }
-                    ui::on_pane_search_edit(pane);
+                    pane.on_search_edit();
                 }
                 KeyCode::Left => {
                     pane.search_select_all = false;
@@ -1077,7 +1109,7 @@ pub(crate) fn handle_conversation_key(
                         pane.search_input.set(String::new());
                     }
                     pane.search_input.insert_char(c);
-                    ui::on_pane_search_edit(pane);
+                    pane.on_search_edit();
                 }
                 _ => {}
             }
@@ -1123,7 +1155,7 @@ pub(crate) fn handle_conversation_key(
                 state.active_pane_index = Some(target_idx);
             }
         }
-        KeyCode::Char('Q') => crate::close_conversation_view(state),
+        KeyCode::Char('Q') => crate::handlers::dispatch::close_conversation_view(state),
         KeyCode::Char('T') => {
             state.session_list_hidden = !state.session_list_hidden;
         }
@@ -1160,13 +1192,13 @@ pub(crate) fn handle_conversation_key(
             // bar-Esc already cleared matches, and the query text survives
             // intentionally so `/` can restore it.
             if state.search_preview_mode {
-                crate::return_to_search(state);
+                crate::handlers::search::return_to_search(state);
             } else if state.active_pane_index.is_some() {
                 // Esc only ever backs out one level. Moving focus inward is
                 // `Tab` / `1-4`, opening a pane is `C`, closing one is `X`.
                 state.active_pane_index = None;
             } else {
-                crate::close_conversation_view(state);
+                crate::handlers::dispatch::close_conversation_view(state);
             }
         }
         // Pairs with `C` (open a pane). Esc no longer removes panes, so this
@@ -1180,7 +1212,7 @@ pub(crate) fn handle_conversation_key(
             if let Some(idx) = state.active_pane_index {
                 state.panes.remove(idx);
                 if state.panes.is_empty() {
-                    crate::close_conversation_view(state);
+                    crate::handlers::dispatch::close_conversation_view(state);
                 } else {
                     state.active_pane_index = Some(idx.min(state.panes.len() - 1));
                 }
@@ -1230,7 +1262,7 @@ pub(crate) fn handle_conversation_key(
                 // replaces the text, Enter continues from the top.
                 pane.search_select_all = !pane.search_input.text.is_empty();
                 pane.search_current = 0;
-                ui::update_pane_search_matches(pane);
+                pane.update_search_matches();
             }
         }
         // j/k bindings live with the Down/Up arms below
@@ -1518,7 +1550,7 @@ pub(crate) fn handle_conversation_key(
                         .messages
                         .get(start_msg..end_msg.min(pane.messages.len()))?
                         .iter()
-                        .map(ui::extract_message_text)
+                        .map(crate::conversation::extract_message_text)
                         .collect::<Vec<_>>()
                         .join("\n");
                     (!text.is_empty()).then_some(text)
@@ -1547,8 +1579,7 @@ pub(crate) fn handle_conversation_key(
         KeyCode::Char('i') => {
             // Only the open path lives here; closing is owned by the
             // Session Detail popup's own handler (`i`/Esc/q/Enter).
-            state.active_popup = crate::ActivePopup::Detail { back: None };
-            state.session_detail_scroll = 0;
+            state.active_popup = crate::ActivePopup::detail(None);
         }
         // Open the AI summary popup for the focused pane's session, falling back
         // to the list-selected session when no pane has focus. Regenerate / write
@@ -1598,10 +1629,6 @@ pub(crate) fn handle_default_key(
             state.toast("Press q again to quit".to_string());
             state.needs_draw = true;
         }
-        KeyCode::Esc if state.daily_breakdown_open => {
-            state.daily_breakdown_open = false;
-            state.daily_breakdown_scroll = 0;
-        }
         KeyCode::Char('x')
             if state.retention_warning.is_some() && !state.retention_warning_dismissed =>
         {
@@ -1614,7 +1641,8 @@ pub(crate) fn handle_default_key(
             // Pin / unpin the currently-selected Live row — same semantics as
             // Daily's Space handler so the `*` glyph in Live and Daily share
             // a single toggle path.
-            let path = crate::live_selected_session(state).and_then(|s| s.jsonl_path.clone());
+            let path = crate::view_model::live::live_selected_session(state)
+                .and_then(|s| s.jsonl_path.clone());
             if let Some(path) = path {
                 crate::handlers::pane::toggle_pin(state, &path);
             }
@@ -1628,7 +1656,7 @@ pub(crate) fn handle_default_key(
                 crate::LivePaneMode::ActiveOnly => crate::LivePaneMode::PausedOnly,
                 crate::LivePaneMode::PausedOnly => crate::LivePaneMode::Split,
             };
-            let (lo, _) = crate::live_selectable_range(state);
+            let (lo, _) = crate::view_model::live::live_selectable_range(state);
             state.live_selected = lo;
             state.live_scroll = 0;
             state.live_paused_scroll = 0;
@@ -1639,7 +1667,7 @@ pub(crate) fn handle_default_key(
         KeyCode::Enter if state.tab == Tab::Live => {
             // A session too new to be indexed has no detail yet; its
             // transcript is still worth opening.
-            let indexed = crate::live_selected_session(state)
+            let indexed = crate::view_model::live::live_selected_session(state)
                 .and_then(|s| s.jsonl_path.clone())
                 .is_some_and(|p| {
                     crate::handlers::pane::find_indexed_session_by_path(state, &p).is_some()
@@ -1655,7 +1683,7 @@ pub(crate) fn handle_default_key(
         KeyCode::Char(' ') => {
             if state.tab == Tab::Daily
                 && !state.show_conversation
-                && let Some(session) = crate::current_selected_session(state)
+                && let Some(session) = crate::view_model::session::current_selected_session(state)
             {
                 crate::handlers::pane::toggle_pin(state, &session.file_path);
             }
@@ -1674,7 +1702,10 @@ pub(crate) fn handle_default_key(
             // so without this restored queries would render empty until
             // the user touched the input.
             if !state.search_input.text.is_empty() {
-                crate::rerun_search(state, crate::start_content_search);
+                crate::handlers::search::rerun_search(
+                    state,
+                    crate::handlers::search::start_content_search,
+                );
             }
             state.search_mode = true;
             state.search_input.move_end();
@@ -1690,23 +1721,15 @@ pub(crate) fn handle_default_key(
         | KeyCode::Char('2')
         | KeyCode::Char('3')
         | KeyCode::Char('4') => {
-            if state.show_summary() || state.generating_summary {
-                state.clear_summary();
-            }
-            state.active_popup = crate::ActivePopup::None;
-            state.session_detail_override = None;
-            state.session_detail_live_extra = None;
-            state.daily_breakdown_open = false;
-            state.daily_breakdown_scroll = 0;
             // No tab bar is drawn during the initial load (the splash owns
-            // the whole screen), so tab switching is meaningless and would
-            // only decide which view the user lands on when loading ends.
-            // Ignore it entirely — load always resolves onto Dashboard.
+            // the whole screen), so the key only closes popups: load always
+            // resolves onto Dashboard.
             if state.loading {
+                state.switch_tab(state.tab);
                 return false;
             }
             // Order: Dashboard → Live → Daily → Insights.
-            state.tab = match key.code {
+            let next = match key.code {
                 KeyCode::Char('1') => Tab::Dashboard,
                 KeyCode::Char('2') => Tab::Live,
                 KeyCode::Char('3') => Tab::Daily,
@@ -1719,6 +1742,7 @@ pub(crate) fn handle_default_key(
                 },
                 _ => state.tab,
             };
+            state.switch_tab(next);
         }
         KeyCode::Left | KeyCode::Char('h') => {
             if state.tab == Tab::Dashboard {
@@ -1746,20 +1770,13 @@ pub(crate) fn handle_default_key(
             if state.tab == Tab::Dashboard {
                 // The Activity heatmap scrolls inverted: older dates are at top
                 if state.dashboard_panel == crate::DashPanel::Activity {
-                    let scroll = &mut state.dashboard_scroll[crate::DashPanel::Activity];
-                    *scroll = scroll.saturating_add(1);
+                    state.activity_weeks_back = state.activity_weeks_back.saturating_add(1);
+                    state.activity_heatmap_moved = true;
                 } else {
-                    let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
-                    if *scroll > 0 {
-                        *scroll -= 1;
-                    }
+                    crate::view_model::dashboard::step_dashboard_scroll(state, true);
                 }
             } else if state.tab == Tab::Daily {
-                if state.daily_breakdown_open {
-                    if state.daily_breakdown_scroll > 0 {
-                        state.daily_breakdown_scroll -= 1;
-                    }
-                } else if state.daily_panel == DailyPanel::Breakdown {
+                if state.daily_panel == DailyPanel::Breakdown {
                     // Only onto a panel the last frame drew (narrow terminals
                     // hide Activity, short ones both).
                     if state.layout.activity_panel_area.is_some() {
@@ -1774,27 +1791,23 @@ pub(crate) fn handle_default_key(
                     state.daily_panel = DailyPanel::Breakdown;
                 }
             } else if state.tab == Tab::Live {
-                crate::step_live_selection(state, true);
+                crate::view_model::live::step_live_selection(state, true);
+            } else if state.tab == Tab::Insights
+                && state.insights_panel == crate::InsightsPanel::Monthly
+            {
+                step_months_back(state, false);
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
             if state.tab == Tab::Dashboard {
                 if state.dashboard_panel == crate::DashPanel::Activity {
-                    let scroll = &mut state.dashboard_scroll[crate::DashPanel::Activity];
-                    *scroll = scroll.saturating_sub(1);
+                    state.activity_weeks_back = state.activity_weeks_back.saturating_sub(1);
+                    state.activity_heatmap_moved = true;
                 } else {
-                    let max_items = crate::dashboard_max_items(state);
-                    let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
-                    if *scroll + 1 < max_items {
-                        *scroll += 1;
-                    }
+                    crate::view_model::dashboard::step_dashboard_scroll(state, false);
                 }
             } else if state.tab == Tab::Daily {
-                if state.daily_breakdown_open {
-                    if state.daily_breakdown_scroll < state.daily_breakdown_max_scroll {
-                        state.daily_breakdown_scroll += 1;
-                    }
-                } else if state.daily_panel == DailyPanel::Activity {
+                if state.daily_panel == DailyPanel::Activity {
                     state.daily_panel = DailyPanel::Breakdown;
                 } else if state.daily_panel == DailyPanel::Breakdown {
                     // Back down from the panel to the first session.
@@ -1810,7 +1823,11 @@ pub(crate) fn handle_default_key(
                     }
                 }
             } else if state.tab == Tab::Live {
-                crate::step_live_selection(state, false);
+                crate::view_model::live::step_live_selection(state, false);
+            } else if state.tab == Tab::Insights
+                && state.insights_panel == crate::InsightsPanel::Monthly
+            {
+                step_months_back(state, true);
             }
         }
         KeyCode::Enter
@@ -1820,22 +1837,16 @@ pub(crate) fn handle_default_key(
         }
         KeyCode::Enter => {
             if state.tab == Tab::Daily {
-                // Enter opens the focused panel's detail, as on Dashboard; an
-                // open Breakdown closes on it like on Esc.
-                if state.daily_breakdown_open {
-                    state.daily_breakdown_open = false;
-                    state.daily_breakdown_scroll = 0;
-                } else if state.daily_panel == DailyPanel::Breakdown {
-                    state.daily_breakdown_open = true;
-                    state.daily_breakdown_scroll = 0;
+                // Enter opens the focused panel's detail, as on Dashboard.
+                if state.daily_panel == DailyPanel::Breakdown {
+                    state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 0 };
                 } else if state.daily_panel == DailyPanel::Activity {
                     state.active_popup = crate::ActivePopup::DayActivity {
                         scroll: 0,
                         cursor: 0,
                     };
                 } else {
-                    state.active_popup = crate::ActivePopup::Detail { back: None };
-                    state.session_detail_scroll = 0;
+                    state.active_popup = crate::ActivePopup::detail(None);
                 }
             } else if state.tab == Tab::Dashboard {
                 open_dashboard_detail(state);
@@ -1845,7 +1856,7 @@ pub(crate) fn handle_default_key(
         }
         KeyCode::Char('C') if state.tab == Tab::Daily => open_selected_session_in_new_pane(state),
         KeyCode::Char('y') if state.tab == Tab::Daily => {
-            if let Some(session) = crate::current_selected_session(state) {
+            if let Some(session) = crate::view_model::session::current_selected_session(state) {
                 copy_resume_command(state, &session.file_path);
             }
         }
@@ -1860,11 +1871,12 @@ pub(crate) fn handle_default_key(
         KeyCode::Char('s') => {
             if state.tab == Tab::Daily
                 && state.summary_task.is_none()
-                && let Some(session) = crate::current_selected_session(state)
+                && let Some(session) = crate::view_model::session::current_selected_session(state)
             {
                 handlers::tasks::start_session_summary(state, session, false);
             } else if state.tab == Tab::Live && state.summary_task.is_none() {
-                let jsonl = crate::live_selected_session(state).and_then(|s| s.jsonl_path.clone());
+                let jsonl = crate::view_model::live::live_selected_session(state)
+                    .and_then(|s| s.jsonl_path.clone());
                 match jsonl
                     .and_then(|p| crate::handlers::pane::find_indexed_session_by_path(state, &p))
                 {
@@ -1898,12 +1910,13 @@ pub(crate) fn handle_default_key(
         // key the Detail / Summary popups advertise, so it works everywhere
         // a session is selected.
         KeyCode::Char('t') if state.tab == Tab::Daily => {
-            if let Some(session) = crate::current_selected_session(state) {
+            if let Some(session) = crate::view_model::session::current_selected_session(state) {
                 open_title_editor(state, &session, crate::TitleEditReturn::Root);
             }
         }
         KeyCode::Char('t') if state.tab == Tab::Live => {
-            let jsonl = crate::live_selected_session(state).and_then(|s| s.jsonl_path.clone());
+            let jsonl = crate::view_model::live::live_selected_session(state)
+                .and_then(|s| s.jsonl_path.clone());
             if let Some(jsonl) = jsonl {
                 match crate::handlers::pane::find_indexed_session_by_path(state, &jsonl) {
                     Some(session) => {
@@ -1947,7 +1960,7 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
             toggle_mcp_server(state, state.mcp_selected_server);
         }
         KeyCode::Char('o') if mcp_tab_active => {
-            let servers = crate::collect_mcp_servers(state);
+            let servers = crate::view_model::dashboard::collect_mcp_servers(state);
             state.mcp_expanded_servers = servers.into_iter().collect();
         }
         KeyCode::Char('c') if mcp_tab_active => {
@@ -1955,10 +1968,12 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
             state.mcp_selected_tool = None;
         }
         KeyCode::Down | KeyCode::Char('j') if mcp_tab_active => {
-            let servers = crate::collect_mcp_servers(state);
+            let servers = crate::view_model::dashboard::collect_mcp_servers(state);
             let max_server = servers.len().saturating_sub(1);
             let cur_server = servers.get(state.mcp_selected_server);
-            let cur_tool_count = cur_server.map_or(0, |s| crate::mcp_tool_count(state, s));
+            let cur_tool_count = cur_server.map_or(0, |s| {
+                crate::view_model::dashboard::mcp_tool_count(state, s)
+            });
             let cur_expanded = cur_server.is_some_and(|s| state.mcp_expanded_servers.contains(s));
             match state.mcp_selected_tool {
                 None if cur_expanded && cur_tool_count > 0 => {
@@ -1974,10 +1989,10 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
                     }
                 }
             }
-            crate::adjust_mcp_scroll(state, &servers);
+            crate::handlers::mcp_popup::adjust_mcp_scroll(state, &servers);
         }
         KeyCode::Up | KeyCode::Char('k') if mcp_tab_active => {
-            let servers = crate::collect_mcp_servers(state);
+            let servers = crate::view_model::dashboard::collect_mcp_servers(state);
             match state.mcp_selected_tool {
                 Some(0) => {
                     state.mcp_selected_tool = None;
@@ -1991,7 +2006,9 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
                         let new_server = servers.get(state.mcp_selected_server);
                         let expanded =
                             new_server.is_some_and(|s| state.mcp_expanded_servers.contains(s));
-                        let count = new_server.map_or(0, |s| crate::mcp_tool_count(state, s));
+                        let count = new_server.map_or(0, |s| {
+                            crate::view_model::dashboard::mcp_tool_count(state, s)
+                        });
                         state.mcp_selected_tool = if expanded && count > 0 {
                             Some(count - 1)
                         } else {
@@ -2000,7 +2017,7 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
                     }
                 }
             }
-            crate::adjust_mcp_scroll(state, &servers);
+            crate::handlers::mcp_popup::adjust_mcp_scroll(state, &servers);
         }
         KeyCode::Char('s')
             if matches!(
@@ -2025,6 +2042,7 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
             // of the new dataset; otherwise an out-of-range index from the
             // longer (daily) list would silently saturate at the end.
             state.dashboard_scroll[crate::DashPanel::Activity] = 0;
+            state.activity_weeks_back = 0;
         }
         // Costs (0) and Daily-Activity (5) share the active-day date set; toggle
         // filling idle calendar days. Reset scroll for the same reason as `w`.
@@ -2035,23 +2053,22 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
         {
             state.show_empty_days = !state.show_empty_days;
             state.dashboard_scroll[state.dashboard_panel] = 0;
+            if state.dashboard_panel == crate::DashPanel::Activity {
+                state.activity_weeks_back = 0;
+            }
         }
         KeyCode::Up | KeyCode::Char('k') if state.dashboard_scroll[state.dashboard_panel] > 0 => {
             state.dashboard_scroll[state.dashboard_panel] -= 1;
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            let max_items = crate::dashboard_max_items(state);
-            let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
-            if *scroll + 1 < max_items {
-                *scroll += 1;
-            }
+            crate::view_model::dashboard::step_dashboard_scroll(state, false);
         }
         KeyCode::PageUp | KeyCode::Char('u') => {
             let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
             *scroll = scroll.saturating_sub(10);
         }
         KeyCode::PageDown | KeyCode::Char('d') => {
-            let max_items = crate::dashboard_max_items(state);
+            let max_items = crate::view_model::dashboard::dashboard_max_items(state);
             let scroll = &mut state.dashboard_scroll[state.dashboard_panel];
             *scroll = scroll.saturating_add(10).min(max_items.saturating_sub(1));
         }
@@ -2059,7 +2076,7 @@ pub(crate) fn handle_dashboard_detail_key(state: &mut AppState, key: KeyEvent) {
             state.dashboard_scroll[state.dashboard_panel] = 0;
         }
         KeyCode::End | KeyCode::Char('G') => {
-            let max_items = crate::dashboard_max_items(state);
+            let max_items = crate::view_model::dashboard::dashboard_max_items(state);
             state.dashboard_scroll[state.dashboard_panel] = max_items.saturating_sub(1);
         }
         KeyCode::Char(c @ '1'..='4') if state.dashboard_panel == crate::DashPanel::Ecosystem => {
@@ -2147,10 +2164,7 @@ pub(crate) fn open_search_hit(state: &mut AppState, open_conversation_in_pane: f
     state.search_preview_mode = true;
     // The content search keeps running: its hits are there on the way back.
     open_conversation_in_pane(state);
-    // Seed the in-pane search with the free text only: filter
-    // tokens (`filter:` / `project:` / ...) are popup syntax, and
-    // carried over verbatim they'd search for the literal token.
-    let (_, free_text) = crate::search::parse_search_query(&query);
+    let free_text = crate::search::pane_seed(&query);
     if is_content
         && !free_text.is_empty()
         && let Some(pane) = state.active_pane_mut()
@@ -2181,7 +2195,7 @@ pub(crate) fn handle_search_mode_key(
     open_conversation_in_pane: fn(&mut AppState),
 ) {
     match key.code {
-        KeyCode::Esc => crate::close_search(state),
+        KeyCode::Esc => crate::handlers::search::close_search(state),
         KeyCode::Enter if !state.search_results.is_empty() => {
             open_search_hit(state, open_conversation_in_pane);
         }
@@ -2198,7 +2212,7 @@ pub(crate) fn handle_search_mode_key(
                 let draft = state.search_input.text.clone();
                 if let Some(prev) = state.search_history.step_back(&draft) {
                     state.search_input.set(prev);
-                    crate::rerun_search(state, start_content_search);
+                    crate::handlers::search::rerun_search(state, start_content_search);
                 }
             } else if !state.search_results.is_empty() {
                 state.search_selected = state.search_results.len() - 1;
@@ -2209,7 +2223,7 @@ pub(crate) fn handle_search_mode_key(
             if state.search_history.is_browsing() && state.search_selected == 0 {
                 if let Some(next) = state.search_history.step_forward() {
                     state.search_input.set(next);
-                    crate::rerun_search(state, start_content_search);
+                    crate::handlers::search::rerun_search(state, start_content_search);
                 }
                 // step_forward past the newest entry restores the draft and
                 // clears the cursor; the next press lands in the result-nav
@@ -2232,7 +2246,7 @@ pub(crate) fn handle_search_mode_key(
             } else {
                 state.search_input.delete_back();
             }
-            crate::rerun_search(state, start_content_search);
+            crate::handlers::search::rerun_search(state, start_content_search);
         }
         KeyCode::Left => {
             state.search_select_all = false;
@@ -2258,7 +2272,7 @@ pub(crate) fn handle_search_mode_key(
                 state.search_input.set(String::new());
             }
             state.search_input.insert_char(c);
-            crate::rerun_search(state, start_content_search);
+            crate::handlers::search::rerun_search(state, start_content_search);
         }
         _ => {}
     }
@@ -2319,6 +2333,54 @@ mod tests {
 
     fn press(state: &mut AppState, code: KeyCode, mods: KeyModifiers) {
         handle_default_key(state, KeyEvent::new(code, mods), |_| {});
+    }
+
+    // The heatmap steps by week, older on ↑, and leaves the detail to follow.
+    #[test]
+    fn heatmap_keys_step_weeks_and_flag_the_detail_to_follow() {
+        let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+        state.tab = Tab::Dashboard;
+        state.dashboard_panel = crate::DashPanel::Activity;
+        press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(state.activity_weeks_back, 2);
+        assert!(state.activity_heatmap_moved);
+        assert_eq!(
+            state.dashboard_scroll[crate::DashPanel::Activity],
+            0,
+            "detail rows untouched"
+        );
+        state.activity_heatmap_moved = false;
+        press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(state.activity_weeks_back, 1);
+        assert!(state.activity_heatmap_moved);
+    }
+
+    // `z` in the Costs detail leaves the Activity heatmap where it was.
+    #[test]
+    fn z_in_the_costs_detail_keeps_the_heatmap_week() {
+        let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+        state.tab = Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::DashboardDetail;
+        state.dashboard_panel = crate::DashPanel::Costs;
+        state.activity_weeks_back = 3;
+        handle_dashboard_detail_key(&mut state, KeyEvent::from(KeyCode::Char('z')));
+        assert!(state.show_empty_days);
+        assert_eq!(state.activity_weeks_back, 3);
+    }
+
+    #[test]
+    fn q_closes_the_breakdown_before_it_quits() {
+        let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+        let q = |state: &mut AppState| {
+            crate::handlers::dispatch::dispatch_key(state, KeyEvent::from(KeyCode::Char('q')))
+        };
+        state.tab = Tab::Daily;
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 3 };
+        assert!(!q(&mut state));
+        assert!(!state.show_daily_breakdown() && !state.ctrl_c_pressed);
+        assert!(!q(&mut state), "the first press quit");
+        assert!(q(&mut state), "the second press did not quit");
     }
 
     fn detail_key(state: &mut AppState, code: KeyCode) {
@@ -2476,8 +2538,10 @@ mod tests {
             vec![under_cursor.clone()],
         )]);
         let shown = make_session("shown", None, None);
-        state.session_detail_override = Some(shown.clone());
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::Detail(crate::state::DetailPopup {
+            session: Some(Box::new(shown.clone())),
+            ..Default::default()
+        });
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Char(' ')));
         assert!(state.pins.is_pinned(&shown.file_path));
         assert!(!state.pins.is_pinned(&under_cursor.file_path));
@@ -2496,7 +2560,7 @@ mod tests {
         pane.file_path = Some(in_pane.file_path.clone());
         state.panes = vec![pane];
         state.active_pane_index = Some(0);
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Char(' ')));
         assert!(state.pins.is_pinned(&in_pane.file_path));
         assert!(!state.pins.is_pinned(&under_cursor.file_path));
@@ -2585,7 +2649,7 @@ mod tests {
             .collect();
         state.active_pane_index = Some(1);
         state.panes[3].loading = true;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Enter));
         assert!(state.show_detail(), "a loading pane holds the open");
         assert!(
@@ -2645,16 +2709,16 @@ mod tests {
         assert_eq!(state.daily_panel, DailyPanel::Breakdown);
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert!(
-            state.daily_breakdown_open,
+            state.show_daily_breakdown(),
             "Enter opens the focused breakdown"
         );
-        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!state.daily_breakdown_open, "and closes it again");
+        handle_daily_breakdown_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(!state.show_daily_breakdown(), "and closes it again");
         press(&mut state, KeyCode::Char('j'), KeyModifiers::NONE);
         assert_eq!(state.daily_panel, DailyPanel::Sessions);
         assert_eq!(state.selected_session, 0);
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!state.daily_breakdown_open);
+        assert!(!state.show_daily_breakdown());
         assert!(
             state.show_detail(),
             "sessions focus opens the session detail"
@@ -2662,7 +2726,7 @@ mod tests {
         assert!(!state.show_conversation);
         state.active_popup = crate::ActivePopup::None;
         press(&mut state, KeyCode::Char('b'), KeyModifiers::NONE);
-        assert!(!state.daily_breakdown_open);
+        assert!(!state.show_daily_breakdown());
         press(&mut state, KeyCode::Char('i'), KeyModifiers::NONE);
         assert!(!state.show_detail(), "Enter is the one key for the detail");
     }
@@ -2705,7 +2769,11 @@ mod tests {
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert!(state.show_detail());
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Esc));
-        assert_eq!(state.active_popup, crate::ActivePopup::None);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::None),
+            "{:?}",
+            state.active_popup
+        );
     }
 
     // The Activity popup picks a session row with ↑↓ (kept on the rows);
@@ -2736,7 +2804,8 @@ mod tests {
             state.show_detail(),
             "Enter opens the detail, not the transcript"
         );
-        let shown = crate::current_selected_session(&state).map(|s| s.file_path);
+        let shown =
+            crate::view_model::session::current_selected_session(&state).map(|s| s.file_path);
         assert_eq!(
             shown,
             Some(late_path.clone()),
@@ -2768,7 +2837,7 @@ mod tests {
         // Reopening a transcript a pane already shows focuses it, not a reload.
         state.panes[0].loading = false;
         state.show_conversation = false;
-        state.active_popup = crate::ActivePopup::Detail { back: None };
+        state.active_popup = crate::ActivePopup::detail(None);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Enter));
         assert!(state.show_conversation);
         assert_eq!(state.panes.len(), 1);
@@ -2855,11 +2924,27 @@ mod tests {
             cursor: 0,
         };
         handle_project_detail_key(&mut state, KeyEvent::from(KeyCode::Esc));
-        assert_eq!(state.active_popup, crate::ActivePopup::DashboardDetail);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::DashboardDetail),
+            "{:?}",
+            state.active_popup
+        );
         assert!(state.project_detail_path().is_empty());
     }
 
     fn noop(_: &mut AppState) {}
+
+    // A tab key drops a summary still generating for the tab it leaves.
+    #[test]
+    fn a_tab_key_drops_a_summary_in_progress() {
+        let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
+        state.generating_summary = true;
+        state.summary_content = "partial".to_string();
+        handle_default_key(&mut state, KeyEvent::from(KeyCode::Char('3')), noop);
+        assert!(state.tab == Tab::Daily);
+        assert!(!state.generating_summary);
+        assert!(state.summary_content.is_empty());
+    }
 
     #[test]
     fn tab_switch_ignored_while_loading() {
@@ -2907,12 +2992,16 @@ mod tests {
         state.active_popup = crate::ActivePopup::TitleEdit {
             input: crate::TextInput::default(),
             path: std::path::PathBuf::from("/tmp/x.jsonl"),
-            return_to: crate::TitleEditReturn::Detail(None),
+            return_to: crate::TitleEditReturn::Detail(crate::state::DetailPopup::default()),
         };
         handle_title_edit_key(&mut state, KeyEvent::from(KeyCode::Esc));
-        assert_eq!(
-            state.active_popup,
-            crate::ActivePopup::Detail { back: None }
+        assert!(
+            matches!(
+                state.active_popup,
+                crate::ActivePopup::Detail(crate::state::DetailPopup { back: None, .. })
+            ),
+            "{:?}",
+            state.active_popup
         );
 
         // A successful save restores the Summary popup for a Summary opener.
@@ -3132,8 +3221,8 @@ mod tests {
             KeyEvent::from(KeyCode::Char('C')),
             noop,
             noop,
-            crate::get_conv_session_file,
-            crate::get_conv_session_count,
+            crate::view_model::session::get_conv_session_file,
+            crate::view_model::session::get_conv_session_count,
         );
         assert_eq!(state.panes.len(), 2, "a duplicate pane was opened");
         assert_eq!(
@@ -3239,7 +3328,9 @@ mod tests {
         }
         handle_search_mode_key(&mut state, KeyEvent::from(KeyCode::Enter), noop, opener);
         let pane = &state.panes[0];
-        assert_eq!(pane.search_input.text, "scheduler race");
+        // Free words are OR'd, so a hit need not hold them side by side: the
+        // pane looks for the first one, which `pane_seed` covers in full.
+        assert_eq!(pane.search_input.text, "scheduler");
         assert!(pane.search_mode);
         // Seeded text was not typed by the user: it opens "selected" so the
         // first keypress replaces it instead of appending.
@@ -3280,7 +3371,7 @@ mod tests {
         state.search_mode = true;
         state.search_input.set("old".to_string());
         state.search_select_all = true;
-        let kind = crate::paste_into_active_input(&mut state, "new");
+        let kind = crate::handlers::dispatch::paste_into_active_input(&mut state, "new");
         assert_eq!(kind, Some(crate::InputKind::Search));
         assert_eq!(state.search_input.text, "new");
 
@@ -3293,7 +3384,7 @@ mod tests {
         pane.search_select_all = true;
         state.panes = vec![pane];
         state.active_pane_index = Some(0);
-        let kind = crate::paste_into_active_input(&mut state, "xy");
+        let kind = crate::handlers::dispatch::paste_into_active_input(&mut state, "xy");
         assert_eq!(kind, Some(crate::InputKind::PaneSearch));
         assert_eq!(state.panes[0].search_input.text, "xy");
     }
@@ -3408,8 +3499,8 @@ mod tests {
                 KeyEvent::from(code),
                 noop,
                 noop,
-                crate::handlers::pane::get_conv_session_file,
-                crate::handlers::pane::get_conv_session_count,
+                crate::view_model::session::get_conv_session_file,
+                crate::view_model::session::get_conv_session_count,
             );
         }
         fn detail(state: &mut AppState, code: KeyCode) {
@@ -3464,7 +3555,7 @@ mod tests {
                 |s| {
                     s.tab = Tab::Daily;
                     s.selected_session = 1;
-                    s.active_popup = crate::ActivePopup::Detail { back: None };
+                    s.active_popup = crate::ActivePopup::detail(None);
                 },
                 detail,
             ),
@@ -3539,11 +3630,11 @@ mod tests {
         pane.message_lines = vec![(0, 0), (1, 1), (2, 2), (3, 3)];
         pane.search_saved_scroll = Some((0, 1));
         pane.search_input.set("needle".into());
-        ui::on_pane_search_edit(&mut pane);
+        pane.on_search_edit();
         assert_eq!(pane.search_matches[pane.search_current].0, 2);
         pane.search_saved_scroll = Some((0, 3));
         pane.search_input.set("hay".into());
-        ui::on_pane_search_edit(&mut pane);
+        pane.on_search_edit();
         assert_eq!(
             pane.search_matches[pane.search_current].0, 1,
             "wraps to the top"
@@ -3588,8 +3679,8 @@ mod tests {
             KeyEvent::from(KeyCode::Char('C')),
             noop,
             noop,
-            crate::handlers::pane::get_conv_session_file,
-            crate::handlers::pane::get_conv_session_count,
+            crate::view_model::session::get_conv_session_file,
+            crate::view_model::session::get_conv_session_count,
         );
         assert_eq!(state.panes.len(), 2);
         assert!(
@@ -3644,9 +3735,12 @@ mod tests {
         state.live_past_sessions = vec![row("past-a"), row("past-b")];
         state.live_view_snapshot_offset = 1;
         state.conv_list_mode = ConvListMode::Live;
-        assert_eq!(crate::handlers::pane::get_conv_session_count(&state), 2);
         assert_eq!(
-            crate::handlers::pane::get_conv_session_file(&state, 1),
+            crate::view_model::session::get_conv_session_count(&state),
+            2
+        );
+        assert_eq!(
+            crate::view_model::session::get_conv_session_file(&state, 1),
             Some(std::path::PathBuf::from("/tmp/past-b.jsonl"))
         );
     }
@@ -3807,17 +3901,18 @@ mod tests {
     #[test]
     fn a_project_rows_enter_opens_its_detail_and_esc_returns() {
         let mut state = project_detail_state();
-        let rows: Vec<std::path::PathBuf> = crate::ui::project_session_rows(&state, "proj")
-            .iter()
-            .map(|(_, s)| s.file_path.clone())
-            .collect();
+        let rows: Vec<std::path::PathBuf> =
+            crate::view_model::projects::project_session_rows(&state, "proj")
+                .iter()
+                .map(|(_, s)| s.file_path.clone())
+                .collect();
         handle_project_detail_key(&mut state, KeyEvent::from(KeyCode::Char('j')));
         handle_project_detail_key(&mut state, KeyEvent::from(KeyCode::Char('j')));
         handle_project_detail_key(&mut state, KeyEvent::from(KeyCode::Enter));
         assert!(state.show_detail());
         let shown = state
-            .session_detail_override
-            .as_ref()
+            .detail_popup()
+            .and_then(|d| d.session.as_ref())
             .map(|s| s.file_path.clone());
         assert_eq!(
             shown,
@@ -3896,14 +3991,14 @@ mod tests {
     #[test]
     fn session_detail_supports_page_and_edge_keys() {
         let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
-        state.active_popup = crate::ActivePopup::Detail { back: None };
-        state.session_detail_scroll = 5;
+        state.active_popup = crate::ActivePopup::detail(None);
+        state.set_session_detail_scroll(5);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::PageDown));
-        assert_eq!(state.session_detail_scroll, 15);
+        assert_eq!(state.session_detail_scroll(), 15);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Home));
-        assert_eq!(state.session_detail_scroll, 0);
+        assert_eq!(state.session_detail_scroll(), 0);
         handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::End));
-        assert_eq!(state.session_detail_scroll, usize::MAX);
+        assert_eq!(state.session_detail_scroll(), usize::MAX);
     }
 
     #[test]
@@ -3924,16 +4019,20 @@ mod tests {
         // body scroll so the new panel starts at its top.
         let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
         state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 5 };
-        state.insights_panel = 0;
+        state.insights_panel = crate::InsightsPanel::Metrics;
         handle_insights_detail_key(&mut state, KeyEvent::from(KeyCode::Char('h')));
         assert_eq!(
             state.insights_panel,
-            crate::ui::INSIGHTS_PANELS - 1,
+            crate::InsightsPanel::Monthly,
             "left from the first panel wraps to the last"
         );
         assert_eq!(state.insights_detail_scroll(), 0, "switch resets scroll");
         handle_insights_detail_key(&mut state, KeyEvent::from(KeyCode::Char('l')));
-        assert_eq!(state.insights_panel, 0, "right from last panel wraps to 0");
+        assert_eq!(
+            state.insights_panel,
+            crate::InsightsPanel::Metrics,
+            "right from the last panel wraps to the first"
+        );
     }
 
     fn filter_popup(selected: usize, input_mode: bool, text: &str) -> crate::ActivePopup {
@@ -4028,7 +4127,11 @@ mod tests {
         let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
         state.active_popup = filter_popup(custom_idx, true, "2026");
         handle_filter_popup_key(&mut state, KeyEvent::from(KeyCode::Enter));
-        assert_eq!(state.active_popup, crate::ActivePopup::None);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::None),
+            "{:?}",
+            state.active_popup
+        );
         let expected = PeriodFilter::Custom(
             chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), // lint-ok: date-literal
             Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()), // lint-ok: date-literal
@@ -4059,7 +4162,11 @@ mod tests {
         assert!(!state.filter_input_mode());
         assert_eq!(state.filter_input().unwrap().text, "");
         handle_filter_popup_key(&mut state, KeyEvent::from(KeyCode::Esc));
-        assert_eq!(state.active_popup, crate::ActivePopup::None);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::None),
+            "{:?}",
+            state.active_popup
+        );
     }
 
     fn state_with_projects(n: usize) -> AppState {
@@ -4187,7 +4294,11 @@ mod tests {
         };
         handle_project_popup_key(&mut state, KeyEvent::from(KeyCode::Enter));
         assert_eq!(state.project_filter, None, "row 0 = All clears the filter");
-        assert_eq!(state.active_popup, crate::ActivePopup::None);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::None),
+            "{:?}",
+            state.active_popup
+        );
     }
 
     #[test]
@@ -4233,7 +4344,11 @@ mod tests {
             return_to: crate::TitleEditReturn::Root,
         };
         handle_title_edit_key(&mut state, KeyEvent::from(KeyCode::Esc));
-        assert_eq!(state.active_popup, crate::ActivePopup::None);
+        assert!(
+            matches!(state.active_popup, crate::ActivePopup::None),
+            "{:?}",
+            state.active_popup
+        );
         assert!(state.toast_message.is_none(), "no save/error toast on Esc");
     }
 
@@ -4280,7 +4395,7 @@ mod tests {
             ),
             (
                 "session_detail",
-                crate::ActivePopup::Detail { back: None },
+                crate::ActivePopup::detail(None),
                 handle_session_detail_key,
             ),
         ];
@@ -4293,12 +4408,37 @@ mod tests {
                 let mut state = crate::test_helpers::helpers::make_test_app_state(Vec::new());
                 state.active_popup = popup.clone();
                 handler(&mut state, KeyEvent::from(code));
-                assert_eq!(
-                    state.active_popup,
-                    crate::ActivePopup::None,
+                assert!(
+                    matches!(state.active_popup, crate::ActivePopup::None),
                     "{name} must close on {code:?}"
                 );
             }
         }
+    }
+
+    // The breakdown holds the keys like the Activity popup: the day steps
+    // under it, and the tab's own keys wait until it closes.
+    #[test]
+    fn the_breakdown_steps_the_day_and_holds_the_tabs_keys() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 1, d).unwrap(); // lint-ok: date-literal
+        let groups = [day(2), day(1)]
+            .into_iter()
+            .map(|date| crate::test_helpers::helpers::make_daily_group(date, Vec::new()))
+            .collect();
+        let mut state = crate::test_helpers::helpers::make_test_app_state(groups);
+        state.tab = Tab::Daily;
+        state.active_popup = crate::ActivePopup::DailyBreakdown { scroll: 4 };
+        crate::handlers::dispatch::dispatch_key(&mut state, KeyEvent::from(KeyCode::Left));
+        assert_eq!(state.selected_day, 1);
+        assert_eq!(
+            state.daily_breakdown_scroll(),
+            0,
+            "the new day from its top"
+        );
+        for c in ['/', 'f', '2'] {
+            crate::handlers::dispatch::dispatch_key(&mut state, KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert!(state.show_daily_breakdown() && !state.search_mode);
+        assert!(state.tab == Tab::Daily);
     }
 }
