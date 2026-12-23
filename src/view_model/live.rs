@@ -63,7 +63,7 @@ pub(crate) fn live_row(state: &AppState, idx: usize) -> Option<&LiveSession> {
     }
 }
 
-/// Re-order `live_active` by the tier its glyph shows (busy, today, older),
+/// Re-order `live_active` by the tier its glyph shows,
 /// then by that same last activity: discovery orders by the transcript's
 /// mtime, which a subagent or an attachment touches without a turn.
 pub(crate) fn sort_active_by_recency(state: &mut AppState) {
@@ -72,14 +72,11 @@ pub(crate) fn sort_active_by_recency(state: &mut AppState) {
     // One transcript lookup per row, not per comparison.
     active.sort_by_cached_key(|s| {
         let last = live_session_last_activity(state, s, now);
-        let tier: u8 = if s.status.as_deref() == Some("busy") {
-            0
-        } else if crate::infrastructure::live_sessions::is_today(last, now) {
-            1
-        } else {
-            2
-        };
-        (tier, std::cmp::Reverse(last), s.session_id.clone())
+        (
+            s.tier(last, now),
+            std::cmp::Reverse(last),
+            s.session_id.clone(),
+        )
     });
     state.live_active = active;
 }

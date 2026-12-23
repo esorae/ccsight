@@ -224,7 +224,7 @@ pub(super) fn draw_split_session_list(
                     time_or_date: time_label,
                     project_short: label_for(&cwd_str),
                     summary,
-                    is_recent: is_active && s.status.as_deref() == Some("busy"),
+                    is_recent: is_active && s.is_busy(),
                     is_pinned: pinned,
                     is_continued,
                 }
@@ -1444,26 +1444,31 @@ pub(super) fn render_conversation_lines(
 
         let mut line_count: usize = 0;
         let max_lines: usize = 100;
+        let cut_marker = || {
+            Line::from(Span::styled(
+                format!("  … message continues past {max_lines} lines"),
+                Style::default().fg(theme::PLACEHOLDER),
+            ))
+        };
 
-        for block in &msg.blocks {
+        'blocks: for block in &msg.blocks {
             if line_count >= max_lines {
-                push_line!(Line::from(Span::styled(
-                    "  ... (truncated)".to_string(),
-                    Style::default().fg(theme::PLACEHOLDER),
-                )));
+                push_line!(cut_marker());
                 break;
             }
 
             match block {
                 ConversationBlock::Text(text) => {
+                    // One line past the cap tells a cut text from one that fits.
                     let (hl_lines, hl_flags) = render_text_with_highlighting(
                         text,
                         content_width,
-                        max_lines.saturating_sub(line_count),
+                        (max_lines + 1).saturating_sub(line_count),
                     );
                     for (hl_line, flag) in hl_lines.into_iter().zip(hl_flags) {
                         if line_count >= max_lines {
-                            break;
+                            push_line!(cut_marker());
+                            break 'blocks;
                         }
                         lines.push(hl_line);
                         wrap_flags.push(flag);

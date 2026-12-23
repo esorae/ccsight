@@ -13,6 +13,7 @@ pub use crate::tokens::TokenStats;
 pub use grouping::*;
 pub use pricing::*;
 pub use stats::{CacheStats, ProjectStats, Stats};
+pub(crate) use stats::{human_prompt_text, is_human_prompt};
 pub use tool_category::*;
 
 /// The first cwd whose official slug matches the transcript's parent dir

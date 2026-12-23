@@ -39,6 +39,8 @@ struct SessionMeta {
     kind: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    waiting_for: Option<String>,
     /// Unix ms timestamp.
     #[serde(default)]
     started_at: Option<u64>,
@@ -60,6 +62,8 @@ pub struct LiveSession {
     /// or the `--resume <slug>` argument.
     pub name: Option<String>,
     pub status: Option<String>,
+    /// What a `waiting` session is blocked on, such as a permission prompt.
+    pub waiting_for: Option<String>,
     pub pid: u32,
     pub started_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
@@ -73,6 +77,48 @@ pub struct LiveSession {
     /// Powers the post-restart "I had this open before reboot" hint via
     /// a `⟳` glyph.
     pub was_recently_live: bool,
+}
+
+/// A running session's place in the Live list, first shown first: its glyph,
+/// its sort order, the header counts and MCP's `status` all read this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveTier {
+    Waiting,
+    Busy,
+    Today,
+    Older,
+}
+
+/// What a running session's process says it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTurn<'a> {
+    Busy,
+    /// Blocked until the user answers, on what Claude Code names.
+    Waiting(&'a str),
+    Idle,
+}
+
+impl LiveSession {
+    pub fn turn(&self) -> LiveTurn<'_> {
+        match self.status.as_deref() {
+            Some("busy") => LiveTurn::Busy,
+            Some("waiting") => LiveTurn::Waiting(self.waiting_for.as_deref().unwrap_or("input")),
+            _ => LiveTurn::Idle,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.turn() == LiveTurn::Busy
+    }
+
+    pub fn tier(&self, last: DateTime<Utc>, now: DateTime<Utc>) -> LiveTier {
+        match self.turn() {
+            LiveTurn::Waiting(_) => LiveTier::Waiting,
+            LiveTurn::Busy => LiveTier::Busy,
+            LiveTurn::Idle if is_today(last, now) => LiveTier::Today,
+            LiveTurn::Idle => LiveTier::Older,
+        }
+    }
 }
 
 /// Slugify a path exactly like Claude Code names `~/.claude/projects/`
@@ -133,6 +179,34 @@ fn is_process_alive(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Whether the process holding `meta.pid` is the one that wrote `meta`. A
+/// file outlives a killed session, and the OS hands its pid to a new process,
+/// which then started after the session did. Unknown start times pass.
+fn is_same_process(meta: &SessionMeta, process_start_secs: Option<u64>) -> bool {
+    const CLOCK_SLACK_SECS: u64 = 60;
+    match (meta.started_at, process_start_secs) {
+        (Some(session_ms), Some(process)) => process <= session_ms / 1000 + CLOCK_SLACK_SECS,
+        _ => true,
+    }
+}
+
+/// Start time (Unix seconds) of each of `pids` still running.
+fn process_starts(pids: &[u32]) -> std::collections::HashMap<u32, u64> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let Ok(mut sys) = System::new() else {
+        return std::collections::HashMap::new();
+    };
+    let pids: Vec<sysinfo::Pid> = pids.iter().map(|p| sysinfo::Pid::from_u32(*p)).collect();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        false,
+        ProcessRefreshKind::nothing(),
+    );
+    pids.iter()
+        .filter_map(|p| Some((p.as_u32(), sys.process(*p)?.start_time())))
+        .collect()
+}
+
 fn jsonl_path_for(cwd: &Path, session_id: &str) -> Option<PathBuf> {
     Some(locate_jsonl(
         &super::claude_projects_dir()?,
@@ -168,6 +242,33 @@ fn mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp(duration.as_secs() as i64, duration.subsec_nanos())
 }
 
+/// The session of the nearest `claude` above this process: a tool server it
+/// launched learns which conversation is calling it.
+pub fn calling_session_id() -> Option<String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let dir = claude_sessions_dir()?;
+    let mut sys = System::new().ok()?;
+    let mut pid = sysinfo::get_current_pid().ok()?;
+    // A launcher may sit between `claude` and this process; a few hops cover it.
+    for _ in 0..8 {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing(),
+        );
+        pid = sys.process(pid)?.parent()?;
+        let meta = std::fs::read_to_string(dir.join(format!("{}.json", pid.as_u32())))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok());
+        if let Some(meta) = meta
+            && is_same_process(&meta, process_starts(&[meta.pid]).get(&meta.pid).copied())
+        {
+            return Some(meta.session_id);
+        }
+    }
+    None
+}
+
 /// Enumerate live sessions from Claude Code's session metadata directory.
 /// Returns sessions whose PID is verifiably alive (stale files are skipped).
 pub fn discover_live() -> Vec<LiveSession> {
@@ -177,19 +278,17 @@ pub fn discover_live() -> Vec<LiveSession> {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let metas: Vec<SessionMeta> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .collect();
+    let starts = process_starts(&metas.iter().map(|m| m.pid).collect::<Vec<_>>());
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_str::<SessionMeta>(&raw) else {
-            continue;
-        };
-        if !is_process_alive(meta.pid) {
+    for meta in metas {
+        if !is_process_alive(meta.pid) || !is_same_process(&meta, starts.get(&meta.pid).copied()) {
             continue;
         }
         // Defensive: Claude Code subagents share their parent's PID and so
@@ -210,6 +309,7 @@ pub fn discover_live() -> Vec<LiveSession> {
             cwd: meta.cwd,
             name: meta.name,
             status: meta.status,
+            waiting_for: meta.waiting_for,
             pid: meta.pid,
             started_at: meta.started_at.and_then(unix_ms_to_utc),
             updated_at: meta.updated_at.and_then(unix_ms_to_utc),
@@ -218,8 +318,6 @@ pub fn discover_live() -> Vec<LiveSession> {
             was_recently_live: false,
         });
     }
-    // Tier 1: status — busy first, then today (touched today), then older.
-    // Tier 2: age descending within each tier.
     let zero_ts = DateTime::<Utc>::UNIX_EPOCH;
     let now = chrono::Utc::now();
     out.sort_by_key(|s| {
@@ -228,14 +326,7 @@ pub fn discover_live() -> Vec<LiveSession> {
             .or(s.updated_at)
             .or(s.started_at)
             .unwrap_or(zero_ts);
-        let tier: u8 = if s.status.as_deref() == Some("busy") {
-            0
-        } else if is_today(ts, now) {
-            1
-        } else {
-            2
-        };
-        (tier, std::cmp::Reverse(ts))
+        (s.tier(ts, now), std::cmp::Reverse(ts))
     });
     out
 }
@@ -340,6 +431,7 @@ pub fn discover_recently_paused(
                 cwd,
                 name: None,
                 status: None,
+                waiting_for: None,
                 pid: 0,
                 started_at: None,
                 updated_at: None,
@@ -391,6 +483,24 @@ mod tests {
     // The transcript stays under the launch dir's slug while the pid's cwd
     // follows a `cd`: an ancestor's slug, then any project holding the id,
     // and the cwd's own slug only when nothing is on disk yet.
+    // A killed session leaves its file behind; the process later given its pid
+    // started after that session did.
+    #[test]
+    fn a_reused_pid_is_not_the_session_that_had_it() {
+        let meta: SessionMeta = serde_json::from_str(
+            r#"{"pid": 1, "sessionId": "s", "cwd": "/", "startedAt": 1000000000}"#,
+        )
+        .unwrap();
+        let session_secs = 1_000_000;
+        assert!(is_same_process(&meta, Some(session_secs - 7)));
+        assert!(!is_same_process(&meta, Some(session_secs + 3600)));
+        assert!(is_same_process(&meta, None));
+        let me = std::process::id();
+        let started = process_starts(&[me])[&me];
+        let now = Utc::now().timestamp() as u64;
+        assert!(started <= now && now - started < 86_400, "Unix seconds");
+    }
+
     #[test]
     fn a_live_transcript_is_found_after_its_session_changed_directory() {
         let projects = std::env::temp_dir().join(format!("ccsight-locate-{}", std::process::id()));
@@ -469,6 +579,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 0,
             started_at: None,
             updated_at: None,

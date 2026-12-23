@@ -1148,7 +1148,7 @@ fn draw_tool_usage(frame: &mut Frame, area: Rect, state: &mut AppState, selected
     let mut alerts: Vec<(String, Color)> = Vec::new();
     if pricing_gap > 0 {
         alerts.push((
-            format!("! pricing gap: {pricing_gap} models ($0 計上)"),
+            format!("! pricing gap: {pricing_gap} models (counted as $0)"),
             theme::WARNING,
         ));
     }
@@ -1647,13 +1647,14 @@ pub(crate) fn costs_header_lines(
         }
     }
     let mut model_costs: Vec<(String, f64)> = model_cost_mtd.into_iter().collect();
-    model_costs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    model_costs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut model_line: Vec<Span> = vec![Span::styled(
         "  Top models  ",
         Style::default().fg(theme::LABEL),
     )];
-    if mtd_cost > 0.0 && !model_costs.is_empty() {
+    // An unpriced model adds no cost yet was used: only an empty list is idle.
+    if !model_costs.is_empty() {
         for (i, (name, cost)) in model_costs.iter().take(3).enumerate() {
             let pct_str = crate::text::format_pct_f64(*cost, mtd_cost);
             let unpriced = model_unpriced_mtd.contains(name);
@@ -1702,13 +1703,13 @@ pub(crate) fn costs_header_lines(
         }
     }
     let mut project_costs: Vec<(String, f64)> = project_cost_mtd.into_iter().collect();
-    project_costs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    project_costs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut project_line: Vec<Span> = vec![Span::styled(
         "  Top projects ",
         Style::default().fg(theme::LABEL),
     )];
-    if mtd_cost > 0.0 && !project_costs.is_empty() {
+    if !project_costs.is_empty() {
         for (i, (name, cost)) in project_costs.iter().take(3).enumerate() {
             let pct_str = crate::text::format_pct_f64(*cost, mtd_cost);
             let unpriced = project_unpriced_mtd.contains(name);
@@ -1747,8 +1748,8 @@ pub(crate) fn costs_header_lines(
 }
 
 /// Daily/Weekly Activity header — streak / this-week / WoW / dow dist.
-/// Anchors on the calendar week of `today` (injected for test purity;
-/// callers pass `Local::now().date_naive()`).
+/// Anchors on the week of the view's last day; `today` is injected for test
+/// purity (callers pass `Local::now().date_naive()`).
 pub(crate) fn activity_header_lines(
     state: &AppState,
     today: chrono::NaiveDate,
@@ -1757,18 +1758,37 @@ pub(crate) fn activity_header_lines(
 
     use crate::aggregator::buckets::week_start;
 
-    let this_week_start = week_start(today);
+    let last_day = state.view_end(today);
+    let this_week_start = week_start(last_day);
     let prev_week_start = this_week_start - chrono::Duration::days(7);
+    let week_name = if last_day == today {
+        "This week".to_string()
+    } else {
+        format!("Week of {}", this_week_start.format("%m-%d"))
+    };
 
-    // Streak: walk backwards from today, counting days that had work tokens.
-    let active_dates: std::collections::HashSet<NaiveDate> = state
-        .daily_groups
+    // Streak: walk backwards from the view's last day, counting days that had
+    // work tokens. A period bounds the view, not the streak that runs into it.
+    let groups = if state.period_filter.date_range() == (None, None) {
+        &state.daily_groups
+    } else {
+        &state.original_daily_groups
+    };
+    let in_project = |name: &String| state.project_filter.as_ref().is_none_or(|p| p == name);
+    let active_dates: std::collections::HashSet<NaiveDate> = groups
         .iter()
-        .filter(|g| g.sessions.iter().any(|s| s.work_tokens() > 0))
+        .filter(|g| {
+            let mut sessions = g.sessions.iter();
+            sessions.any(|s| s.work_tokens() > 0 && in_project(&s.project_name))
+        })
         .map(|g| g.date)
         .collect();
     let mut streak = 0u64;
-    let mut check = today;
+    let mut check = last_day;
+    // Today is still open: until its first use, the streak stands at yesterday.
+    if last_day == today && !active_dates.contains(&today) {
+        check -= chrono::Duration::days(1);
+    }
     while active_dates.contains(&check) {
         streak += 1;
         check -= chrono::Duration::days(1);
@@ -1829,7 +1849,10 @@ pub(crate) fn activity_header_lines(
                 .fg(theme::PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" · This week ", Style::default().fg(theme::LABEL)),
+        Span::styled(
+            format!(" · {week_name} "),
+            Style::default().fg(theme::LABEL),
+        ),
         Span::styled(
             crate::format_number(this_tokens),
             Style::default().fg(theme::PRIMARY),
@@ -1844,7 +1867,11 @@ pub(crate) fn activity_header_lines(
     let dow_max = dow_tokens.iter().copied().max().unwrap_or(1).max(1);
     let dow_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let mut dow_line: Vec<Span> = vec![Span::styled(
-        "  Day-of-week (all-time)  ",
+        if state.period_filter.date_range() == (None, None) {
+            "  Day-of-week (all-time)  "
+        } else {
+            "  Day-of-week (this view)  "
+        },
         Style::default().fg(theme::LABEL),
     )];
     for (i, name) in dow_names.iter().enumerate() {
@@ -1881,7 +1908,7 @@ pub(crate) fn activity_header_lines(
         .max_by_key(|(name, v)| (**v, std::cmp::Reverse(name.as_str())))
         .map(|(name, count)| (name.clone(), *count));
     let mut top_line: Vec<Span> = vec![Span::styled(
-        "  This week  ",
+        format!("  {week_name}  "),
         Style::default().fg(theme::LABEL),
     )];
     if let Some((name, tokens)) = top_project {
@@ -2965,11 +2992,7 @@ fn model_table_line(
         Span::styled(if selected { " ▶ " } else { "   " }, bg.fg(theme::PRIMARY)),
         Span::styled(
             format!("{name:<MODEL_NAME_W$}"),
-            bg.fg(if row.unknown {
-                theme::WARNING
-            } else {
-                super::model_color(row.name)
-            }),
+            bg.fg(super::model_color(row.name)),
         ),
     ];
     for c in cols {
@@ -3653,14 +3676,7 @@ fn detail_panel_ecosystem(state: &mut AppState, ctx: PanelCtx) -> (String, Vec<L
             let bar_color = Color::Rgb(r, g, b); // lint-ok: raw-rgb — rgb_from_table output
             let display_name = super::truncate_with_ellipsis(group, group_name_width);
             let sessions = if agg.is_builtin {
-                // Sum of distinct sessions across built-in tool keys is
-                // misleading (sessions overlap), so prefer the per-tool
-                // max as a coarse "how active the group is" signal.
-                agg.tools
-                    .iter()
-                    .map(|(k, _)| state.stats.tool_sessions.get(*k).copied().unwrap_or(0))
-                    .max()
-                    .unwrap_or(0)
+                state.stats.sessions_using_builtin
             } else {
                 state
                     .stats
@@ -4642,6 +4658,28 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
         assert!(text.contains("Opus 4.1"), "{text}");
+    }
+
+    // A missing price marks the cost alone: a name in the warning amber would
+    // read as a Fable row.
+    #[test]
+    fn an_unpriced_model_keeps_its_family_color_in_the_table() {
+        let tokens = crate::aggregator::TokenStats::default();
+        for name in ["Opus 9", "Fable 9", "other-model"] {
+            let row = super::ModelRow {
+                name,
+                work: 1,
+                tokens: &tokens,
+                cost: 0.0,
+                unknown: true,
+                sessions: 1,
+                last_used: None,
+            };
+            let line = super::model_table_line(&row, &[super::ModelCol::Cost], 1, 1.0, false);
+            assert_eq!(line.spans[1].style.fg, Some(crate::ui::model_color(name)));
+            assert!(line.spans[2].content.contains("$?"), "{name}");
+            assert_eq!(line.spans[2].style.fg, Some(crate::ui::theme::WARNING));
+        }
     }
 
     // A history longer than the wide columns hold packs them, still reaching

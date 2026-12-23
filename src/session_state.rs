@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::domain::{ContentBlock, EntryType, LogEntry, MessageContent, Role};
+use crate::infrastructure::live_sessions::LiveTurn;
 
 /// What the last meaningful conversation entry implies about the turn position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +33,7 @@ pub enum TailKind {
 pub enum SessionState {
     /// Busy, or alive-but-not-idle-long-enough, or cleanly exited — no action.
     Active,
-    /// Alive and idle: Claude finished / awaits approval, left unattended.
+    /// Alive and blocked on the user, or finished and left unattended.
     AwaitingInput,
     /// Alive and idle: Claude should be producing output but isn't.
     Stalled,
@@ -42,7 +43,11 @@ pub enum SessionState {
     ExitedUnfinished,
 }
 
-/// Classify a `User` / `Assistant` entry's tail position. A failed tool result
+/// The note Claude Code leaves when the user stops a turn.
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+/// Classify a `User` / `Assistant` entry's tail position. A user row nobody
+/// typed (command output, injected text) is `Empty`: it moves no turn. A failed tool result
 /// (`is_error: true`) is deliberately NOT an error — Claude Code emits those
 /// constantly for recoverable failures (Edit retry, non-zero Bash); true errors
 /// are `type:system, level:error`, handled in `read_tail_kind`.
@@ -71,8 +76,12 @@ pub fn classify_entry(e: &LogEntry) -> TailKind {
         Role::User => {
             if has_tool_result {
                 TailKind::ToolResult
-            } else {
+            } else if crate::aggregator::is_human_prompt(e) {
                 TailKind::UserMessage
+            } else if e.is_compact_summary || msg.content.extract_text().starts_with(INTERRUPTED) {
+                TailKind::AssistantEnd
+            } else {
+                TailKind::Empty
             }
         }
         Role::Unknown => TailKind::Empty,
@@ -85,16 +94,18 @@ pub fn classify_entry(e: &LogEntry) -> TailKind {
 /// real turn position. The window grows until it holds a complete line so a
 /// single entry larger than it (e.g. a big `tool_result`) can't blank the tail.
 pub fn read_tail_kind(path: &Path) -> TailKind {
-    let Some(text) = read_tail(path, 64 * 1024, |lines| !lines.is_empty()) else {
-        return TailKind::Empty;
-    };
-    let lines: Vec<&str> = text.lines().collect();
+    read_tail(path, 64 * 1024, |lines| tail_kind(lines).is_some())
+        .and_then(|text| tail_kind(&text.lines().collect::<Vec<_>>()))
+        .unwrap_or(TailKind::Empty)
+}
+
+fn tail_kind(lines: &[&str]) -> Option<TailKind> {
     for line in lines.iter().rev() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<LogEntry>(line) else {
+        let Some(entry) = crate::parser::JsonlParser::parse_line(line, usize::MAX) else {
             continue;
         };
         match entry.entry_type {
@@ -102,15 +113,18 @@ pub fn read_tail_kind(path: &Path) -> TailKind {
             // hard-error signal; other system levels (suggestion/info/warning)
             // are noise and skipped.
             EntryType::System if entry.level.as_deref() == Some("error") => {
-                return TailKind::Error;
+                return Some(TailKind::Error);
             }
-            EntryType::User | EntryType::Assistant => return classify_entry(&entry),
+            EntryType::User | EntryType::Assistant => match classify_entry(&entry) {
+                TailKind::Empty => continue,
+                kind => return Some(kind),
+            },
             // Metadata / non-error system / summary / attachment rows: skip so a
             // resume-title append or a hook note can't mask the real turn tail.
             _ => continue,
         }
     }
-    TailKind::Empty
+    None
 }
 
 /// The whole lines at the end of `path`: a window grown from `initial` until
@@ -229,11 +243,11 @@ pub fn cache_state(tail: &CacheTail, now: chrono::DateTime<chrono::Utc>) -> Cach
 }
 
 /// Decide a session's intervention state from on-disk signals. Pure: the
-/// caller supplies `alive` (PID verified), `busy` (Claude's `status` field),
+/// caller supplies `alive` (PID verified), `turn` (Claude's `status` field),
 /// `idle_secs` (now − jsonl mtime), the `idle_threshold`, and the `tail`.
 pub fn classify_state(
     alive: bool,
-    busy: bool,
+    turn: LiveTurn,
     idle_secs: u64,
     idle_threshold: u64,
     tail: TailKind,
@@ -242,16 +256,21 @@ pub fn classify_state(
         // A process that's gone only matters if it stopped mid-task; a clean
         // turn-end is a normal close, not an alert.
         return match tail {
-            TailKind::ToolPending | TailKind::UserMessage | TailKind::Error => {
-                SessionState::ExitedUnfinished
-            }
+            TailKind::ToolPending
+            | TailKind::ToolResult
+            | TailKind::UserMessage
+            | TailKind::Error => SessionState::ExitedUnfinished,
             _ => SessionState::Active,
         };
     }
     // Busy (responding) or not-yet-idle means Claude is still working — even
     // through a `system` error it may be auto-retrying — so don't alert yet.
-    if busy || idle_secs < idle_threshold {
-        return SessionState::Active;
+    match turn {
+        // Claude Code itself says it is blocked, so no idle window applies.
+        LiveTurn::Waiting(_) => return SessionState::AwaitingInput,
+        LiveTurn::Busy => return SessionState::Active,
+        LiveTurn::Idle if idle_secs < idle_threshold => return SessionState::Active,
+        LiveTurn::Idle => {}
     }
     match tail {
         TailKind::AssistantEnd | TailKind::ToolPending => SessionState::AwaitingInput,
@@ -279,21 +298,26 @@ impl SessionState {
 /// derive the same state from the same signals.
 pub fn live_state(
     alive: bool,
-    busy: bool,
+    turn: LiveTurn,
     idle_secs: u64,
     idle_threshold: u64,
     jsonl_path: Option<&Path>,
 ) -> (SessionState, TailKind) {
     let tail = jsonl_path.map_or(TailKind::Empty, read_tail_kind);
     (
-        classify_state(alive, busy, idle_secs, idle_threshold, tail),
+        classify_state(alive, turn, idle_secs, idle_threshold, tail),
         tail,
     )
 }
 
 /// Human-readable reason for an alert state.
-pub fn reason_for(state: SessionState, tail: TailKind, idle_secs: u64) -> String {
+pub fn reason_for(state: SessionState, turn: LiveTurn, tail: TailKind, idle_secs: u64) -> String {
     let mins = idle_secs / 60;
+    if state == SessionState::AwaitingInput
+        && let LiveTurn::Waiting(on) = turn
+    {
+        return format!("waiting for you: {on}");
+    }
     match state {
         SessionState::AwaitingInput => match tail {
             TailKind::ToolPending => format!("tool call awaiting approval; idle {mins}m"),
@@ -435,6 +459,29 @@ mod tests {
         assert_eq!(classify_entry(&failed_tool), TailKind::ToolResult);
     }
 
+    // What the harness writes with the user's role is not the user waiting: a
+    // stopped turn is theirs to resume, and command output moves no turn.
+    #[test]
+    fn a_user_row_nobody_typed_does_not_make_claude_owe_a_reply() {
+        let user = |extra: &str, text: &str| {
+            format!(r#"{{"type":"user"{extra},"message":{{"role":"user","content":"{text}"}}}}"#)
+        };
+        let done = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#;
+        let asked = user("", "please fix it");
+        let ends = |last: &str, before: &str| tail_kind(&[before, last]);
+        let stopped = user("", "[Request interrupted by user]");
+        assert_eq!(ends(&stopped, &asked), Some(TailKind::AssistantEnd));
+        let recap = user(
+            r#","isCompactSummary":true"#,
+            "This session is being continued",
+        );
+        assert_eq!(ends(&recap, &asked), Some(TailKind::AssistantEnd));
+        let output = user("", "<local-command-stdout>Bye!</local-command-stdout>");
+        assert_eq!(ends(&output, done), Some(TailKind::AssistantEnd));
+        assert_eq!(ends(&output, &asked), Some(TailKind::UserMessage));
+        assert_eq!(tail_kind(&[&output]), None);
+    }
+
     #[test]
     fn read_tail_system_error_is_error_but_recoverable_failure_is_not() {
         let dir = std::env::temp_dir().join(format!("ccsight-state-err-{}", std::process::id()));
@@ -514,59 +561,71 @@ mod tests {
         // Busy with an error tail → Active: Claude may be auto-retrying (this
         // is the recoverable-failure false-positive the gate fixes).
         assert_eq!(
-            classify_state(true, true, 0, t, TailKind::Error),
+            classify_state(true, LiveTurn::Busy, 0, t, TailKind::Error),
             SessionState::Active
         );
         // Alive, error tail, idle below threshold → still Active (may recover).
         assert_eq!(
-            classify_state(true, false, t - 1, t, TailKind::Error),
+            classify_state(true, LiveTurn::Idle, t - 1, t, TailKind::Error),
             SessionState::Active
         );
         // Alive, error tail, idle past threshold → unrecovered Error.
         assert_eq!(
-            classify_state(true, false, t, t, TailKind::Error),
+            classify_state(true, LiveTurn::Idle, t, t, TailKind::Error),
             SessionState::Error
         );
         // Busy → Active even when idle counter is high (mtime lag).
         assert_eq!(
-            classify_state(true, true, 9999, t, TailKind::AssistantEnd),
+            classify_state(true, LiveTurn::Busy, 9999, t, TailKind::AssistantEnd),
             SessionState::Active
         );
         // Alive, idle below threshold → Active.
         assert_eq!(
-            classify_state(true, false, t - 1, t, TailKind::AssistantEnd),
+            classify_state(true, LiveTurn::Idle, t - 1, t, TailKind::AssistantEnd),
             SessionState::Active
         );
         // Alive, idle past threshold, turn ended → AwaitingInput.
         assert_eq!(
-            classify_state(true, false, t, t, TailKind::AssistantEnd),
+            classify_state(true, LiveTurn::Idle, t, t, TailKind::AssistantEnd),
             SessionState::AwaitingInput
         );
         // Alive, idle, tool awaiting approval → AwaitingInput.
         assert_eq!(
-            classify_state(true, false, t + 1, t, TailKind::ToolPending),
+            classify_state(true, LiveTurn::Idle, t + 1, t, TailKind::ToolPending),
             SessionState::AwaitingInput
         );
         // Alive, idle, Claude owes output → Stalled.
         assert_eq!(
-            classify_state(true, false, t + 1, t, TailKind::UserMessage),
+            classify_state(true, LiveTurn::Idle, t + 1, t, TailKind::UserMessage),
             SessionState::Stalled
         );
         assert_eq!(
-            classify_state(true, false, t + 1, t, TailKind::ToolResult),
+            classify_state(true, LiveTurn::Idle, t + 1, t, TailKind::ToolResult),
             SessionState::Stalled
+        );
+        // Blocked on the user → AwaitingInput at once, and the reason says on what.
+        let waiting = LiveTurn::Waiting("permission prompt");
+        let state = classify_state(true, waiting, 0, t, TailKind::ToolPending);
+        assert_eq!(state, SessionState::AwaitingInput);
+        assert_eq!(
+            reason_for(state, waiting, TailKind::ToolPending, 0),
+            "waiting for you: permission prompt"
         );
         // Dead process mid-task → ExitedUnfinished; clean end → Active.
         assert_eq!(
-            classify_state(false, false, 10, t, TailKind::ToolPending),
+            classify_state(false, LiveTurn::Idle, 10, t, TailKind::ToolPending),
             SessionState::ExitedUnfinished
         );
         assert_eq!(
-            classify_state(false, false, 10, t, TailKind::UserMessage),
+            classify_state(false, LiveTurn::Idle, 10, t, TailKind::UserMessage),
             SessionState::ExitedUnfinished
         );
         assert_eq!(
-            classify_state(false, false, 10, t, TailKind::AssistantEnd),
+            classify_state(false, LiveTurn::Idle, 10, t, TailKind::ToolResult),
+            SessionState::ExitedUnfinished
+        );
+        assert_eq!(
+            classify_state(false, LiveTurn::Idle, 10, t, TailKind::AssistantEnd),
             SessionState::Active
         );
     }
@@ -589,6 +648,22 @@ mod tests {
         std::fs::write(&path, contents).unwrap();
         assert_eq!(read_tail_kind(&path), TailKind::AssistantEnd);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_prompt_typed_mid_turn_leaves_claude_owing_a_reply() {
+        let reply = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#;
+        let queued = |mode: &str| {
+            format!(
+                r#"{{"type":"attachment","attachment":{{"type":"queued_command","commandMode":"{mode}","prompt":"one more"}}}}"#
+            )
+        };
+        let tail = |row: &str| tail_kind(&[reply, row]);
+        assert_eq!(tail(&queued("prompt")), Some(TailKind::UserMessage));
+        assert_eq!(
+            tail(&queued("task-notification")),
+            Some(TailKind::AssistantEnd)
+        );
     }
 
     #[test]
@@ -620,11 +695,11 @@ mod tests {
         )
         .unwrap();
         // Alive, not busy, idle past threshold, assistant turn ended → awaiting.
-        let (state, tail) = live_state(true, false, 700, 600, Some(&path));
+        let (state, tail) = live_state(true, LiveTurn::Idle, 700, 600, Some(&path));
         assert_eq!(state, SessionState::AwaitingInput);
         assert_eq!(tail, TailKind::AssistantEnd);
         // No path → Empty tail → Active.
-        let (state2, tail2) = live_state(true, false, 700, 600, None);
+        let (state2, tail2) = live_state(true, LiveTurn::Idle, 700, 600, None);
         assert_eq!(tail2, TailKind::Empty);
         assert_eq!(state2, SessionState::Active);
         std::fs::remove_dir_all(&dir).ok();
@@ -694,17 +769,23 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
-        // classify_state totality + busy/fresh→Active invariant.
+        // Waiting always needs the user; busy or fresh never does.
         #[test]
         fn classify_state_invariants(
             alive in any::<bool>(),
-            busy in any::<bool>(),
+            turn in prop_oneof![
+                Just(LiveTurn::Busy),
+                Just(LiveTurn::Waiting("permission prompt")),
+                Just(LiveTurn::Idle),
+            ],
             idle in any::<u64>(),
             thr in any::<u64>(),
             tail in arb_tail(),
         ) {
-            let s = classify_state(alive, busy, idle, thr, tail);
-            if alive && (busy || idle < thr) {
+            let s = classify_state(alive, turn, idle, thr, tail);
+            if alive && matches!(turn, LiveTurn::Waiting(_)) {
+                prop_assert_eq!(s, SessionState::AwaitingInput);
+            } else if alive && (turn == LiveTurn::Busy || idle < thr) {
                 prop_assert_eq!(s, SessionState::Active);
             }
         }

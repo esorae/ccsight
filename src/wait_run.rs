@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::infrastructure::live_sessions::{LiveSession, LiveTurn};
 use crate::session_state::{SessionState, live_state, reason_for};
 
 const POLL_SECS: u64 = 5;
@@ -78,7 +79,7 @@ fn resolve_session(root: &Path, prefix: &str) -> Result<PathBuf, String> {
 /// waiting forever.
 fn verdict(
     alive: bool,
-    busy: bool,
+    turn: LiveTurn,
     idle_secs: u64,
     jsonl_path: &Path,
 ) -> Option<(&'static str, String)> {
@@ -86,18 +87,20 @@ fn verdict(
     // The fresh-mtime defer applies to dead sessions too: it absorbs the
     // startup race where the wait begins before the pid file appears
     // (alive reads false while the transcript is seconds old).
-    if busy || idle_secs < IDLE_THRESHOLD_SECS {
+    // A session blocked on the user fires at once.
+    let blocked = alive && matches!(turn, LiveTurn::Waiting(_));
+    if !blocked && (turn == LiveTurn::Busy || idle_secs < IDLE_THRESHOLD_SECS) {
         return None;
     }
     let (state, tail) = live_state(
         alive,
-        busy,
+        turn,
         idle_secs,
         IDLE_THRESHOLD_SECS,
         Some(jsonl_path),
     );
     if state != SessionState::Active {
-        return Some((state.as_str(), reason_for(state, tail, idle_secs)));
+        return Some((state.as_str(), reason_for(state, turn, tail, idle_secs)));
     }
     if !alive {
         return Some((
@@ -111,21 +114,18 @@ fn verdict(
 /// One full poll: a vanished transcript (retention cleanup, manual delete)
 /// means there is nothing left to wait on, so it fires `ended` rather than
 /// polling a nonexistent file forever.
-fn poll_verdict(alive: bool, busy: bool, jsonl_path: &Path) -> Option<(&'static str, String)> {
+fn poll_verdict(alive: bool, turn: LiveTurn, jsonl_path: &Path) -> Option<(&'static str, String)> {
     let Some(idle_secs) = idle_secs_of(jsonl_path) else {
         return Some(("ended", "session file no longer exists".to_string()));
     };
-    verdict(alive, busy, idle_secs, jsonl_path)
+    verdict(alive, turn, idle_secs, jsonl_path)
 }
 
-/// Look up the session's live process (pid verified) and busy flag.
-fn probe_live(session_id: &str) -> (bool, bool) {
-    let live = crate::infrastructure::live_sessions::discover_live();
-    live.iter()
+/// The session's live process, its pid verified.
+fn probe_live(session_id: &str) -> Option<LiveSession> {
+    crate::infrastructure::live_sessions::discover_live()
+        .into_iter()
         .find(|s| s.session_id == session_id)
-        .map_or((false, false), |s| {
-            (s.is_live, s.status.as_deref() == Some("busy"))
-        })
 }
 
 /// `None` when the file is gone (stat failed); a clock skew that puts the
@@ -157,8 +157,11 @@ pub(crate) fn run_wait(prefix: &str) -> std::io::Result<()> {
         .to_string();
 
     loop {
-        let (alive, busy) = probe_live(&session_id);
-        if let Some((label, reason)) = poll_verdict(alive, busy, &jsonl) {
+        let live = probe_live(&session_id);
+        let (alive, turn) = live
+            .as_ref()
+            .map_or((false, LiveTurn::Idle), |s| (s.is_live, s.turn()));
+        if let Some((label, reason)) = poll_verdict(alive, turn, &jsonl) {
             println!("{label}\t{session_id}\t{reason}");
             return Ok(());
         }
@@ -211,27 +214,32 @@ mod tests {
         let pending = write_jsonl(&root, "p", "s2", TOOL_PENDING);
 
         // Alive + busy → keep waiting regardless of idle.
-        assert!(verdict(true, true, 9999, &ended).is_none());
+        assert!(verdict(true, LiveTurn::Busy, 9999, &ended).is_none());
+        // Alive + blocked on the user → fires without an idle window.
+        let blocked = LiveTurn::Waiting("permission prompt");
+        let (label, reason) = verdict(true, blocked, 0, &pending).unwrap();
+        assert_eq!(label, "awaiting_input");
+        assert!(reason.contains("permission prompt"), "{reason}");
         // Alive + fresh mtime → keep waiting.
-        assert!(verdict(true, false, IDLE_THRESHOLD_SECS - 1, &ended).is_none());
+        assert!(verdict(true, LiveTurn::Idle, IDLE_THRESHOLD_SECS - 1, &ended).is_none());
         // Alive + idle + turn ended → awaiting_input fires.
-        let (label, reason) = verdict(true, false, IDLE_THRESHOLD_SECS, &ended).unwrap();
+        let (label, reason) = verdict(true, LiveTurn::Idle, IDLE_THRESHOLD_SECS, &ended).unwrap();
         assert_eq!(label, "awaiting_input");
         assert!(!reason.is_empty());
         // Dead + mid-task tail → exited fires.
-        let (label, _) = verdict(false, false, IDLE_THRESHOLD_SECS, &pending).unwrap();
+        let (label, _) = verdict(false, LiveTurn::Idle, IDLE_THRESHOLD_SECS, &pending).unwrap();
         assert_eq!(label, "exited");
         // Dead + clean end → `ended` (a scoped wait must not wait forever).
-        let (label, _) = verdict(false, false, IDLE_THRESHOLD_SECS, &ended).unwrap();
+        let (label, _) = verdict(false, LiveTurn::Idle, IDLE_THRESHOLD_SECS, &ended).unwrap();
         assert_eq!(label, "ended");
         // Dead + fresh mtime → defer for EVERY tail, including mid-task ones:
         // this is the pid-file startup race, not a crashed session.
-        assert!(verdict(false, false, IDLE_THRESHOLD_SECS - 1, &ended).is_none());
-        assert!(verdict(false, false, IDLE_THRESHOLD_SECS - 1, &pending).is_none());
+        assert!(verdict(false, LiveTurn::Idle, IDLE_THRESHOLD_SECS - 1, &ended).is_none());
+        assert!(verdict(false, LiveTurn::Idle, IDLE_THRESHOLD_SECS - 1, &pending).is_none());
         // Busy / fresh defers must not touch the file at all.
         let gone = root.join("p").join("missing.jsonl");
-        assert!(verdict(true, true, 9999, &gone).is_none());
-        assert!(verdict(false, false, 0, &gone).is_none());
+        assert!(verdict(true, LiveTurn::Busy, 9999, &gone).is_none());
+        assert!(verdict(false, LiveTurn::Idle, 0, &gone).is_none());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -241,7 +249,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let path = write_jsonl(&root, "p", "s1", ASSISTANT_END);
         std::fs::remove_file(&path).unwrap();
-        let (label, reason) = poll_verdict(false, false, &path).unwrap();
+        let (label, reason) = poll_verdict(false, LiveTurn::Idle, &path).unwrap();
         assert_eq!(label, "ended");
         assert!(reason.contains("no longer exists"));
         std::fs::remove_dir_all(&root).ok();

@@ -104,7 +104,8 @@ const PRICES: &[(&str, f64, f64, f64, f64, f64)] = &[
     ("claude-fable-5", 10.0, 50.0, 12.5, 20.0, 1.0),
     // Offered through Project Glasswing, so it can appear in real data.
     ("claude-mythos-5", 10.0, 50.0, 12.5, 20.0, 1.0),
-    // Opus / Sonnet 5.5 reads bill at 0.05x base.
+    // Opus / Sonnet 5.6 and 5.5 reads bill at 0.05x base.
+    ("claude-opus-5-6", 4.0, 20.0, 5.0, 8.0, 0.20),
     ("claude-opus-5-5", 4.0, 20.0, 5.0, 8.0, 0.20),
     ("claude-opus-5", 5.0, 25.0, 6.25, 10.0, 0.50),
     ("claude-opus-4-8", 5.0, 25.0, 6.25, 10.0, 0.50),
@@ -113,6 +114,7 @@ const PRICES: &[(&str, f64, f64, f64, f64, f64)] = &[
     ("claude-opus-4-5", 5.0, 25.0, 6.25, 10.0, 0.50),
     ("claude-opus-4-1", 15.0, 75.0, 18.75, 30.0, 1.50),
     ("claude-opus-4", 15.0, 75.0, 18.75, 30.0, 1.50),
+    ("claude-sonnet-5-6", 2.0, 10.0, 2.50, 4.0, 0.10),
     // Reads before the cut sit in `VARIANTS`.
     ("claude-sonnet-5-5", 2.0, 10.0, 2.50, 4.0, 0.10),
     // Below Sonnet 4.6: its launch rate is its standard rate.
@@ -145,6 +147,7 @@ const VARIANTS: &[(&str, &str, &str, Applies, f64, f64, f64, f64, f64)] = &[
     // A model without a row here runs a fast request at standard speed.
     ("claude-fable-5-2", "fast", "fast mode", is_fast, 16.0, 80.0, 20.0, 32.0, 0.40),
     ("claude-mythos-5-2", "fast", "fast mode", is_fast, 16.0, 80.0, 20.0, 32.0, 0.40),
+    ("claude-opus-5-6", "fast", "fast mode", is_fast, 8.0, 40.0, 10.0, 16.0, 0.40),
     ("claude-opus-5-5", "fast", "fast mode", is_fast, 8.0, 40.0, 10.0, 16.0, 0.40),
     ("claude-opus-5", "fast", "fast mode", is_fast, 10.0, 50.0, 12.5, 20.0, 1.0),
     ("claude-opus-4-8", "fast", "fast mode", is_fast, 10.0, 50.0, 12.5, 20.0, 1.0),
@@ -438,7 +441,7 @@ impl CostCalculator {
         }
 
         let mut costs: Vec<(String, f64)> = aggregated.into_iter().collect();
-        costs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        costs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         costs
     }
 
@@ -770,6 +773,31 @@ mod tests {
             pricing_key("claude-sonnet-5-5", &u, None),
             "claude-sonnet-5-5"
         );
+    }
+
+    #[test]
+    fn opus_and_sonnet_5_6_bill_at_their_published_rates() {
+        let fast = crate::domain::Usage {
+            speed: Some("fast".to_string()),
+            ..usage(1, 0, 0, 1)
+        };
+        let opus = (4.0, 20.0, 5.0, 8.0, 0.20);
+        let sonnet = (2.0, 10.0, 2.50, 4.0, 0.10);
+        for (id, want, want_fast, name) in [
+            (
+                "claude-opus-5-6",
+                opus,
+                (8.0, 40.0, 10.0, 16.0, 0.40),
+                "Opus 5.6",
+            ),
+            ("claude-sonnet-5-6", sonnet, sonnet, "Sonnet 5.6"),
+        ] {
+            for id in [id.to_string(), format!("{id}[1m]")] {
+                assert_eq!(rates(&id), want, "{id}");
+                assert_eq!(rates(&pricing_key(&id, &fast, None)), want_fast, "{id}");
+                assert_eq!(normalize_model_name(&id), name);
+            }
+        }
     }
 
     #[test]
@@ -1436,6 +1464,7 @@ mod tests {
             "claude-mythos-5-1",
             "claude-fable-5",
             "claude-mythos-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
@@ -1444,6 +1473,7 @@ mod tests {
             "claude-opus-4-5",
             "claude-opus-4-1",
             "claude-opus-4",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-sonnet-4-6",

@@ -307,17 +307,18 @@ fn draw_insights_weekly(
 const WEEK_COL_W: usize = 7;
 
 /// The trailing `n` weeks as columns: cost and token bars, then the week's
-/// Monday, cost, tokens and change against the week before. The current week
-/// is still under way, so it reads `so far` instead of a change.
+/// Monday, cost, tokens and change against the week before. A last week that
+/// is not whole has no change: `so far` while under way, `-` when cut off.
 fn week_trend_lines(
     state: &AppState,
-    today: chrono::NaiveDate,
+    last_day: chrono::NaiveDate,
     n: usize,
     height: usize,
     indent: &'static str,
 ) -> Vec<Line<'static>> {
     let weeks =
-        crate::aggregator::trailing_weeks(&state.daily_groups, &state.daily_costs, today, n);
+        crate::aggregator::trailing_weeks(&state.daily_groups, &state.daily_costs, last_day, n);
+    let under_way = last_day == chrono::Local::now().date_naive();
     let heights = share_heights(
         &weeks.iter().map(|w| w.cost).collect::<Vec<_>>(),
         &weeks.iter().map(|w| w.tokens).collect::<Vec<_>>(),
@@ -353,9 +354,10 @@ fn week_trend_lines(
             format!("{:^col$}", crate::format_number(w.tokens)),
             Style::default().fg(theme::TOKENS),
         ));
-        let change = if i + 1 == weeks.len() {
+        let is_last = i + 1 == weeks.len();
+        let change = if is_last && under_way {
             "so far".to_string()
-        } else if i == 0 {
+        } else if i == 0 || (is_last && last_day.succ_opt() != Some(end)) {
             "-".to_string()
         } else {
             vs_average(w.cost, weeks[i - 1].cost)
@@ -526,7 +528,8 @@ fn month_cost_span(state: &AppState, month: &str, cost: f64, width: usize) -> Sp
     )
 }
 
-/// Cost and tokens per month over the trailing twelve, idle months included,
+/// Cost and tokens per month over the trailing twelve, or since the first
+/// active month if that is later; idle months in between are included,
 /// so the panel, the detail popup and each month's `vs avg` share one figure
 /// however much older history the popup can scroll to.
 fn trailing_year_average(
@@ -534,7 +537,11 @@ fn trailing_year_average(
     monthly_costs: &std::collections::BTreeMap<String, f64>,
     monthly_tokens: &std::collections::BTreeMap<String, u64>,
 ) -> (f64, u64) {
-    let window = months_in_view(state, trailing_n_months(monthly_costs, 12));
+    let first = state
+        .first_active_day()
+        .map(|d| d.format("%Y-%m").to_string());
+    let mut window = months_in_view(state, trailing_n_months(monthly_costs, 12));
+    window.retain(|(m, _)| first.as_ref().is_some_and(|f| m >= f));
     if window.is_empty() {
         return (0.0, 0);
     }
@@ -632,8 +639,7 @@ fn this_month_spans(
 fn draw_insights_monthly(frame: &mut Frame, area: Rect, state: &mut AppState) {
     let monthly_costs = super::aggregate_monthly_costs(&state.daily_costs);
     let monthly_tokens = super::aggregate_monthly_tokens(&state.daily_groups);
-    // The average stays the trailing year's (divided by 12, idle months too),
-    // however many months the panel shows.
+    // The average stays the trailing year's, however many months are shown.
     let (avg_monthly, avg_monthly_tokens) =
         trailing_year_average(state, &monthly_costs, &monthly_tokens);
     let col_width = 7usize;
@@ -1942,7 +1948,9 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
                 (Weekday::Sun, "Sunday"),
             ];
 
-            let today_date = state.view_end(chrono::Local::now().date_naive());
+            let now_date = chrono::Local::now().date_naive();
+            let today_date = state.view_end(now_date);
+            let ends_today = today_date == now_date;
             let today_weekday = today_date.weekday();
             let first_date = state.daily_groups.last().map_or(today_date, |g| g.date);
             let weekday_avg =
@@ -1960,7 +1968,7 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
                 let ratio = avg as f64 / max_weekly as f64;
                 let filled = (ratio * bar_width as f64).round() as usize;
                 let pct = crate::text::format_pct(avg, total_weekly);
-                let is_today = *wd == today_weekday;
+                let is_today = ends_today && *wd == today_weekday;
                 let marker = if is_today { "▶" } else { " " };
                 let intensity = theme::bar_intensity(ratio);
                 let bar_color = theme::primary_with_intensity(intensity);
@@ -1987,13 +1995,13 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             lines.push(Line::from(""));
             let avg_daily_tokens = state.stats.total_tokens.work_tokens() / calendar_days as u64;
             if max_avg > 0 {
-                let max_label = weekdays
-                    .iter()
-                    .find(|(wd, _)| *wd == max_day)
-                    .map_or("?", |(_, l)| *l);
                 lines.push(Line::from(vec![
                     Span::styled(" Most active: ", Style::default().fg(theme::LABEL)),
-                    Span::styled(max_label, Style::default().fg(theme::SUCCESS).bold()),
+                    // The full name of a long weekday would overrun a narrow popup.
+                    Span::styled(
+                        max_day.to_string(),
+                        Style::default().fg(theme::SUCCESS).bold(),
+                    ),
                     Span::styled("  avg: ", Style::default().fg(theme::LABEL)),
                     Span::styled(
                         format!("{}/day", crate::format_number(avg_daily_tokens)),
@@ -2026,7 +2034,7 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             )));
             lines.extend(weekday_hour_lines(
                 state,
-                today_date,
+                now_date,
                 popup_width.saturating_sub(3) as usize,
             ));
         }
@@ -2038,7 +2046,9 @@ pub(super) fn draw_insights_detail_popup(frame: &mut Frame, area: Rect, state: &
             // the inline panel's 12-month minimum (with zero months filled
             // when data is sparse) and still surfaces older history when the
             // user has more than 12 months of data.
-            let window_size = monthly_costs.len().max(12);
+            // Counted on the calendar: `monthly_costs` skips idle months.
+            let first_month = monthly_costs.keys().next();
+            let window_size = first_month.map_or(1, |m| months_since(m)).max(12);
             let trailing_window =
                 months_in_view(state, trailing_n_months(&monthly_costs, window_size));
             let all_months: Vec<(&String, &f64)> =
@@ -2662,6 +2672,7 @@ pub(crate) fn metric_per_day(
 ) -> Vec<(chrono::NaiveDate, Option<f64>)> {
     let by_date: std::collections::HashMap<chrono::NaiveDate, &crate::aggregator::DailyGroup> =
         state.daily_groups.iter().map(|g| (g.date, g)).collect();
+    let first = state.first_active_day();
     (0..days)
         .rev()
         .map(|offset| {
@@ -2669,7 +2680,7 @@ pub(crate) fn metric_per_day(
             // A zero denominator is "not computable", never zero — it stays
             // `None` regardless of how absent days are treated.
             let value = match by_date.get(&date) {
-                _ if !state.view_covers(date, today) => None,
+                _ if !state.view_covers(date, today) || first.is_none_or(|f| date < f) => None,
                 Some(g) => {
                     let v = sample(g);
                     (v.den > 0.0).then(|| v.num / v.den)
@@ -2786,6 +2797,27 @@ mod tests {
 
     // A view that does not hold the month to date has no `this mo` to show:
     // its running figure and forecast would count only the filtered days.
+    #[test]
+    fn the_monthly_average_starts_at_the_first_active_month() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let today = chrono::Local::now().date_naive();
+        let day = |d| {
+            let s = make_session_with_tokens("p", 1000, 1000, "claude-opus-4-8");
+            make_daily_group(d, vec![s])
+        };
+        let average = |first: chrono::NaiveDate| {
+            let state =
+                crate::test_helpers::helpers::make_test_app_state(vec![day(today), day(first)]);
+            let costs =
+                std::collections::BTreeMap::from([(today.format("%Y-%m").to_string(), 12.0)]);
+            super::trailing_year_average(&state, &costs, &Default::default()).0
+        };
+        assert_eq!(average(today), 12.0);
+        let two_back = today - chrono::Months::new(2);
+        assert_eq!(average(two_back), 4.0, "the idle month between counts");
+        assert_eq!(average(today - chrono::Months::new(20)), 1.0);
+    }
+
     #[test]
     fn this_month_needs_the_view_to_hold_the_month_to_date() {
         use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};

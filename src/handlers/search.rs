@@ -20,7 +20,7 @@ pub(crate) fn build_search_filter_ctx(state: &AppState) -> SearchFilterCtxOwned 
     for s in &state.live_active {
         if let Some(p) = &s.jsonl_path {
             live.insert(p.clone());
-            if s.status.as_deref() == Some("busy") {
+            if s.is_busy() {
                 busy.insert(p.clone());
             }
         }
@@ -196,9 +196,7 @@ pub(crate) fn close_search(state: &mut AppState) {
 /// not removed, so the next preview reuses their slots.
 pub(crate) fn return_to_search(state: &mut AppState) {
     state.show_conversation = false;
-    if state.conv_list_mode == ConvListMode::Live {
-        state.selected_session = 0;
-    }
+    state.conv_list_mode = ConvListMode::Day;
     for pane in &mut state.panes {
         pane.clear();
     }

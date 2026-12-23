@@ -44,12 +44,21 @@ pub(crate) fn open_path_in_pane(state: &mut AppState, file_path: &std::path::Pat
     true
 }
 
-/// Persist pins, surfacing a save failure as a toast. Pins are the only
-/// user-curated state ccsight writes, so a silent save failure would lose
-/// them without the user knowing (see MEMORY pins-safety).
+/// Persist pins, surfacing a save failure as a toast: the user curated them,
+/// so losing one must not be silent. Saving also takes in pins another ccsight
+/// changed, so the Pinned list's cursor is put back on the row it was on.
 pub(crate) fn persist_pins(state: &mut AppState) {
+    let paths = |state: &AppState| -> Vec<std::path::PathBuf> {
+        let entries = state.pins.entries();
+        entries.iter().map(|e| e.path.clone()).collect()
+    };
+    let before = paths(state);
     if let Err(e) = state.pins.save() {
         state.toast(format!("Pin save failed: {e}"));
+    }
+    if state.conv_list_mode == crate::ConvListMode::Pinned {
+        state.selected_session =
+            crate::state::follow_selection(&before, state.selected_session, &paths(state));
     }
 }
 

@@ -757,16 +757,20 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
     // convention used by Dashboard / Insights / Tools detail popups.
     let mut content: Vec<Line> = Vec::new();
 
-    // Summary header. All four totals are lifetime (across every day the
-    // project has been active), made explicit by the section title.
+    // Every total here folds the view, so the title names a view that is not
+    // the project's whole history.
     let active_days = active_days_set.len();
     let span = match (first_seen, last_seen) {
         (Some(f), Some(l)) if f == l => f.format("%Y-%m-%d").to_string(),
         (Some(f), Some(l)) => format!("{}..{}", f.format("%Y-%m-%d"), l.format("%Y-%m-%d")),
         _ => "—".to_string(),
     };
+    let scope = match state.period_filter {
+        crate::PeriodFilter::All => " Lifetime totals".to_string(),
+        f => format!(" Totals · {} {}", f.label(), f.date_range_label()),
+    };
     content.push(Line::from(Span::styled(
-        " Lifetime totals",
+        scope.trim_end().to_string(),
         Style::default().fg(theme::PRIMARY).bold(),
     )));
     // Sessions = unique files (matches Projects panel "N ses"). The dim
@@ -852,7 +856,7 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
     // it would erase the only clue that the project's cost is a lower bound.
     if total_cost > 0.0 || !unpriced_models.is_empty() {
         let mut models: Vec<(String, f64)> = model_cost.into_iter().collect();
-        models.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        models.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         content.push(Line::from(Span::styled(
             " Models — by cost share",
             Style::default().fg(theme::PRIMARY).bold(),
@@ -972,14 +976,6 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
         let model_short = session
             .day_model()
             .map_or_else(|| "?".to_string(), crate::aggregator::normalize_model_name);
-        let branch_short = session
-            .git_branch
-            .as_ref()
-            .map(|b| {
-                let name = b.split('/').next_back().unwrap_or(b);
-                format!(" #{name}")
-            })
-            .unwrap_or_default();
         let dur_str = crate::text::format_duration_mins(session.day_duration_mins().max(1));
         let selected = i == cursor;
         if selected {
@@ -990,14 +986,6 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
         } else {
             ("  ", Style::default())
         };
-        let head = vec![
-            Span::styled(format!("{marker}{:>2}. ", i + 1), label_dim),
-            Span::styled(
-                group.date.format("%Y-%m-%d").to_string(),
-                Style::default().fg(theme::TIME),
-            ),
-            Span::styled(branch_short, Style::default().fg(theme::BRANCH)),
-        ];
         let figures = |dur: String, tokens: String| {
             vec![
                 Span::styled(dur, label_dim),
@@ -1012,20 +1000,41 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
                 ),
             ]
         };
-        if split_rows {
-            content.push(Line::from(head).style(bg));
+        let tail = if split_rows {
             let mut tail = vec![Span::raw("      ")];
             tail.extend(figures(
                 dur_str,
                 format!("  {}", crate::format_number(tokens)),
             ));
-            content.extend(wrap_line(Line::from(tail).style(bg), wrap_w, 6));
+            tail
         } else {
-            let mut row = head;
-            row.extend(figures(
+            figures(
                 format!("  {dur_str:>6}  "),
                 format!("{:>9}", crate::format_number(tokens)),
+            )
+        };
+        let mut row = vec![
+            Span::styled(format!("{marker}{:>2}. ", i + 1), label_dim),
+            Span::styled(
+                group.date.format("%Y-%m-%d").to_string(),
+                Style::default().fg(theme::TIME),
+            ),
+        ];
+        // A long branch gives way to the figures sharing its line.
+        let shares_line = if split_rows { 0 } else { spans_width(&tail) };
+        let branch_w = wrap_w.saturating_sub(spans_width(&row) + shares_line);
+        if let Some(b) = &session.git_branch {
+            let name = b.split('/').next_back().unwrap_or(b);
+            row.push(Span::styled(
+                truncate_with_ellipsis(&format!(" #{name}"), branch_w),
+                Style::default().fg(theme::BRANCH),
             ));
+        }
+        if split_rows {
+            content.push(Line::from(row).style(bg));
+            content.extend(wrap_line(Line::from(tail).style(bg), wrap_w, 6));
+        } else {
+            row.extend(tail);
             content.push(Line::from(row).style(bg));
         }
         // What the session was about, as Daily and Activity name it; the id
@@ -1102,7 +1111,12 @@ pub(super) fn draw_project_detail_popup(frame: &mut Frame, area: Rect, state: &m
         String::new()
     };
 
-    let title = format!(" Project · {label} ");
+    // The label is the short name; the path tells same-named projects apart.
+    let title = if label == path {
+        format!(" Project · {label} ")
+    } else {
+        format!(" Project · {label} · {path} ")
+    };
     let footer = popup_hints(
         &mut state.layout,
         popup_area,
@@ -1177,7 +1191,7 @@ pub(super) fn draw_help_popup(frame: &mut Frame, area: Rect, state: &mut AppStat
             Span::styled("  Live ", Style::default().fg(theme::HEADER).bold()),
             Span::styled("(Tab 2)", Style::default().fg(theme::LABEL)),
         ]),
-        Line::from("  ↑/↓ j/k       Select session (busy → today → older → paused)"),
+        Line::from("  ↑/↓ j/k       Select session (waiting → busy → today → older → paused)"),
         Line::from("  Enter         Session details (pid / status)"),
         Line::from("                in details: Enter opens the conversation"),
         Line::from("  Space         Pin / unpin (same as Daily)"),
@@ -1188,7 +1202,7 @@ pub(super) fn draw_help_popup(frame: &mut Frame, area: Rect, state: &mut AppStat
         Line::from("  T             Jump back to the live now view"),
         Line::from("  v             Cycle pane layout (split / active / paused)"),
         Line::from("  /             Search, pre-filtered to filter:live"),
-        Line::from("  Glyphs        🟢 busy · ◉ today · ○ older"),
+        Line::from("  Glyphs        🟡 waiting for you · 🟢 busy · ◉ today · ○ older"),
         Line::from("                ⏸ paused · ⟳ alive in prior run"),
         Line::from("                past snapshot: ● still live now · · ended since"),
         Line::from("  Cache         ●Nm warm N more min · ↻$ rewrite cost, API rates"),
@@ -1357,6 +1371,7 @@ pub(super) fn draw_search_popup(frame: &mut Frame, area: Rect, state: &mut crate
     let inner = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(popup_area);
     let item_height = search_item_height(inner[1].width);
     state.layout.search_results_area = Some((inner[1], 0, item_height));
+    state.layout.search_popup_area = Some(popup_area);
 
     // Pre-parse the input so the title can echo back the recognised
     // filters as bracketed chips. Treats the title as feedback: the

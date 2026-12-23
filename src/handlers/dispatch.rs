@@ -28,6 +28,10 @@ pub(crate) fn dispatch_key(state: &mut AppState, key: crossterm::event::KeyEvent
         state.ctrl_c_pressed = false;
     }
 
+    if is_unbound_chord(state, key) {
+        return false;
+    }
+
     if state.show_help() {
         super::keyboard::handle_help_key(state, key);
     } else if state.show_project_detail() {
@@ -74,6 +78,18 @@ pub(crate) fn dispatch_key(state: &mut AppState, key: crossterm::event::KeyEvent
         return true;
     }
     false
+}
+
+/// A letter held with Ctrl or Super that no surface binds. The handlers match
+/// on the letter alone, so it would type it or run its bare binding: ^S in a
+/// session's detail would start a paid summary. Ctrl+Alt is AltGr, which types.
+fn is_unbound_chord(state: &AppState, key: crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::KeyModifiers;
+    let ctrl =
+        key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+    let chord = ctrl || key.modifiers.contains(KeyModifiers::SUPER);
+    let title_regen = ctrl && state.show_title_edit() && key.code == KeyCode::Char('r');
+    chord && matches!(key.code, KeyCode::Char(_)) && !title_regen
 }
 
 /// Closes whichever popup overlay is currently showing. Adding a new
@@ -169,6 +185,9 @@ pub(crate) fn close_conversation_view(state: &mut AppState) {
     state.conv_list_mode = ConvListMode::Day;
     state.search_preview_mode = false;
     state.search_saved_state = None;
+    if let Some(back) = state.conv_back.take() {
+        state.reopen(back);
+    }
 }
 
 /// Route a paste to whichever field has focus, applying its char policy —
@@ -214,6 +233,7 @@ pub(crate) fn apply_text_input_side_effects(state: &mut AppState, kind: crate::I
             crate::handlers::search::rerun_search(state, start_content_search);
         }
         crate::InputKind::Filter => state.set_filter_input_error(false),
+        crate::InputKind::Project => super::keyboard::on_project_query_edit(state),
         crate::InputKind::PaneSearch => {
             if let Some(pane) = state.active_pane_mut() {
                 pane.on_search_edit();

@@ -26,6 +26,43 @@ pub struct Pins {
     data_path: Option<PathBuf>,
     entries: Vec<PinEntry>,
     lookup: HashSet<PathBuf>,
+    /// Edits since the last save, in order. `save` replays them on the file as
+    /// it is by then, so another ccsight's edits survive.
+    unsaved: Vec<PinEdit>,
+}
+
+#[derive(Clone)]
+enum PinEdit {
+    Pin(PinEntry),
+    Unpin(PathBuf),
+    /// `path` goes right before (`above`) or right after `other`.
+    Move {
+        path: PathBuf,
+        other: PathBuf,
+        above: bool,
+    },
+}
+
+impl PinEdit {
+    fn apply(&self, entries: &mut Vec<PinEntry>) {
+        let at = |entries: &[PinEntry], path: &Path| entries.iter().position(|e| e.path == path);
+        match self {
+            Self::Pin(entry) => {
+                if at(entries, &entry.path).is_none() {
+                    entries.insert(0, entry.clone());
+                }
+            }
+            Self::Unpin(path) => entries.retain(|e| e.path != *path),
+            Self::Move { path, other, above } => {
+                let (Some(from), Some(_)) = (at(entries, path), at(entries, other)) else {
+                    return;
+                };
+                let entry = entries.remove(from);
+                let to = at(entries, other).map_or(from, |i| if *above { i } else { i + 1 });
+                entries.insert(to, entry);
+            }
+        }
+    }
 }
 
 impl Pins {
@@ -36,6 +73,7 @@ impl Pins {
             data_path: None,
             entries: Vec::new(),
             lookup: HashSet::new(),
+            unsaved: Vec::new(),
         }
     }
 
@@ -52,65 +90,81 @@ impl Pins {
     }
 
     pub fn load() -> Result<Self> {
-        let data_path = Self::default_path()?;
-        let (entries, lookup) = if data_path.exists() {
-            let bytes = fs::read(&data_path)?;
-            match Self::from_bytes(&bytes) {
-                Some(pins) => {
-                    let lookup: HashSet<PathBuf> = pins.iter().map(|e| e.path.clone()).collect();
-                    (pins, lookup)
-                }
-                None => {
-                    // Parse failure / version mismatch: move file aside instead
-                    // of zeroing, otherwise the next toggle+save would
-                    // overwrite real pins with a single-entry file. Rename
-                    // failures are silent (best-effort recovery).
-                    let backup = data_path.with_extension(format!(
-                        "json.corrupt-{}",
-                        chrono::Utc::now().format("%Y%m%dT%H%M%S")
-                    ));
-                    let _ = fs::rename(&data_path, &backup);
-                    (Vec::new(), HashSet::new())
-                }
-            }
-        } else {
-            (Vec::new(), HashSet::new())
-        };
-
-        Ok(Self {
-            data_path: Some(data_path),
-            entries,
-            lookup,
-        })
+        Self::load_from(Self::default_path()?)
     }
 
-    pub fn save(&self) -> Result<()> {
-        let Some(path) = &self.data_path else {
+    fn load_from(data_path: PathBuf) -> Result<Self> {
+        let entries = Self::read(&data_path)?.unwrap_or_default();
+        let mut pins = Self {
+            data_path: Some(data_path),
+            ..Self::empty()
+        };
+        pins.adopt(entries);
+        Ok(pins)
+    }
+
+    /// The pins on disk, `None` without a file. One that does not parse is
+    /// moved aside instead of read as empty, otherwise the next save would
+    /// overwrite real pins; if it cannot be moved, that is an error.
+    fn read(path: &Path) -> Result<Option<Vec<PinEntry>>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let pins = Self::from_bytes(&bytes);
+        if pins.is_none() {
+            crate::infrastructure::set_aside_corrupt(path)?;
+        }
+        Ok(pins)
+    }
+
+    fn adopt(&mut self, entries: Vec<PinEntry>) {
+        self.lookup = entries.iter().map(|e| e.path.clone()).collect();
+        self.entries = entries;
+    }
+
+    /// Write this set's edits, then hold what the file holds.
+    pub fn save(&mut self) -> Result<()> {
+        let Some(path) = self.data_path.clone() else {
             return Err(anyhow::anyhow!(
                 "pins were not read from disk; not saving over the pins file"
             ));
         };
-        let data = PinsData {
-            version: PINS_VERSION,
-            pins: self.entries.clone(),
-        };
-        let bytes = serde_json::to_vec(&data)?;
-        crate::infrastructure::atomic_write(path, &bytes)?;
+        let entries = crate::infrastructure::with_file_lock(&path, || -> Result<_> {
+            // Without a readable file, this set is the best copy there is.
+            let mut entries = Self::read(&path)?.unwrap_or_else(|| self.entries.clone());
+            for edit in &self.unsaved {
+                edit.apply(&mut entries);
+            }
+            let data = PinsData {
+                version: PINS_VERSION,
+                pins: entries,
+            };
+            crate::infrastructure::atomic_write(&path, &serde_json::to_vec(&data)?)?;
+            Ok(data.pins)
+        })?;
+        self.unsaved.clear();
+        self.adopt(entries);
         Ok(())
+    }
+
+    fn edit(&mut self, edit: PinEdit) {
+        let mut entries = std::mem::take(&mut self.entries);
+        edit.apply(&mut entries);
+        self.adopt(entries);
+        self.unsaved.push(edit);
     }
 
     pub fn toggle(&mut self, path: &Path) -> bool {
         if self.lookup.contains(path) {
-            self.entries.retain(|e| e.path != path);
-            self.lookup.remove(path);
+            self.remove(path);
             false
         } else {
-            let entry = PinEntry {
+            self.edit(PinEdit::Pin(PinEntry {
                 path: path.to_path_buf(),
                 pinned_at: Utc::now(),
-            };
-            self.entries.insert(0, entry);
-            self.lookup.insert(path.to_path_buf());
+            }));
             true
         }
     }
@@ -124,8 +178,15 @@ impl Pins {
     }
 
     pub fn remove(&mut self, path: &Path) {
-        self.entries.retain(|e| e.path != path);
-        self.lookup.remove(path);
+        self.edit(PinEdit::Unpin(path.to_path_buf()));
+    }
+
+    fn move_past(&mut self, idx: usize, other: usize, above: bool) {
+        self.edit(PinEdit::Move {
+            path: self.entries[idx].path.clone(),
+            other: self.entries[other].path.clone(),
+            above,
+        });
     }
 
     /// Swap the entry at `idx` with the one above it. No-op when `idx`
@@ -136,7 +197,7 @@ impl Pins {
         if idx == 0 || idx >= self.entries.len() {
             return false;
         }
-        self.entries.swap(idx, idx - 1);
+        self.move_past(idx, idx - 1, true);
         true
     }
 
@@ -145,7 +206,7 @@ impl Pins {
         if idx + 1 >= self.entries.len() {
             return false;
         }
-        self.entries.swap(idx, idx + 1);
+        self.move_past(idx, idx + 1, false);
         true
     }
 
@@ -283,8 +344,7 @@ mod tests {
 
         let mut pins = Pins {
             data_path: Some(path.clone()),
-            entries: Vec::new(),
-            lookup: HashSet::new(),
+            ..Pins::empty()
         };
         let p1 = PathBuf::from("/tmp/a.jsonl");
         let p2 = PathBuf::from("/tmp/b.jsonl");
@@ -304,6 +364,41 @@ mod tests {
         assert_eq!(data.pins[1].path, p1);
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    // Two ccsights hold the file open at once: each save adds its own edits
+    // to what the other wrote, and takes the other's in.
+    #[test]
+    fn two_handles_keep_each_others_pins() {
+        let path = std::env::temp_dir().join(format!("ccsight-pins2-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let open = || Pins::load_from(path.clone()).unwrap();
+        let order = |p: &Pins| -> Vec<String> {
+            let names = p.entries().iter();
+            names.map(|e| e.path.display().to_string()).collect()
+        };
+        let (mut a, mut b) = (open(), open());
+        a.toggle(Path::new("/a"));
+        a.save().unwrap();
+        b.toggle(Path::new("/b"));
+        b.save().unwrap();
+        assert_eq!(order(&b), ["/b", "/a"]);
+
+        // `a` still shows one pin; unpinning it leaves the other's alone.
+        a.toggle(Path::new("/a"));
+        a.save().unwrap();
+        assert_eq!(order(&a), ["/b"]);
+        assert_eq!(order(&open()), ["/b"]);
+
+        // `b` reorders around a pin it has not seen.
+        a.toggle(Path::new("/c"));
+        a.save().unwrap();
+        assert!(b.move_down(0));
+        b.save().unwrap();
+        assert_eq!(order(&b), ["/c", "/b"], "the moved pin's partner is gone");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 
     // ── Property tests: the `from_bytes(&[u8])` config-loader seam ─────────────

@@ -114,6 +114,7 @@ pub enum InputKind {
     Title,
     Search,
     Filter,
+    Project,
     PaneSearch,
 }
 
@@ -129,7 +130,9 @@ impl InputKind {
             InputKind::Title => Some(if c.is_control() { ' ' } else { c }),
             // Search fields take text as-is but never a control char (typing
             // can't produce one; a pasted newline would corrupt the query).
-            InputKind::Search | InputKind::PaneSearch => (!c.is_control()).then_some(c),
+            InputKind::Search | InputKind::Project | InputKind::PaneSearch => {
+                (!c.is_control()).then_some(c)
+            }
         }
     }
 }
@@ -407,6 +410,8 @@ pub enum TitleEditReturn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailBack {
     DayActivity {
+        /// The day the popup showed: the conversation view can step away.
+        date: NaiveDate,
         scroll: usize,
         cursor: usize,
     },
@@ -1240,9 +1245,13 @@ pub struct LoadedData {
     pub(crate) daily_groups: Vec<DailyGroup>,
     pub(crate) daily_costs: Vec<(NaiveDate, f64)>,
     pub(crate) cache_stats: CacheStats,
+    /// What was on disk when this was loaded; see `main::load_signature`.
+    pub(crate) signature: u64,
 }
 
 pub(crate) type LoadResult = Result<LoadedData, String>;
+/// `None` when nothing on disk changed since the load it follows.
+pub(crate) type ReloadResult = Result<Option<LoadedData>, String>;
 
 /// First shown panel of each stacked tab; see `AppState::stack_start`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1344,6 +1353,8 @@ pub struct LayoutAreas {
     /// The search results as drawn: `(rect, first result shown, rows per
     /// result)`, so a click maps to the result under it.
     pub search_results_area: Option<(ratatui::layout::Rect, usize, usize)>,
+    /// The whole search popup, input box included.
+    pub search_popup_area: Option<ratatui::layout::Rect>,
 }
 
 pub struct AppState {
@@ -1351,6 +1362,8 @@ pub struct AppState {
     pub tab: Tab,
     pub pins: pins::Pins,
     pub conv_list_mode: ConvListMode,
+    /// The popup the conversation view was opened from, reopened on close.
+    pub conv_back: Option<DetailBack>,
     pub stats: Stats,
     pub total_cost: f64,
     pub model_costs: Vec<(String, f64)>,
@@ -1529,7 +1542,11 @@ pub struct AppState {
     /// Throttles `start_index_build` so an actively-growing session JSONL
     /// doesn't keep the indexing indicator lit on every reload.
     pub last_index_build: Option<std::time::Instant>,
-    pub data_reload_task: Option<mpsc::Receiver<LoadResult>>,
+    pub data_reload_task: Option<mpsc::Receiver<ReloadResult>>,
+    /// `LoadedData::signature` of the data on screen.
+    pub data_signature: u64,
+    /// Data arrived while the index build was throttled, so it still lacks it.
+    pub index_behind: bool,
     /// Result of the most recent `spawn_clipboard_write`. The main loop
     /// polls this so a failure (no display server, no clipboard daemon)
     /// can overwrite the optimistic "Copied" toast with an error message.
@@ -1983,23 +2000,42 @@ impl AppState {
     pub(crate) fn close_detail(&mut self) {
         self.active_popup = match std::mem::take(&mut self.active_popup) {
             ActivePopup::Detail(DetailPopup {
-                back: Some(DetailBack::DayActivity { scroll, cursor }),
-                ..
-            }) => ActivePopup::DayActivity { scroll, cursor },
-            ActivePopup::Detail(DetailPopup {
-                back:
-                    Some(DetailBack::ProjectDetail {
-                        path,
-                        scroll,
-                        cursor,
-                    }),
-                ..
-            }) => ActivePopup::ProjectDetail {
+                back: Some(back), ..
+            }) => {
+                self.reopen(back);
+                return;
+            }
+            _ => ActivePopup::None,
+        };
+    }
+
+    /// Reopen the popup a session was opened from, on the day it showed.
+    pub(crate) fn reopen(&mut self, back: DetailBack) {
+        self.active_popup = match back {
+            DetailBack::DayActivity {
+                date,
+                scroll,
+                cursor,
+            } => {
+                let Some(day) = self.daily_groups.iter().position(|g| g.date == date) else {
+                    self.active_popup = ActivePopup::None;
+                    return;
+                };
+                if self.selected_day != day {
+                    self.selected_day = day;
+                    self.selected_session = 0;
+                }
+                ActivePopup::DayActivity { scroll, cursor }
+            }
+            DetailBack::ProjectDetail {
+                path,
+                scroll,
+                cursor,
+            } => ActivePopup::ProjectDetail {
                 path,
                 scroll,
                 cursor,
             },
-            _ => ActivePopup::None,
         };
     }
     /// Shows `tab`, closing any popup open over the one it leaves.
@@ -2061,6 +2097,8 @@ impl AppState {
         // &mut` arms would hold overlapping mutable borrows.
         let kind = if matches!(self.active_popup, ActivePopup::TitleEdit { .. }) {
             InputKind::Title
+        } else if matches!(self.active_popup, ActivePopup::ProjectPopup { .. }) {
+            InputKind::Project
         } else if self.search_mode {
             InputKind::Search
         } else if self.filter_input_mode() {
@@ -2078,6 +2116,9 @@ impl AppState {
                 _ => None,
             },
             InputKind::Search => Some((&mut self.search_input, InputKind::Search)),
+            InputKind::Project => self
+                .project_popup_query_mut()
+                .map(|i| (i, InputKind::Project)),
             InputKind::Filter => self.filter_input_mut().map(|i| (i, InputKind::Filter)),
             InputKind::PaneSearch => {
                 let idx = self.active_pane_index?;
@@ -2138,14 +2179,17 @@ impl AppState {
         self.view_covers(first, today) && self.view_covers(today, today)
     }
 
+    /// The view's first active day, where every average and trend starts:
+    /// the time before it is not idle time.
+    pub(crate) fn first_active_day(&self) -> Option<NaiveDate> {
+        self.daily_groups.iter().map(|g| g.date).min()
+    }
+
     /// Days from the view's first active day through its last, idle days
     /// included: the divisor every per-day average uses.
     pub(crate) fn calendar_days(&self, today: chrono::NaiveDate) -> usize {
         let end = self.view_end(today);
-        self.daily_groups
-            .iter()
-            .map(|g| g.date)
-            .min()
+        self.first_active_day()
             .map_or(1, |first| (end - first).num_days().max(0) as usize + 1)
     }
 
@@ -2186,14 +2230,14 @@ impl AppState {
         }
     }
 
-    /// Map of model display-name → last date it appeared in any user
-    /// session. Recomputed per call (cheap relative to dashboard render);
+    /// Map of model display-name → last date a session, or a subagent of
+    /// one, used it. Recomputed per call (cheap relative to dashboard render);
     /// shared by the Models panel sort, the detail popup sort, and any
     /// future "when did I last use X" surface.
     pub(crate) fn model_last_used(&self) -> std::collections::HashMap<String, chrono::NaiveDate> {
         let mut out = std::collections::HashMap::new();
         for group in &self.daily_groups {
-            for session in group.user_sessions() {
+            for session in &group.sessions {
                 for model_name in session.day_tokens_by_model.keys() {
                     let normalized = crate::aggregator::normalize_model_name(model_name);
                     let entry = out.entry(normalized).or_insert(group.date);
@@ -2227,8 +2271,8 @@ impl AppState {
         }
     }
 
-    /// Map of language name / raw extension → last date it was touched in any
-    /// user session. Languages and extensions live in distinct keyspaces
+    /// Map of language name / raw extension → last date a session, or a subagent of
+    /// one, touched it. Languages and extensions live in distinct keyspaces
     /// (`"Rust"` vs `"rs"`), so one map serves both the known-language rows
     /// and the unknown-extension rows of the Languages panel. Mirrors
     /// `model_last_used`.
@@ -2237,7 +2281,7 @@ impl AppState {
     ) -> std::collections::HashMap<String, chrono::NaiveDate> {
         let mut out = std::collections::HashMap::new();
         for group in &self.daily_groups {
-            for session in group.user_sessions() {
+            for session in &group.sessions {
                 for key in session
                     .day_language_usage
                     .keys()
@@ -2299,6 +2343,7 @@ impl AppState {
             tab: Tab::Dashboard,
             pins: crate::pins::Pins::load().unwrap_or_else(|_| crate::pins::Pins::empty()),
             conv_list_mode: ConvListMode::Day,
+            conv_back: None,
             stats: crate::aggregator::Stats::default(),
             total_cost: 0.0,
             model_costs: Vec::new(),
@@ -2379,6 +2424,8 @@ impl AppState {
             last_data_update: None,
             last_index_build: None,
             data_reload_task: None,
+            data_signature: 0,
+            index_behind: false,
             clipboard_task: None,
             data_limit,
             animation_frame: 0,
@@ -2458,6 +2505,7 @@ impl AppState {
         self.daily_groups = data.daily_groups;
         self.daily_costs = data.daily_costs;
         self.cache_stats = Some(data.cache_stats);
+        self.data_signature = data.signature;
         self.last_data_update = Some(std::time::Instant::now());
         self.mcp_status = crate::derived::compute_mcp_status(&self.original_daily_groups);
         self.configured_resources = crate::infrastructure::discover_configured_resources();
@@ -2553,11 +2601,15 @@ impl AppState {
         // The view's own calls and last uses; staleness is then judged at the
         // view's end (`stale_reference`), so a past range is not all stale.
         self.mcp_status = crate::derived::compute_mcp_status(&self.daily_groups);
+        self.tool_last_used = crate::aggregator::compute_tool_last_used(&self.daily_groups);
 
         if self.selected_day >= self.daily_groups.len() {
             self.selected_day = self.daily_groups.len().saturating_sub(1);
         }
-        if let Some(group) = self.daily_groups.get(self.selected_day) {
+        // The conversation view's other lists number rows of their own.
+        if self.conv_list_mode == ConvListMode::Day
+            && let Some(group) = self.daily_groups.get(self.selected_day)
+        {
             let session_count = group.user_sessions().count();
             if self.selected_session >= session_count {
                 self.selected_session = session_count.saturating_sub(1);

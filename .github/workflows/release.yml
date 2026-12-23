@@ -8,6 +8,26 @@ on:
 permissions: {}
 
 jobs:
+  # What `publish-crate` would only find out after the assets are public.
+  preflight:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Tag matches the crate version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, Cargo.toml v$version"
+            exit 1
+          fi
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - run: cargo publish --dry-run --locked
+
   verify:
     # See ci.yml: rustsec/audit-check needs `checks: write`, and the
     # caller's permissions cap the reusable workflow's request.
@@ -24,7 +44,7 @@ jobs:
     uses: ./.github/workflows/release-verify.yml
 
   build:
-    needs: [verify, deep-verify]
+    needs: [preflight, verify, deep-verify]
     permissions:
       contents: read
     strategy:
@@ -32,10 +52,12 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
+            runs_here: true
           - target: x86_64-apple-darwin
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            runs_here: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
     runs-on: ${{ matrix.os }}
@@ -55,6 +77,9 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
           echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc' >> $GITHUB_ENV
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: The built binary starts and reports the tag's version
+        if: matrix.runs_here
+        run: test "$(target/${{ matrix.target }}/release/ccsight --version)" = "ccsight ${GITHUB_REF_NAME#v}"
       - run: tar czf ccsight-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release ccsight
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

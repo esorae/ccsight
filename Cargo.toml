@@ -1,6 +1,6 @@
 [package]
 name = "ccsight"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2024"
 rust-version = "1.95"
 build = "build.rs"
@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/esorae/ccsight"
 keywords = ["claude", "tui", "analytics", "cli"]
 categories = ["command-line-utilities"]
+# Development only; `build.rs` acts on scripts/, which an installed crate has no use for.
+exclude = ["/scripts", "/.github", "/.claude", "/.cargo"]
 
 # cargo-binstall: resolve GitHub Release assets (ccsight-<target>.tar.gz,
 # binary at archive root) instead of building from source.

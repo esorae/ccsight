@@ -63,6 +63,8 @@ pub struct Stats {
     pub sessions_using_mcp: usize,
     /// Distinct user sessions that invoked at least one slash command (key starts with `command:`).
     pub sessions_using_commands: usize,
+    /// Distinct user sessions that used at least one built-in tool.
+    pub sessions_using_builtin: usize,
 }
 
 impl Stats {
@@ -80,6 +82,8 @@ impl Stats {
             HashMap::new();
         let mut adoption_owners: [std::collections::HashSet<&std::path::PathBuf>; 4] =
             Default::default();
+        let mut builtin_owners: std::collections::HashSet<&std::path::PathBuf> =
+            std::collections::HashSet::new();
 
         for group in groups {
             for session in &group.sessions {
@@ -100,6 +104,8 @@ impl Stats {
                     for tool in session.day_tool_usage.keys() {
                         if let Some(slot) = adoption_slot(tool) {
                             adoption_owners[slot].insert(owner);
+                        } else {
+                            builtin_owners.insert(owner);
                         }
                         tool_owners.entry(tool).or_default().insert(owner);
                         if let Some(server) = crate::aggregator::mcp_server_of(tool) {
@@ -178,6 +184,7 @@ impl Stats {
         stats.sessions_using_subagents = subagents;
         stats.sessions_using_mcp = mcp;
         stats.sessions_using_commands = commands;
+        stats.sessions_using_builtin = sessions_among(builtin_owners);
         stats.mcp_server_sessions = server_owners
             .into_iter()
             .map(|(server, owners)| (server, sessions_among(owners)))
@@ -252,6 +259,26 @@ fn adoption_slot(key: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Overlapping sessions count once, and an MCP-only session not at all.
+    #[test]
+    fn builtin_sessions_are_distinct() {
+        let session = |name: &str, tools: &[&str]| {
+            let mut s = crate::test_helpers::helpers::make_session("p", None, Some(name));
+            s.day_tool_usage = tools.iter().map(|t| (t.to_string(), 1)).collect();
+            s
+        };
+        let groups = [crate::test_helpers::helpers::make_daily_group(
+            chrono::Local::now().date_naive(),
+            vec![
+                session("a", &["Read", "Bash"]),
+                session("b", &["Read"]),
+                session("c", &["Edit"]),
+                session("d", &["mcp__server1__action", "skill:my-skill"]),
+            ],
+        )];
+        assert_eq!(Stats::from_groups(&groups).sessions_using_builtin, 3);
+    }
 
     #[test]
     fn the_cache_hit_share_counts_writes_in_its_input() {

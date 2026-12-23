@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -22,10 +21,11 @@ use chrono::{Local, NaiveDate};
 
 use crate::aggregator::DailyGroup;
 use crate::domain::{EntryType, Role};
+use crate::infrastructure::{PARSE_BUDGET_BYTES, byte_budget_chunks};
 use crate::parser::JsonlParser;
 use crate::search::{SearchMatchType, SearchResult, extract_snippet};
 
-const INDEX_VERSION: u32 = 9;
+const INDEX_VERSION: u32 = 11;
 
 fn is_index_dir(name: &str) -> bool {
     name == "index" || name.starts_with("index-v")
@@ -42,10 +42,13 @@ fn recency_boost(age_secs: i64) -> Score {
     (1.0 + 0.5f64.powf(age / RECENCY_HALF_LIFE_SECS)) as Score
 }
 
+/// `(mtime secs, size)`: two writes within one second differ in size.
+type FileStamp = (u64, u64);
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
-    files: HashMap<String, u64>,
+    files: HashMap<String, FileStamp>,
 }
 
 struct Fields {
@@ -73,6 +76,8 @@ pub struct SearchIndex {
     reader: IndexReader,
     fields: Fields,
     query_parser: QueryParser,
+    /// Opened as it was on disk, short of some message written since.
+    pub(crate) behind: bool,
 }
 
 fn get_u64(doc: &TantivyDocument, field: Field) -> u64 {
@@ -133,23 +138,21 @@ fn register_tokenizer(index: &Index) {
     index.tokenizers().register(TOKENIZER_NAME, ngram);
 }
 
-fn build_file_map(daily_groups: &[DailyGroup]) -> HashMap<String, u64> {
+fn build_file_map(daily_groups: &[DailyGroup]) -> HashMap<String, FileStamp> {
     index_tasks(daily_groups)
         .into_iter()
         .map(|t| {
             let key = t.path.to_string_lossy().to_string();
-            let mtime = fs::metadata(&t.path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            (key, mtime)
+            (key, crate::infrastructure::file_stamp(&t.path))
         })
         .collect()
 }
 
 /// Sessions new or written to since indexing, whose messages the index lacks.
-fn changed_file_count(old: &HashMap<String, u64>, current: &HashMap<String, u64>) -> usize {
+fn changed_file_count(
+    old: &HashMap<String, FileStamp>,
+    current: &HashMap<String, FileStamp>,
+) -> usize {
     current
         .iter()
         .filter(|(path, mtime)| old.get(*path) != Some(*mtime))
@@ -270,13 +273,6 @@ fn index_tasks(daily_groups: &[DailyGroup]) -> Vec<IndexTask> {
 /// early handle makes search usable within seconds of a cold start.
 const FIRST_COMMIT_SESSIONS: usize = 200;
 
-/// Transcript bytes parsed into `ParsedDoc`s before handing them to the
-/// writer. Budgeted in bytes, not sessions: session sizes span four orders of
-/// magnitude, so a session-count batch still holds most of the corpus whenever
-/// the large transcripts land in one batch. A single over-budget file forms its
-/// own batch — nothing smaller is available.
-const INDEX_PARSE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-
 /// Parse `tasks` in bounded chunks, writing each chunk before parsing the
 /// next. Does not commit — the caller decides commit points, so bounding
 /// memory costs no extra segment flushes.
@@ -285,33 +281,11 @@ fn index_in_chunks(
     fields: &Fields,
     tasks: &[IndexTask],
 ) -> anyhow::Result<()> {
-    for chunk in byte_budget_chunks(tasks, INDEX_PARSE_BUDGET_BYTES) {
+    for chunk in byte_budget_chunks(tasks, PARSE_BUDGET_BYTES, |t| &t.path) {
         let parsed: Vec<ParsedDoc> = chunk.par_iter().flat_map(parse_session).collect();
         write_docs(writer, fields, &parsed)?;
     }
     Ok(())
-}
-
-/// Split `tasks` into runs whose transcripts sum to at most `budget` bytes.
-/// An unreadable file counts as zero rather than ending the run: the budget is
-/// a memory guard, and a stat failure is not a reason to change batching.
-fn byte_budget_chunks(tasks: &[IndexTask], budget: u64) -> Vec<&[IndexTask]> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut acc = 0u64;
-    for (i, task) in tasks.iter().enumerate() {
-        let size = std::fs::metadata(&task.path).map_or(0, |m| m.len());
-        if i > start && acc.saturating_add(size) > budget {
-            out.push(&tasks[start..i]);
-            start = i;
-            acc = 0;
-        }
-        acc = acc.saturating_add(size);
-    }
-    if start < tasks.len() {
-        out.push(&tasks[start..]);
-    }
-    out
 }
 
 impl SearchIndex {
@@ -352,10 +326,6 @@ impl SearchIndex {
             return Self::build(daily_groups, early);
         }
 
-        if manifest.files == current_files {
-            return Self::open_existing(&index_dir);
-        }
-
         Self::update_incremental(daily_groups, &index_dir, &manifest, &current_files)
     }
 
@@ -373,7 +343,9 @@ impl SearchIndex {
             return None;
         }
         let behind = changed_file_count(&manifest.files, &build_file_map(daily_groups));
-        Self::open_existing(&index_dir).ok().map(|h| (h, behind))
+        let mut index = Self::open_existing(&index_dir).ok()?;
+        index.behind = behind > 0;
+        Some((index, behind))
     }
 
     fn build(daily_groups: &[DailyGroup], early: &dyn Fn(Self)) -> anyhow::Result<Self> {
@@ -399,6 +371,9 @@ impl SearchIndex {
         early: &dyn Fn(Self),
         first_chunk: usize,
     ) -> anyhow::Result<Self> {
+        // Read before the transcripts are: a line written while they are parsed
+        // then leaves its file out of date, not silently missing.
+        let files = build_file_map(daily_groups);
         if index_dir.exists() {
             // Another ccsight process holding the writer lock is mid-build or
             // mid-update; deleting the directory under it corrupts its index.
@@ -447,12 +422,13 @@ impl SearchIndex {
             .try_into()?;
         let query_parser = QueryParser::for_index(&index, vec![fields.text]);
 
-        Self::save_manifest(daily_groups, index_dir)?;
+        Self::save_manifest(files, index_dir)?;
 
         Ok(Self {
             reader,
             fields,
             query_parser,
+            behind: false,
         })
     }
 
@@ -472,6 +448,7 @@ impl SearchIndex {
             reader,
             fields,
             query_parser,
+            behind: false,
         })
     }
 
@@ -479,13 +456,19 @@ impl SearchIndex {
         daily_groups: &[DailyGroup],
         index_dir: &Path,
         old_manifest: &Manifest,
-        current_files: &HashMap<String, u64>,
+        current_files: &HashMap<String, FileStamp>,
     ) -> anyhow::Result<Self> {
         let mut to_delete: Vec<String> = Vec::new();
         let mut to_add_paths: Vec<String> = Vec::new();
 
+        // A transcript this run did not list may only be past its `--limit`;
+        // the index is shared, so it leaves only when it is gone from disk.
+        let mut files = current_files.clone();
         for (path, old_mtime) in &old_manifest.files {
             match current_files.get(path) {
+                None if Path::new(path).exists() => {
+                    files.insert(path.clone(), *old_mtime);
+                }
                 None => to_delete.push(path.clone()),
                 Some(new_mtime) if new_mtime != old_mtime => {
                     to_delete.push(path.clone());
@@ -496,8 +479,14 @@ impl SearchIndex {
         }
         for path in current_files.keys() {
             if !old_manifest.files.contains_key(path) {
+                // Also deleted first: a run that died between its commit and
+                // its manifest left documents no manifest names.
+                to_delete.push(path.clone());
                 to_add_paths.push(path.clone());
             }
+        }
+        if to_delete.is_empty() && to_add_paths.is_empty() {
+            return Self::open_existing(index_dir);
         }
 
         let (schema, fields) = Self::create_schema();
@@ -533,12 +522,13 @@ impl SearchIndex {
             .try_into()?;
         let query_parser = QueryParser::for_index(&index, vec![fields.text]);
 
-        Self::save_manifest(daily_groups, index_dir)?;
+        Self::save_manifest(files, index_dir)?;
 
         Ok(Self {
             reader,
             fields,
             query_parser,
+            behind: false,
         })
     }
 
@@ -731,10 +721,10 @@ impl SearchIndex {
         Ok(path)
     }
 
-    fn save_manifest(daily_groups: &[DailyGroup], index_dir: &Path) -> anyhow::Result<()> {
+    fn save_manifest(files: HashMap<String, FileStamp>, index_dir: &Path) -> anyhow::Result<()> {
         let manifest = Manifest {
             version: INDEX_VERSION,
-            files: build_file_map(daily_groups),
+            files,
         };
         let manifest_path = index_dir.join("manifest.json");
         let json = serde_json::to_string(&manifest)?;
@@ -747,10 +737,10 @@ impl SearchIndex {
 mod tests {
     use super::*;
 
-    fn file_map(entries: &[(&str, u64)]) -> HashMap<String, u64> {
+    fn file_map(entries: &[(&str, u64)]) -> HashMap<String, FileStamp> {
         entries
             .iter()
-            .map(|(p, m)| ((*p).to_string(), *m))
+            .map(|(p, m)| ((*p).to_string(), (*m, 0)))
             .collect()
     }
 
@@ -919,7 +909,7 @@ mod tests {
             })
             .collect();
 
-        let chunks = byte_budget_chunks(&tasks, 250);
+        let chunks = byte_budget_chunks(&tasks, 250, |t| &t.path);
         let total: usize = chunks.iter().map(|c| c.len()).sum();
         assert_eq!(total, tasks.len(), "a task went missing");
         assert!(
@@ -939,7 +929,7 @@ mod tests {
         assert!(chunks.len() > 1, "the budget has to split this input");
 
         assert!(
-            byte_budget_chunks(&[], 250).is_empty(),
+            byte_budget_chunks(&[], 250, |t: &IndexTask| &t.path).is_empty(),
             "no tasks means no batches"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1213,6 +1203,100 @@ mod tests {
                 .unwrap();
         assert_eq!(index.search("needle", 10, 50).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `count` one-line sessions `s0`, `s1`, … under `dir`, all on one day.
+    fn one_day(dir: &Path, count: usize) -> Vec<DailyGroup> {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let sessions = (0..count)
+            .map(|i| {
+                let path = dir.join(format!("s{i}.jsonl"));
+                fs::write(&path, message(&format!("needle{i}"))).unwrap();
+                let mut s = make_session("p", None, None);
+                s.file_path = path;
+                s
+            })
+            .collect();
+        let day = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap(); // lint-ok: date-literal
+        vec![make_daily_group(day, sessions)]
+    }
+
+    fn message(text: &str) -> String {
+        format!(
+            r#"{{"type":"user","uuid":"{text}","timestamp":"2026-01-10T10:00:00Z","message":{{"role":"user","content":"{text}"}}}}"#
+        ) + "\n"
+    }
+
+    fn manifest_of(index_dir: &Path) -> Manifest {
+        let json = fs::read_to_string(index_dir.join("manifest.json")).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn update(groups: &[DailyGroup], index_dir: &Path) -> SearchIndex {
+        let manifest = manifest_of(index_dir);
+        SearchIndex::update_incremental(groups, index_dir, &manifest, &build_file_map(groups))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_line_written_during_a_build_is_indexed_by_the_next_update() {
+        let dir = std::env::temp_dir().join(format!("ccsight-midbuild-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let groups = one_day(&dir, 2);
+        let index_dir = dir.join("index");
+        // `early` runs once the head is parsed and before the tail is.
+        let append = |_: SearchIndex| {
+            let path = dir.join("s0.jsonl");
+            let old = fs::read_to_string(&path).unwrap();
+            fs::write(&path, old + &message("latecomer")).unwrap();
+        };
+        drop(SearchIndex::build_in(&index_dir, &groups, &append, 1).unwrap());
+        assert_eq!(
+            update(&groups, &index_dir)
+                .search("latecomer", 10, 50)
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_limited_run_leaves_the_sessions_it_did_not_list() {
+        let dir = std::env::temp_dir().join(format!("ccsight-limited-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let all = one_day(&dir, 3);
+        let index_dir = dir.join("index");
+        drop(SearchIndex::build_in(&index_dir, &all, &|_| {}, 10).unwrap());
+        let mut limited = all.clone();
+        limited[0].sessions.truncate(1);
+        fs::remove_file(dir.join("s2.jsonl")).unwrap();
+
+        let index = update(&limited, &index_dir);
+        assert_eq!(index.search("needle1", 10, 50).len(), 1, "still on disk");
+        assert_eq!(index.search("needle2", 10, 50).len(), 0, "gone from disk");
+        let files = manifest_of(&index_dir).files;
+        assert_eq!(files.len(), 2, "{files:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // The documents reached the index, the manifest naming them did not.
+    #[test]
+    fn a_run_cut_before_its_manifest_leaves_no_second_copy() {
+        let dir = std::env::temp_dir().join(format!("ccsight-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let groups = one_day(&dir, 2);
+        let index_dir = dir.join("index");
+        drop(SearchIndex::build_in(&index_dir, &groups, &|_| {}, 10).unwrap());
+        let mut files = manifest_of(&index_dir).files;
+        files.retain(|path, _| !path.contains("s1.jsonl"));
+        SearchIndex::save_manifest(files, &index_dir).unwrap();
+
+        let index = update(&groups, &index_dir);
+        assert_eq!(index.reader.searcher().num_docs(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

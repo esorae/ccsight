@@ -1499,7 +1499,7 @@ layers = [
     ['derived'],
     ['state'],
     ['view_model'],
-    ['ui', 'handlers'],
+    ['ui', 'handlers', 'mcp_stdio'],
     ['mcp', 'wait_run'],
 ]
 rank = {m: i for i, layer in enumerate(layers) for m in layer}

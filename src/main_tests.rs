@@ -103,7 +103,11 @@ use crate::handlers::search::return_to_search;
         assert_eq!(format_number(100000), "100K");
         assert_eq!(format_number(500000), "500K");
         assert_eq!(format_number(961400), "961K");
-        assert_eq!(format_number(999999), "1000K");
+        assert_eq!(format_number(999_499), "999K");
+        assert_eq!(format_number(999_500), "1.00M");
+        assert_eq!(format_number(999_999_999), "1.00B");
+        assert_eq!(format_number(9_999), "10.0K");
+        assert_eq!(format_number(99_999), "100K");
 
         // 1M - 10M (2 decimal places)
         assert_eq!(format_number(1000000), "1.00M");
@@ -301,6 +305,7 @@ use crate::handlers::search::return_to_search;
                 cwd: p.parent().unwrap_or(&p).to_path_buf(),
                 name: None,
                 status: Some("busy".to_string()),
+                waiting_for: None,
                 pid: 0,
                 started_at: None,
                 updated_at: Some(chrono::Utc::now()),
@@ -1545,6 +1550,7 @@ use crate::handlers::search::return_to_search;
             cwd: std::path::PathBuf::from("/tmp/proj"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 1,
             started_at: None,
             updated_at: None,
@@ -1846,9 +1852,10 @@ use crate::handlers::search::return_to_search;
                 cached_files: 0,
                 parsed_files: 0,
             },
+            signature: 0,
         };
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok(data)).unwrap();
+        tx.send(Ok(Some(data))).unwrap();
         state.data_reload_task = Some(rx);
         poll_data_reload_task(&mut state);
 
@@ -1873,9 +1880,10 @@ fn deliver_reload(state: &mut AppState, groups: Vec<crate::aggregator::DailyGrou
             cached_files: 0,
             parsed_files: 0,
         },
+        signature: 0,
     };
     let (tx, rx) = mpsc::channel();
-    tx.send(Ok(data)).unwrap();
+    tx.send(Ok(Some(data))).unwrap();
     state.data_reload_task = Some(rx);
     poll_data_reload_task(state);
 }
@@ -2034,4 +2042,296 @@ fn a_quit_signal_raises_the_flag_without_ending_the_process() {
     assert!(!quit.load(Ordering::Relaxed));
     signal_hook::low_level::raise(SIGUSR2).unwrap();
     assert!(quit.load(Ordering::Relaxed));
+}
+
+/// Reloads, clicks and keys must act on the row the reader is looking at.
+mod acts_on_the_shown_row {
+    use super::*;
+    use crate::aggregator::SessionInfo;
+    use crate::handlers::dispatch::dispatch_key;
+    use crate::test_helpers::helpers::*;
+    use crate::view_model::session::conv_focused_path;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn day(back: i64) -> NaiveDate {
+        Local::now().date_naive() - chrono::Duration::days(back)
+    }
+
+    fn session(id: &str) -> SessionInfo {
+        let mut s = make_session_with_tokens("~/w/p", 100, 50, "claude-opus-5-5");
+        s.file_path = PathBuf::from(format!("/nonexist/{id}.jsonl"));
+        s.custom_title = Some(format!("title-{id}"));
+        s
+    }
+
+    fn two_days() -> Vec<DailyGroup> {
+        vec![
+            make_daily_group(day(0), vec![session("a0")]),
+            make_daily_group(day(1), ["b0", "b1", "b2", "b3"].map(session).to_vec()),
+        ]
+    }
+
+    fn press(state: &mut AppState, code: KeyCode) {
+        dispatch_key(state, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn chord(state: &mut AppState, c: char) {
+        dispatch_key(
+            state,
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+        );
+    }
+
+    fn draw(state: &mut AppState) {
+        let backend = ratatui::backend::TestBackend::new(140, 45);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, state)).unwrap();
+    }
+
+    fn reload(state: &mut AppState, groups: Vec<DailyGroup>) {
+        let stats = crate::aggregator::Stats::from_groups(&groups);
+        let costs = crate::aggregator::cost_summary(&groups);
+        let data = LoadedData {
+            aggregated_model_tokens: CostCalculator::aggregate_tokens_by_model(&stats.model_tokens),
+            models_without_pricing: Default::default(),
+            stats,
+            cost: costs.total,
+            model_costs: costs.by_model,
+            daily_groups: groups,
+            daily_costs: costs.daily,
+            cache_stats: crate::aggregator::CacheStats {
+                cached_files: 0,
+                parsed_files: 0,
+            },
+            signature: 0,
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Some(data))).unwrap();
+        state.data_reload_task = Some(rx);
+        // Just built, so the reload starts no index build of its own.
+        state.last_index_build = Some(std::time::Instant::now());
+        poll_data_reload_task(state);
+    }
+
+    fn in_conversation(mode: ConvListMode, row: usize) -> AppState {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        state.show_conversation = true;
+        state.conv_list_mode = mode;
+        state.panes = vec![ConversationPane::default(), ConversationPane::default()];
+        for id in ["l0", "l1", "l2"] {
+            state
+                .live_active
+                .push(live_session_fixture(id, "/x", Some("idle"), 60));
+        }
+        for id in ["b3", "b2", "b1"] {
+            state
+                .pins
+                .toggle(&PathBuf::from(format!("/nonexist/{id}.jsonl")));
+        }
+        state.selected_session = row;
+        state
+    }
+
+    #[test]
+    fn a_reload_keeps_every_conversation_list_on_its_session() {
+        for (mode, row) in [
+            (ConvListMode::All, 3),
+            (ConvListMode::Pinned, 2),
+            (ConvListMode::Live, 2),
+        ] {
+            let mut state = in_conversation(mode, row);
+            let before = conv_focused_path(&state);
+            assert!(before.is_some());
+            reload(&mut state, two_days());
+            assert_eq!(conv_focused_path(&state), before, "the same data");
+        }
+
+        // A new session at the head moves the All list's rows down by one.
+        let mut state = in_conversation(ConvListMode::All, 3);
+        let before = conv_focused_path(&state);
+        let mut groups = two_days();
+        groups[0].sessions.insert(0, session("new"));
+        reload(&mut state, groups);
+        assert_eq!(conv_focused_path(&state), before);
+        assert_eq!(state.selected_session, 4);
+    }
+
+    #[test]
+    fn an_unchanged_reload_keeps_the_data_and_catches_the_index_up_later() {
+        let mut state = make_test_app_state(two_days());
+        state.selected_day = 1;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        state.data_reload_task = Some(rx);
+        poll_data_reload_task(&mut state);
+        assert!(state.data_reload_task.is_none(), "the next reload may start");
+        assert!(state.last_data_update.is_some());
+        assert_eq!((state.daily_groups.len(), state.selected_day), (2, 1));
+
+        // Data that lands within the index throttle is remembered as missing.
+        reload(&mut state, two_days());
+        assert!(state.index_behind && state.index_build_task.is_none());
+    }
+
+    #[test]
+    fn a_reload_keeps_the_project_picker_on_its_project() {
+        let groups = |first: &str, second: &str| {
+            let mut x = session("x");
+            x.project_name = first.into();
+            x.day_last_timestamp = chrono::Utc::now();
+            let mut y = session("y");
+            y.project_name = second.into();
+            y.day_last_timestamp = chrono::Utc::now() - chrono::Duration::hours(1);
+            vec![make_daily_group(day(0), vec![x, y])]
+        };
+        let mut state = make_test_app_state(groups("~/A", "~/B"));
+        press(&mut state, KeyCode::Char('p'));
+        press(&mut state, KeyCode::Down);
+        reload(&mut state, groups("~/B", "~/A"));
+        press(&mut state, KeyCode::Enter);
+        assert_eq!(state.project_filter.as_deref(), Some("~/A"));
+    }
+
+    #[test]
+    fn going_back_to_search_reads_the_day_list_again() {
+        let mut state = in_conversation(ConvListMode::Pinned, 2);
+        state.search_preview_mode = true;
+        crate::handlers::search::return_to_search(&mut state);
+        assert!(state.conv_list_mode == ConvListMode::Day);
+    }
+
+    #[test]
+    fn a_session_slice_names_its_own_day_not_the_cursors() {
+        let state = make_test_app_state(two_days());
+        assert_eq!(state.selected_day, 0);
+        let slice = state.daily_groups[1].sessions[2].clone();
+        assert_eq!(
+            crate::view_model::session::slice_date(&state, &slice),
+            Some(day(1))
+        );
+    }
+
+    #[test]
+    fn a_click_picks_a_row_of_the_conversation_list_over_any_tab() {
+        for tab in Tab::ALL {
+            let mut state = in_conversation(ConvListMode::Live, 0);
+            state.tab = tab;
+            draw(&mut state);
+            let (area, _, height) = state.layout.session_list_area.expect("list drawn");
+            handlers::mouse::handle_mouse_click(
+                &mut state,
+                area.x + 5,
+                area.y + u16::try_from(height).unwrap(),
+            );
+            assert_eq!(state.selected_session, 1);
+            assert_eq!(state.live_selected, 0, "the Live tab is not on screen");
+        }
+    }
+
+    // Every cell, with no results listed: the popup takes the click or closes.
+    #[test]
+    fn no_click_reaches_the_tab_beneath_the_search_popup() {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        state.selected_day = 1;
+        press(&mut state, KeyCode::Char('/'));
+        press(&mut state, KeyCode::Char('z'));
+        press(&mut state, KeyCode::Char('q'));
+        draw(&mut state);
+        let popup = state.layout.search_popup_area.expect("search drawn");
+        let beneath = |s: &AppState| (s.selected_day, s.selected_session, s.daily_panel, s.tab);
+        let before = beneath(&state);
+        for y in 0..45u16 {
+            for x in 0..140u16 {
+                handlers::mouse::handle_mouse_click(&mut state, x, y);
+                let inside = popup.contains((x, y).into());
+                assert_eq!(state.search_mode, inside, "at {x},{y}");
+                assert!(matches!(state.active_popup, ActivePopup::None));
+                if inside {
+                    assert!(beneath(&state) == before, "at {x},{y}");
+                    handlers::mouse::handle_double_click(&mut state, x, y);
+                    handlers::mouse::handle_mouse_scroll(&mut state, x, y, false);
+                    assert!(state.search_mode && beneath(&state) == before);
+                }
+                state.search_mode = true;
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_click_in_the_title_editor_keeps_what_was_typed() {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        press(&mut state, KeyCode::Char('t'));
+        press(&mut state, KeyCode::Char('Z'));
+        draw(&mut state);
+        let area = state.layout.active_popup_area.expect("editor drawn");
+        handlers::mouse::handle_mouse_click(&mut state, area.x + 4, area.y + 1);
+        handlers::mouse::handle_double_click(&mut state, area.x + 4, area.y + 1);
+        assert_eq!(state.title_input().expect("still open").text, "title-a0Z");
+    }
+
+    #[test]
+    fn a_ctrl_chord_neither_types_nor_runs_the_bare_key() {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        press(&mut state, KeyCode::Char('t'));
+        chord(&mut state, 'u');
+        assert_eq!(state.title_input().unwrap().text, "title-a0");
+        press(&mut state, KeyCode::Esc);
+
+        press(&mut state, KeyCode::Enter);
+        assert!(state.show_detail());
+        chord(&mut state, 'q');
+        assert!(state.show_detail(), "^Q is not q");
+    }
+
+    #[test]
+    fn a_second_title_generation_leaves_the_first_running() {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        let first = PathBuf::from("/nonexist/first.jsonl");
+        let (_tx, rx) = mpsc::channel();
+        state.updating_task = Some((rx, first.clone()));
+        press(&mut state, KeyCode::Char('t'));
+        chord(&mut state, 'r');
+        assert_eq!(state.updating_task.as_ref().unwrap().1, first);
+    }
+
+    #[test]
+    fn a_paste_reaches_the_project_picker_as_typing_does() {
+        let mut state = make_test_app_state(two_days());
+        press(&mut state, KeyCode::Char('p'));
+        let kind = paste_into_active_input(&mut state, "w/p\n").expect("a field has focus");
+        crate::handlers::dispatch::apply_text_input_side_effects(&mut state, kind);
+        assert_eq!(state.project_popup_query(), "w/p");
+        assert_eq!(state.project_popup_selected(), 1, "on the first match");
+    }
+
+    #[test]
+    fn day_activity_reopens_on_the_day_it_showed() {
+        let mut state = make_test_app_state(two_days());
+        state.tab = Tab::Daily;
+        state.selected_day = 1;
+        state.conv_back = Some(crate::state::DetailBack::DayActivity {
+            date: day(1),
+            scroll: 0,
+            cursor: 2,
+        });
+        state.show_conversation = true;
+        state.selected_day = 0;
+        crate::handlers::dispatch::close_conversation_view(&mut state);
+        assert_eq!(state.selected_day, 1);
+        assert!(state.show_day_activity());
+    }
+
+    #[test]
+    fn a_snippet_survives_letters_that_change_length_when_lowercased() {
+        // Lowercasing these changes their byte length.
+        for text in ["\u{212A}\u{212A}x tail", "İİİx tail", "head İ x"] {
+            let snippet = crate::search::extract_snippet(text, "X", 60);
+            assert!(snippet.contains('x'), "{snippet}");
+        }
+    }
 }

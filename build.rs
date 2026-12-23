@@ -4,8 +4,8 @@
 //! Without this the hook path stays at the default `.git/hooks` (which holds
 //! nothing), so the pre-commit / pre-push gates silently never fire.
 //!
-//! Safe in every other context: it no-ops outside a git work tree (e.g. a
-//! crate unpacked by `cargo install` from the registry has no `.git`), never
+//! Safe in every other context: it no-ops unless this checkout is itself the
+//! root of a git repo (a crate unpacked by `cargo install` is not), never
 //! fails the build, and skips when `CCSIGHT_NO_HOOK_INSTALL` is set so a
 //! contributor running their own hook setup isn't fought on every build.
 
@@ -26,15 +26,16 @@ fn main() {
         return;
     }
 
-    // Must be a git work tree. `cargo install ccsight` builds an unpacked
-    // tarball with no `.git`, where this command fails or prints "false".
-    let in_work_tree = Command::new("git")
-        .args(["rev-parse", "--is-inside-work-tree"])
+    // This checkout must itself be the repo: a crate unpacked beneath someone
+    // else's work tree (a git-managed home) would rewrite that repo's hooks.
+    let toplevel = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
-    if !in_work_tree {
+        .and_then(|o| std::fs::canonicalize(String::from_utf8_lossy(&o.stdout).trim()).ok());
+    let here = std::env::var_os("CARGO_MANIFEST_DIR").and_then(|d| std::fs::canonicalize(d).ok());
+    if here.is_none() || toplevel != here {
         return;
     }
 

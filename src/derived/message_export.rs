@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local};
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::aggregator::stats::is_human_prompt;
 use crate::aggregator::{DailyGroup, SessionInfo};
 use crate::domain::{ContentBlock, EntryType, LogEntry, MessageContent};
+use crate::infrastructure::{PARSE_BUDGET_BYTES, byte_budget_chunks};
 use crate::parser::JsonlParser;
 
 #[derive(Serialize)]
@@ -93,7 +95,7 @@ pub fn sync_default(groups: &[DailyGroup]) -> SyncStats {
 static SYNCING: AtomicBool = AtomicBool::new(false);
 
 /// Runs `job` unless one holding `flag` is still running: two syncs would
-/// write the same mirrors through the same per-process tmp name.
+/// parse and write the same mirrors twice.
 fn exclusive(flag: &AtomicBool, job: impl FnOnce() -> SyncStats) -> SyncStats {
     if flag.swap(true, Ordering::AcqRel) {
         return SyncStats::default();
@@ -131,7 +133,7 @@ fn sync_projects_and_cowork(groups: &[DailyGroup]) -> SyncStats {
 }
 
 /// Bump when a row's shape or meaning changes: every mirror is rewritten.
-const FORMAT: &str = "3";
+const FORMAT: u32 = 6;
 /// Marker in the mirror root naming the format its files are in.
 const FORMAT_FILE: &str = "FORMAT";
 
@@ -141,20 +143,29 @@ const FORMAT_FILE: &str = "FORMAT";
 pub fn sync(transcripts: &[Transcript], sources: &Sources, out_root: &Path) -> SyncStats {
     let mut stats = SyncStats::default();
     let marker = out_root.join(FORMAT_FILE);
-    let current = fs::read_to_string(&marker).is_ok_and(|f| f.trim() == FORMAT);
-    for t in transcripts {
-        let Some(out) = sources.mirror_of(&t.path, out_root) else {
-            continue;
-        };
-        let Some(src_mtime) = mtime(&t.path) else {
-            continue;
-        };
-        if current && mtime(&out) == Some(src_mtime) {
-            continue;
-        }
-        if write_mirror(t, &out, src_mtime).is_ok() {
-            stats.written += 1;
-        }
+    let on_disk = fs::read_to_string(&marker)
+        .ok()
+        .and_then(|f| f.trim().parse::<u32>().ok());
+    // A newer ccsight keeps these files; writing the older format back would
+    // have the two rewrite every mirror in turn.
+    if on_disk.is_some_and(|f| f > FORMAT) {
+        return stats;
+    }
+    let current = on_disk == Some(FORMAT);
+    let stale: Vec<(&Transcript, PathBuf, SystemTime)> = transcripts
+        .iter()
+        .filter_map(|t| {
+            let out = sources.mirror_of(&t.path, out_root)?;
+            let src_mtime = mtime(&t.path)?;
+            let up_to_date = current && mtime(&out) == Some(src_mtime);
+            (!up_to_date).then_some((t, out, src_mtime))
+        })
+        .collect();
+    for chunk in byte_budget_chunks(&stale, PARSE_BUDGET_BYTES, |(t, ..)| &t.path) {
+        stats.written += chunk
+            .par_iter()
+            .filter(|(t, out, src_mtime)| write_mirror(t, out, *src_mtime).is_ok())
+            .count();
     }
     let Ok(top) = fs::read_dir(out_root) else {
         return stats;
@@ -173,8 +184,7 @@ pub fn sync(transcripts: &[Transcript], sources: &Sources, out_root: &Path) -> S
     }
     crate::infrastructure::state_dir::sweep_stale_tmps(out_root);
     if !current && out_root.is_dir() {
-        let _ =
-            crate::infrastructure::atomic_write_with(&marker, |w| w.write_all(FORMAT.as_bytes()));
+        let _ = crate::infrastructure::atomic_write_with(&marker, |w| write!(w, "{FORMAT}"));
     }
     stats
 }
@@ -596,6 +606,24 @@ mod tests {
             sync(&files, &sources, &out_root).removed,
             0,
             "the marker is not a mirror"
+        );
+    }
+
+    // Two versions running at once must not rewrite each other's mirrors.
+    #[test]
+    fn mirrors_of_a_newer_format_are_left_alone() {
+        let tmp = Scratch::new("newer");
+        let (src_root, out_root, main) = one_main(&tmp);
+        let sources = only_projects(&src_root);
+        let files = [main_of(&main)];
+        assert_eq!(sync(&files, &sources, &out_root).written, 1);
+        let marker = out_root.join(FORMAT_FILE);
+        fs::write(&marker, (FORMAT + 1).to_string()).unwrap();
+        fs::write(&main, transcript() + &transcript()).unwrap();
+        assert_eq!(sync(&files, &sources, &out_root).written, 0);
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap(),
+            (FORMAT + 1).to_string()
         );
     }
 }

@@ -534,16 +534,13 @@ pub fn extract_snippet(text: &str, query: &str, max_len: usize) -> String {
         return text.chars().take(max_len).collect();
     }
 
-    let text_lower = text.to_lowercase();
-    let query_lower = query.to_lowercase();
-
-    if let Some(byte_pos) = text_lower.find(&query_lower) {
+    let first = crate::text::query_char_ranges(text, &query.to_lowercase())
+        .into_iter()
+        .next();
+    if let Some((hit_start, hit_end)) = first {
         let chars: Vec<char> = text.chars().collect();
-        let char_pos = text[..byte_pos].chars().count();
-        let query_len = query.chars().count();
-
-        let start = char_pos.saturating_sub(max_len / 2);
-        let end = (char_pos + query_len + max_len / 2).min(chars.len());
+        let start = hit_start.saturating_sub(max_len / 2);
+        let end = (hit_end + max_len / 2).min(chars.len());
 
         let mut snippet = String::new();
         if start > 0 {

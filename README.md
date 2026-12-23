@@ -11,11 +11,11 @@ Claude Code session analytics in the terminal, read from your local
 
 - **Find & resume past work** — full-text search over every conversation,
   open the transcript, copy a ready-to-paste `claude -r` resume command.
-- **Know when a session needs you** — the Live tab tracks busy / paused
-  sessions across reboots, whether each prompt cache is still warm, and the
-  CPU / memory of every process a session started, including ones left
-  running after it ended; `--wait` blocks until a session awaits input,
-  stalls, errors, or ends.
+- **Know when a session needs you** — the Live tab tracks sessions
+  waiting for you, busy, or paused across reboots, whether each prompt cache
+  is still warm, and the CPU / memory of every process a session started,
+  including ones left running after it ended; `--wait` blocks until a session
+  awaits input, stalls, errors, or ends.
 - **Audit your setup** — every MCP server, skill, command, and subagent
   marked active, stale, or never used.
 
@@ -101,9 +101,11 @@ Date filters apply to the date the matched message was written.
 claude mcp add --scope user ccsight -- ccsight --mcp
 ```
 
-Tools: `stats`, `sessions`, `search`, `live_sessions`. The first three take
-`date_from` / `date_to` (`YYYY-MM-DD`, local time). Other hosts: add
-`ccsight --mcp` as a stdio server.
+Tools: `stats`, `sessions`, `search`, `live_sessions`, `set_title`. The first
+three take `date_from` / `date_to` (`YYYY-MM-DD`, local time). `set_title`
+titles a session (the caller's own by default) by appending the row `/rename`
+writes to its transcript. Other hosts: add `ccsight --mcp` as a stdio server.
+After an upgrade, a running server switches to the new build on its next call.
 
 ## Data Source
 
@@ -118,7 +120,7 @@ Tools: `stats`, `sessions`, `search`, `live_sessions`. The first three take
 
 State lives under `~/.ccsight/` (cache, search index, pins, live history, and
 `messages/`: each transcript as text-only JSONL for `rg` / `jq`);
-`--clear-cache` keeps pins and history. AI titles and summaries run
+`--clear-cache` keeps pins, history and AI summaries. AI titles and summaries run
 `claude --safe-mode -p` in `~/.ccsight/generated/`, so their spend shows as
 that project.
 

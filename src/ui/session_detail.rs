@@ -6,6 +6,7 @@ use super::{
     shorten_project, theme, turns_text, wrap_hanging,
 };
 use crate::AppState;
+use crate::infrastructure::live_sessions::LiveTurn;
 use crate::text::truncate_with_ellipsis;
 use crate::view_model::resolved_title;
 use chrono::Local;
@@ -303,6 +304,12 @@ pub(super) fn draw_session_detail(
             if let Some(status) = &live.status {
                 spans.push(Span::styled(format!("  status: {status}"), label_style));
             }
+            if let LiveTurn::Waiting(on) = live.turn() {
+                spans.push(Span::styled(
+                    format!(" ({on})"),
+                    Style::default().fg(theme::WARNING),
+                ));
+            }
             if let Some(t) = live.started_at {
                 let started = t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
                 spans.push(Span::styled(format!("  started {started}"), label_style));
@@ -316,7 +323,10 @@ pub(super) fn draw_session_detail(
                     Style::default().fg(theme::VALUE),
                 ));
                 spans.push(Span::styled(
-                    format!(" · {} processes", tree.processes.len()),
+                    match tree.processes.len() {
+                        1 => " · 1 process".to_string(),
+                        n => format!(" · {n} processes"),
+                    },
                     label_style,
                 ));
             }

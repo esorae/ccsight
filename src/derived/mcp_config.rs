@@ -77,29 +77,50 @@ fn read_plugin_mcp_servers() -> HashSet<String> {
     result
 }
 
-/// Read server names from a plugin's `.mcp.json` and `.claude-plugin/plugin.json`
-/// (inline `mcpServers` form). Both are optional; either may be present.
+/// Server names a plugin declares: its `.mcp.json`, plus the manifest's
+/// `mcpServers` — an inline map, a path to a `.json` file, or a list of either.
 fn plugin_servers_from_install_path(install_path: &Path) -> HashSet<String> {
+    let read = |path: PathBuf| {
+        let content = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<serde_json::Value>(&content).ok()
+    };
     let mut out = HashSet::new();
-    let mcp_json = install_path.join(".mcp.json");
-    if let Ok(content) = std::fs::read_to_string(&mcp_json)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&content)
-        && let Some(obj) = v.get("mcpServers").and_then(|v| v.as_object())
-    {
-        for k in obj.keys() {
-            out.insert(k.clone());
-        }
+    if let Some(file) = read(install_path.join(".mcp.json")) {
+        out.extend(servers_in_file(&file));
     }
-    let plugin_json = install_path.join(".claude-plugin/plugin.json");
-    if let Ok(content) = std::fs::read_to_string(&plugin_json)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&content)
-        && let Some(obj) = v.get("mcpServers").and_then(|v| v.as_object())
-    {
-        for k in obj.keys() {
-            out.insert(k.clone());
+    let manifest = read(install_path.join(".claude-plugin/plugin.json"));
+    let declared = match manifest.as_ref().and_then(|m| m.get("mcpServers")) {
+        Some(serde_json::Value::Array(items)) => items.iter().collect(),
+        Some(one) => vec![one],
+        None => Vec::new(),
+    };
+    for item in declared {
+        match item {
+            serde_json::Value::Object(map) => out.extend(map.keys().cloned()),
+            serde_json::Value::String(path) if path.ends_with(".json") => {
+                if let Some(file) = read(install_path.join(path)) {
+                    out.extend(servers_in_file(&file));
+                }
+            }
+            _ => {}
         }
     }
     out
+}
+
+/// A server file holds its map under `mcpServers` or is the map itself.
+fn servers_in_file(file: &serde_json::Value) -> Vec<String> {
+    let is_server = |v: &serde_json::Value| v.get("command").is_some() || v.get("url").is_some();
+    match file.get("mcpServers").and_then(|v| v.as_object()) {
+        Some(map) => map.keys().cloned().collect(),
+        None => file
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| is_server(v))
+            .map(|(k, _)| k.clone())
+            .collect(),
+    }
 }
 
 fn claude_config_path() -> Option<PathBuf> {
@@ -226,6 +247,33 @@ mod tests {
             total_calls: 0,
         };
         assert!(s.is_underutilized(Utc::now(), 30));
+    }
+
+    // A manifest names its servers inline, by file, or as a list of both; a
+    // server file may leave out the `mcpServers` wrapper.
+    #[test]
+    fn plugin_servers_are_read_from_every_declared_shape() {
+        let dir = std::env::temp_dir().join(format!("ccsight-shapes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        let put = |name: &str, body: &str| std::fs::write(dir.join(name), body).unwrap();
+        put(
+            ".mcp.json",
+            r#"{"flat":{"command":"x"},"note":{"text":"x"}}"#,
+        );
+        put("extra.json", r#"{"mcpServers":{"by-path":{"url":"x"}}}"#);
+        let declare = |servers: &str| {
+            let manifest = format!(r#"{{"name":"p","mcpServers":{servers}}}"#);
+            put(".claude-plugin/plugin.json", &manifest);
+            let mut names: Vec<_> = plugin_servers_from_install_path(&dir).into_iter().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(declare(r#""./extra.json""#), ["by-path", "flat"]);
+        assert_eq!(
+            declare(r#"["./extra.json", {"inline":{"command":"x"}}, "./b.mcpb"]"#),
+            ["by-path", "flat", "inline"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

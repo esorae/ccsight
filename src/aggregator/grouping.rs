@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, NaiveDate, Timelike, Utc};
+use rayon::prelude::*;
 
 use crate::aggregator::TokenStats;
-use crate::domain::EntryType;
-use crate::infrastructure::Cache;
+use crate::domain::{EntryType, LogEntry};
+use crate::infrastructure::{Cache, PARSE_BUDGET_BYTES, byte_budget_chunks};
 use crate::parser::JsonlParser;
 
 pub type ModelTokens = TokenStats;
@@ -280,6 +281,27 @@ pub(crate) fn cost_summary(groups: &[DailyGroup]) -> CostSummary {
     }
 }
 
+/// The dedup keys one file holds, by who is credited: this file, or another
+/// one read before it that holds the same reply.
+#[derive(Default)]
+pub(crate) struct FileKeys {
+    owned: Vec<String>,
+    shared: Vec<String>,
+}
+
+impl FileKeys {
+    /// Whether this file is the first to hold `key`, and so is credited.
+    fn claim(&mut self, key: String, global_seen: &mut std::collections::HashSet<String>) -> bool {
+        let first = global_seen.insert(key.clone());
+        if first {
+            self.owned.push(key);
+        } else {
+            self.shared.push(key);
+        }
+        first
+    }
+}
+
 /// Churn an entry contributes once cross-file dedup is applied. A fork or a
 /// continuation copies its parent session's tool results — same `uuid` —
 /// into its own file, so each copy would count its edits again. Keyed into
@@ -287,7 +309,7 @@ pub(crate) fn cost_summary(groups: &[DailyGroup]) -> CostSummary {
 pub(crate) fn credited_churn(
     entry: &crate::domain::LogEntry,
     global_seen: &mut std::collections::HashSet<String>,
-    credited: &mut Vec<String>,
+    keys: &mut FileKeys,
 ) -> crate::domain::LineChurn {
     let churn = entry.line_churn();
     if churn == crate::domain::LineChurn::default() {
@@ -296,9 +318,7 @@ pub(crate) fn credited_churn(
     let Some(uuid) = entry.uuid.as_deref() else {
         return churn;
     };
-    let key = format!("churn:{uuid}");
-    if global_seen.insert(key.clone()) {
-        credited.push(key);
+    if keys.claim(format!("churn:{uuid}"), global_seen) {
         churn
     } else {
         crate::domain::LineChurn::default()
@@ -321,15 +341,22 @@ pub fn load_progress() -> (usize, usize) {
     )
 }
 
-/// `(mtime secs, size)` — the pair `Cache::is_valid` compares against.
-fn file_stamp(file: &Path) -> (u64, u64) {
-    let meta = std::fs::metadata(file).ok();
-    let modified_secs = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    (modified_secs, meta.map_or(0, |m| m.len()))
+/// One transcript as read, before anything is counted.
+struct ParsedFile {
+    /// Taken before the read: lines appended mid-parse then leave the cache
+    /// entry stale, so the next load re-parses them.
+    stamp: (u64, u64),
+    /// `None` when the file could not be read.
+    entries: Option<Vec<LogEntry>>,
+}
+
+impl ParsedFile {
+    fn read(file: &Path) -> Self {
+        Self {
+            stamp: crate::infrastructure::file_stamp(file),
+            entries: JsonlParser::parse_file(file).ok(),
+        }
+    }
 }
 
 pub struct DailyGrouper;
@@ -350,6 +377,11 @@ impl DailyGrouper {
     ) -> (Vec<DailyGroup>, crate::aggregator::CacheStats) {
         let mut date_map: HashMap<NaiveDate, Vec<SessionInfo>> = HashMap::new();
 
+        // A deleted transcript's replies pass to a file still holding them
+        // (a fork, a resumed copy), so those files are read again.
+        let orphaned = cache.as_mut().map(Cache::take_orphaned_keys);
+        let orphaned = orphaned.unwrap_or_default();
+
         // Resume/branch rewrites duplicate (msg_id, requestId) across files but
         // bill once, so cache hits' hashes are pre-loaded. Hits are decided
         // ONCE and shared with the walk: a file the walk re-parses anyway
@@ -361,7 +393,13 @@ impl DailyGrouper {
                 .map_or_else(std::collections::HashSet::new, |c| {
                     files
                         .iter()
-                        .filter(|f| c.is_valid(f) && c.get(f).is_some())
+                        .filter(|f| {
+                            c.is_valid(f)
+                                && c.get(f).is_some_and(|e| {
+                                    orphaned.is_empty()
+                                        || !e.shared_hashes.iter().any(|h| orphaned.contains(h))
+                                })
+                        })
                         .collect()
                 });
         let mut global_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -387,10 +425,34 @@ impl DailyGrouper {
         };
         PROGRESS_DONE.store(0, Ordering::Relaxed);
         PROGRESS_TOTAL.store(sorted_files.len(), Ordering::Relaxed);
+        // Files are parsed in parallel, a bounded chunk ahead of the walk; the
+        // walk itself stays in order, since it credits each reply to the
+        // first file holding it.
+        let misses: Vec<&PathBuf> = sorted_files
+            .iter()
+            .copied()
+            .filter(|f| !hits.contains(*f))
+            .collect();
+        let mut chunks = byte_budget_chunks(&misses, PARSE_BUDGET_BYTES, |f| f).into_iter();
+        let mut parsed_ahead: HashMap<&PathBuf, ParsedFile> = HashMap::new();
         for file in &sorted_files {
             PROGRESS_DONE.fetch_add(1, Ordering::Relaxed);
-            let (sessions_by_date, parsed) =
-                Self::get_sessions_by_date(file, cache, &mut global_seen, hits.contains(*file));
+            let is_hit = hits.contains(*file);
+            if !is_hit && !parsed_ahead.contains_key(*file) {
+                parsed_ahead = chunks
+                    .next()
+                    .unwrap_or_default()
+                    .par_iter()
+                    .map(|f| (*f, ParsedFile::read(f)))
+                    .collect();
+            }
+            let (sessions_by_date, parsed) = Self::get_sessions_by_date(
+                file,
+                cache,
+                &mut global_seen,
+                is_hit,
+                parsed_ahead.remove(*file),
+            );
             if parsed {
                 parsed_any = true;
                 cache_stats.parsed_files += 1;
@@ -405,7 +467,7 @@ impl DailyGrouper {
         // Save only when we actually parsed something — pure cache-hit runs
         // skip the I/O so warm `--daily` stays fast.
         if parsed_any && let Some(c) = cache.as_ref() {
-            let _ = c.save();
+            let _ = c.save_throttled();
         }
 
         for sessions in date_map.values_mut() {
@@ -424,6 +486,7 @@ impl DailyGrouper {
             .collect();
 
         groups.sort_by_key(|g| std::cmp::Reverse(g.date));
+        file_subagents_under_parent_projects(&mut groups);
         (groups, cache_stats)
     }
 
@@ -432,6 +495,7 @@ impl DailyGrouper {
         cache: &mut Option<Cache>,
         global_seen: &mut std::collections::HashSet<String>,
         hit: bool,
+        parsed: Option<ParsedFile>,
     ) -> (Vec<(NaiveDate, SessionInfo)>, bool) {
         if hit
             && let Some(c) = cache.as_ref()
@@ -442,7 +506,10 @@ impl DailyGrouper {
             return (Self::build_sessions_from_cache(file, cached), false);
         }
 
-        let sessions = Self::parse_and_build_sessions(file, cache, global_seen);
+        let sessions = match parsed {
+            Some(parsed) => Self::build_sessions(file, parsed, cache, global_seen),
+            None => Self::parse_and_build_sessions(file, cache, global_seen),
+        };
         (sessions, true)
     }
 
@@ -453,7 +520,7 @@ impl DailyGrouper {
         let project_name = cached
             .project_name
             .clone()
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
 
         let session_first = cached.first_timestamp.unwrap_or_else(chrono::Utc::now);
         let session_start_date = cached
@@ -529,21 +596,17 @@ impl DailyGrouper {
         cache: &mut Option<Cache>,
         global_seen: &mut std::collections::HashSet<String>,
     ) -> Vec<(NaiveDate, SessionInfo)> {
-        // Stamped before the read: lines appended mid-parse then leave the
-        // entry stale, so the next load re-parses them.
-        let stamp = file_stamp(file);
-        Self::parse_and_build_sessions_stamped(file, stamp, cache, global_seen)
+        Self::build_sessions(file, ParsedFile::read(file), cache, global_seen)
     }
 
-    /// `stamp` is the file's `(mtime secs, size)` taken before parsing; the
-    /// cache entry records it as the version these slices cover.
-    fn parse_and_build_sessions_stamped(
+    fn build_sessions(
         file: &Path,
-        (modified_secs, file_size): (u64, u64),
+        parsed: ParsedFile,
         cache: &mut Option<Cache>,
         global_seen: &mut std::collections::HashSet<String>,
     ) -> Vec<(NaiveDate, SessionInfo)> {
-        let Ok(entries) = JsonlParser::parse_file(file) else {
+        let (modified_secs, file_size) = parsed.stamp;
+        let Some(entries) = parsed.entries else {
             return vec![];
         };
 
@@ -581,7 +644,7 @@ impl DailyGrouper {
             file,
             Self::extract_project_name_from_entries(&entries),
         )
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| UNKNOWN_PROJECT.to_string());
         let verified_cwd = crate::aggregator::extract_verified_cwd(&entries, file);
 
         // Branch can change mid-session (`git checkout`, worktree switch),
@@ -662,10 +725,9 @@ impl DailyGrouper {
 
         let mut daily_stats: HashMap<NaiveDate, crate::infrastructure::CachedDailyStats> =
             HashMap::new();
-        // Hashes credited to THIS file (passed the cross-file dedup check
-        // below). Stored in the cache so the next run's pre-load pass
-        // restores them to global_seen without re-parsing every file.
-        let mut file_unique_hashes: Vec<String> = Vec::new();
+        // Stored in the cache so the next run's pre-load pass restores the
+        // owned keys to global_seen without re-parsing every file.
+        let mut keys = FileKeys::default();
         let session_id_from_entries = crate::aggregator::stats::session_id_of(&entries);
 
         for entry in &entries {
@@ -681,7 +743,7 @@ impl DailyGrouper {
                 }
                 stats
                     .line_churn
-                    .add(credited_churn(entry, global_seen, &mut file_unique_hashes));
+                    .add(credited_churn(entry, global_seen, &mut keys));
 
                 if let Some(ref message) = entry.message {
                     use crate::domain::MessageContent;
@@ -751,11 +813,10 @@ impl DailyGrouper {
                         // Global dedup: one response repeated across lines
                         // or JSONLs (resume / branch) should bill once.
                         // Skip if another line already credited it.
-                        if let Some(hash) = crate::parser::JsonlParser::entry_hash(entry) {
-                            if !global_seen.insert(hash.clone()) {
-                                continue;
-                            }
-                            file_unique_hashes.push(hash);
+                        if let Some(hash) = crate::parser::JsonlParser::entry_hash(entry)
+                            && !keys.claim(hash, global_seen)
+                        {
+                            continue;
                         }
                         let model_key = message
                             .model
@@ -795,7 +856,8 @@ impl DailyGrouper {
         let entry = crate::infrastructure::CachedFileStats {
             modified_secs,
             file_size,
-            unique_hashes: file_unique_hashes,
+            unique_hashes: keys.owned,
+            shared_hashes: keys.shared,
             session_date: Some(session_start_date),
             project_name: Some(project_name),
             verified_cwd,
@@ -912,6 +974,25 @@ pub(crate) fn day_subagent_spend(session: &SessionInfo, groups: &[DailyGroup]) -
         .find(|g| g.date == day)
         .map(|g| g.subagent_spend(&session.file_path))
         .unwrap_or_default()
+}
+
+/// A subagent works for its parent's project wherever it runs: its own cwd is
+/// often a throwaway worktree or scratch dir. With no parent on record it
+/// keeps its own cwd, since a guessed project would be worse than an odd one.
+const UNKNOWN_PROJECT: &str = "unknown";
+
+fn file_subagents_under_parent_projects(groups: &mut [DailyGroup]) {
+    let parents: HashMap<PathBuf, String> = groups
+        .iter()
+        .flat_map(|g| &g.sessions)
+        .filter(|s| s.parent_path.is_none() && s.project_name != UNKNOWN_PROJECT)
+        .map(|s| (s.file_path.clone(), s.project_name.clone()))
+        .collect();
+    for s in groups.iter_mut().flat_map(|g| &mut g.sessions) {
+        if let Some(project) = s.parent_path.as_ref().and_then(|p| parents.get(p)) {
+            s.project_name.clone_from(project);
+        }
+    }
 }
 
 /// A subagent's entries carry its parent's `sessionId`, and the parent sits in
@@ -1776,9 +1857,13 @@ mod tests {
         });
         std::fs::write(&path, format!("{line}\n")).unwrap();
         let mut cache = Some(crate::infrastructure::Cache::new_empty());
-        let _ = DailyGrouper::parse_and_build_sessions_stamped(
+        let parsed = ParsedFile {
+            stamp: (7, 3),
+            ..ParsedFile::read(&path)
+        };
+        let _ = DailyGrouper::build_sessions(
             &path,
-            (7, 3),
+            parsed,
             &mut cache,
             &mut std::collections::HashSet::new(),
         );
@@ -1955,6 +2040,57 @@ mod tests {
             .sum();
         assert_eq!(output, 57, "the file was deduped against its own hashes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Two transcripts hold one reply and the first is credited with it. Once
+    // that file is deleted, the copy is what still shows the spend.
+    #[test]
+    fn a_deleted_transcripts_replies_pass_to_the_copy_still_holding_them() {
+        use crate::infrastructure::Cache;
+        let dir = std::env::temp_dir().join(format!("ccsight-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reply = |id: &str, out: u64| {
+            let message = serde_json::json!({
+                "id": id, "role": "assistant", "model": "claude-opus-5",
+                "content": "hi", "usage": {"input_tokens": 1, "output_tokens": out}
+            });
+            assistant_line(id, Some(id), "2026-02-25T10:00:00Z", message).to_string() + "\n"
+        };
+        let (original, fork) = (dir.join("a.jsonl"), dir.join("b.jsonl"));
+        std::fs::write(&original, reply("m1", 50)).unwrap();
+        std::fs::write(&fork, reply("m1", 50) + &reply("m2", 7)).unwrap();
+        let output = |files: &[PathBuf], cache: &mut Option<Cache>| -> u64 {
+            DailyGrouper::group_by_date_with_shared_cache(files, cache)
+                .iter()
+                .flat_map(|g| &g.sessions)
+                .map(|s| s.day_output_tokens)
+                .sum()
+        };
+        let mut cache = Some(Cache::new_empty());
+        let both = [original.clone(), fork.clone()];
+        assert_eq!(output(&both, &mut cache), 57);
+        let only_fork = [fork];
+        // Left out of this run but still on disk: its replies stay its own.
+        assert_eq!(output(&only_fork, &mut cache), 7);
+        std::fs::remove_file(&original).unwrap();
+        assert_eq!(output(&only_fork, &mut cache), 57);
+        assert_eq!(output(&only_fork, &mut cache), 57, "and stays so when warm");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_parent_without_a_project_leaves_its_subagents_project_alone() {
+        let mut parent = crate::test_helpers::helpers::make_session(UNKNOWN_PROJECT, None, None);
+        parent.file_path = PathBuf::from("/p.jsonl");
+        let mut sub = crate::test_helpers::helpers::make_session("~/app", None, None);
+        sub.parent_path = Some(PathBuf::from("/p.jsonl"));
+        let today = Local::now().date_naive();
+        let mut groups = [crate::test_helpers::helpers::make_daily_group(
+            today,
+            vec![parent, sub],
+        )];
+        file_subagents_under_parent_projects(&mut groups);
+        assert_eq!(groups[0].sessions[1].project_name, "~/app");
     }
 
     /// Walks `lines` as one fresh transcript: `(date, input, output)` for
@@ -2390,6 +2526,49 @@ mod tests {
             subagent_parent_path(Path::new("/p/slug/pid.jsonl"), Some("pid")),
             None
         );
+    }
+
+    #[test]
+    fn a_subagent_counts_under_its_parents_project_on_every_day() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session_with_tokens};
+        let mut parent = make_session_with_tokens("~/repo", 1_000, 0, "claude-opus-4-6");
+        parent.file_path = PathBuf::from("/p/slug/pid.jsonl");
+        let sub = |name: &str, parent_path: Option<&str>| {
+            let mut s = make_session_with_tokens("~/repo/scratch", 1_000, 0, "claude-opus-4-6");
+            s.file_path = PathBuf::from(format!("/p/slug/pid/subagents/{name}.jsonl"));
+            s.is_subagent = true;
+            s.parent_path = parent_path.map(PathBuf::from);
+            s
+        };
+        let today = chrono::Local::now().date_naive();
+        let mut groups = vec![
+            make_daily_group(
+                today,
+                vec![
+                    parent.clone(),
+                    sub("agent-a", Some("/p/slug/pid.jsonl")),
+                    sub("agent-orphan", Some("/p/slug/gone.jsonl")),
+                    sub("agent-unowned", None),
+                ],
+            ),
+            make_daily_group(
+                today - chrono::Duration::days(1),
+                vec![sub("agent-a", Some("/p/slug/pid.jsonl"))],
+            ),
+        ];
+        let before = crate::aggregator::Stats::from_groups(&groups);
+
+        file_subagents_under_parent_projects(&mut groups);
+
+        let project = |day: usize, i: usize| groups[day].sessions[i].project_name.as_str();
+        assert_eq!(project(0, 1), "~/repo");
+        assert_eq!(project(1, 0), "~/repo", "a later day follows too");
+        assert_eq!(project(0, 2), "~/repo/scratch", "no parent on record");
+        assert_eq!(project(0, 3), "~/repo/scratch", "no parent at all");
+        let after = crate::aggregator::Stats::from_groups(&groups);
+        assert_eq!(after.total_tokens, before.total_tokens);
+        assert_eq!(after.project_stats["~/repo"].tokens, 3_000);
+        assert_eq!(after.project_stats["~/repo"].sessions, 1);
     }
 
     #[test]

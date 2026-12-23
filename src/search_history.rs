@@ -48,11 +48,7 @@ impl SearchHistory {
                 // Moved aside rather than written over, as pins.json is: the
                 // history starts fresh and the old file stays recoverable.
                 Err(_) => {
-                    let aside = path.with_extension(format!(
-                        "json.corrupt-{}",
-                        chrono::Utc::now().format("%Y%m%dT%H%M%S")
-                    ));
-                    if std::fs::rename(&path, &aside).is_err() {
+                    if crate::infrastructure::set_aside_corrupt(&path).is_err() {
                         return Self::default();
                     }
                     OnDisk::default()
@@ -73,18 +69,32 @@ impl SearchHistory {
         }
     }
 
-    /// Append a query to the history (and persist). Dedupes against the
-    /// last entry so spamming Enter on the same query doesn't bloat the
-    /// file. Empty queries are ignored.
+    /// Append a query to the history (and persist), on top of what other
+    /// ccsights saved meanwhile. Empty queries are ignored.
     pub fn push(&mut self, query: &str) {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return;
         }
-        if self.entries.back().is_some_and(|last| last == trimmed) {
-            self.reset_cursor();
+        self.reset_cursor();
+        let Some(path) = self.path.clone() else {
+            self.append(trimmed);
             return;
+        };
+        let saved = crate::infrastructure::with_file_lock(&path, || -> Result<Self> {
+            let mut fresh = Self::load_from(path.clone());
+            anyhow::ensure!(fresh.path.is_some(), "the history file is unreadable");
+            fresh.append(trimmed);
+            fresh.save()?;
+            Ok(fresh)
+        });
+        match saved {
+            Ok(fresh) => *self = fresh,
+            Err(_) => self.append(trimmed),
         }
+    }
+
+    fn append(&mut self, trimmed: &str) {
         // Move existing duplicate to the end rather than keeping two copies.
         if let Some(pos) = self.entries.iter().position(|e| e == trimmed) {
             self.entries.remove(pos);
@@ -93,8 +103,6 @@ impl SearchHistory {
         while self.entries.len() > MAX_ENTRIES {
             self.entries.pop_front();
         }
-        self.reset_cursor();
-        let _ = self.save();
     }
 
     fn save(&self) -> Result<()> {
@@ -198,6 +206,20 @@ mod tests {
         let mut h = SearchHistory::default();
         h.push("query");
         assert!(h.path.is_none(), "a default history has nowhere to write");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_handles_keep_each_others_queries() {
+        let dir = std::env::temp_dir().join(format!("ccsight-history2-{}", std::process::id()));
+        let path = dir.join("h.json");
+        let open = || SearchHistory::load_from(path.clone());
+        let (mut a, mut b) = (open(), open());
+        a.push("one");
+        b.push("two");
+        a.push("three");
+        assert_eq!(open().entries, ["one", "two", "three"]);
+        assert_eq!(a.entries, ["one", "two", "three"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

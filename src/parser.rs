@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
-use crate::domain::LogEntry;
+use crate::domain::{EntryType, LogEntry, Message, MessageContent};
 
 // Conservative limits to prevent DoS from malformed files
 // These can be overridden via environment variables if needed
@@ -164,6 +164,7 @@ impl JsonlParser {
         let mut fold = Fold {
             entries: Vec::new(),
             hash_to_index: HashMap::new(),
+            user_rows: HashSet::new(),
             limit: limits.entries,
             truncated: false,
         };
@@ -191,7 +192,9 @@ impl JsonlParser {
         Ok((fold.entries, fold.truncated))
     }
 
-    fn parse_line(line: &str, line_size_limit: usize) -> Option<LogEntry> {
+    /// One transcript row as an entry; a prompt typed mid-turn becomes the
+    /// user message it is.
+    pub fn parse_line(line: &str, line_size_limit: usize) -> Option<LogEntry> {
         if line.len() > line_size_limit || line.trim().is_empty() {
             return None;
         }
@@ -208,28 +211,60 @@ impl JsonlParser {
         {
             entry.timestamp = Some(ts.with_timezone(&chrono::Utc));
         }
+        if entry.entry_type == EntryType::Unknown
+            && let Some(content) = queued_prompt(line)
+        {
+            entry.entry_type = EntryType::User;
+            entry.message = Some(Message::from_user(content));
+        }
         Some(entry)
     }
 
-    /// The key one response bills under. Without a request id a real
-    /// message id (`msg_`) still names one response, which older logs split
-    /// into a line per content block, each repeating the whole usage.
+    /// The key one response bills under. A real message id (`msg_`) names
+    /// one response wherever it is copied; Cowork and older logs carry no
+    /// `requestId`, so only another id form needs one to be a key.
     pub fn entry_hash(entry: &LogEntry) -> Option<String> {
-        if let Some(hash) = Self::create_dedup_hash(entry) {
-            return Some(hash);
-        }
         let message_id = entry.message.as_ref()?.id.as_deref()?;
-        let session_id = entry.session_id.as_deref()?;
-        message_id
-            .starts_with("msg_")
-            .then(|| format!("{message_id}:session:{session_id}"))
-    }
-
-    fn create_dedup_hash(entry: &LogEntry) -> Option<String> {
-        let request_id = entry.request_id.as_ref()?;
-        let message_id = entry.message.as_ref()?.id.as_ref()?;
+        if message_id.starts_with("msg_") {
+            return Some(message_id.to_string());
+        }
+        let request_id = entry.request_id.as_deref()?;
         Some(format!("{message_id}:{request_id}"))
     }
+}
+
+/// What the user typed while Claude was working. Claude Code hands it to the
+/// running turn and logs it only as an attachment; the same row kind also
+/// carries task notifications and other sessions' messages, which nobody typed.
+fn queued_prompt(line: &str) -> Option<MessageContent> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        attachment: Queued,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Queued {
+        #[serde(rename = "type")]
+        kind: String,
+        prompt: MessageContent,
+        command_mode: Option<String>,
+        origin: Option<Origin>,
+        #[serde(default)]
+        is_meta: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Origin {
+        kind: String,
+    }
+    if !line.contains("\"queued_command\"") {
+        return None;
+    }
+    let queued = serde_json::from_str::<Row>(line).ok()?.attachment;
+    let typed = queued.kind == "queued_command"
+        && queued.command_mode.as_deref() == Some("prompt")
+        && queued.origin.is_none_or(|o| o.kind == "human")
+        && !queued.is_meta;
+    typed.then_some(queued.prompt)
 }
 
 fn usage_counts(entry: &LogEntry) -> Counts {
@@ -258,12 +293,52 @@ impl<R: Read> Read for CountingReader<'_, R> {
     }
 }
 
-/// The in-order half of a parse: dedup by message + request id, and the
+/// Gathers a response's blocks onto its latest line, in file order: each line
+/// holds one block, and a replayed line repeats one already held.
+fn merge_content(earlier: &mut LogEntry, latest: &mut LogEntry) {
+    use crate::domain::{ContentBlock, MessageContent};
+    let (Some(old), Some(new)) = (earlier.message.take(), latest.message.as_mut()) else {
+        return;
+    };
+    let (MessageContent::Blocks(mut held), MessageContent::Blocks(fresh)) =
+        (old.content, &mut new.content)
+    else {
+        return;
+    };
+    let same = |a: &ContentBlock, b: &ContentBlock| match (a, b) {
+        (ContentBlock::ToolUse { id: Some(a), .. }, ContentBlock::ToolUse { id: Some(b), .. }) => {
+            a == b
+        }
+        (ContentBlock::Text { text: a }, ContentBlock::Text { text: b }) => a == b,
+        (
+            ContentBlock::Thinking {
+                thinking: a,
+                signature: sa,
+            },
+            ContentBlock::Thinking {
+                thinking: b,
+                signature: sb,
+            },
+        ) => a == b && sa == sb,
+        (ContentBlock::Unknown, ContentBlock::Unknown) => true,
+        _ => false,
+    };
+    for block in fresh.drain(..) {
+        if !held.iter().any(|h| same(h, &block)) {
+            held.push(block);
+        }
+    }
+    *fresh = held;
+}
+
+/// The in-order half of a parse: one entry per response, and the
 /// entry cap. `push` takes one slot per input line, parsed or not, and
 /// returns `false` once the cap has stopped the walk.
 struct Fold {
     entries: Vec<LogEntry>,
     hash_to_index: HashMap<String, Seen>,
+    /// The uuids of the user rows held.
+    user_rows: HashSet<String>,
     limit: usize,
     truncated: bool,
 }
@@ -297,7 +372,14 @@ impl Fold {
         let Some(entry) = entry else {
             return true;
         };
-        if let Some(hash) = JsonlParser::create_dedup_hash(&entry) {
+        // Claude Code can log a stretch of the conversation again further down.
+        if entry.entry_type == EntryType::User
+            && let Some(uuid) = &entry.uuid
+            && !self.user_rows.insert(uuid.clone())
+        {
+            return true;
+        }
+        if let Some(hash) = JsonlParser::entry_hash(&entry) {
             let counts = usage_counts(&entry);
             if let Some(seen) = self.hash_to_index.get_mut(&hash) {
                 // A replay re-stamps a response with the time of the replay,
@@ -314,6 +396,7 @@ impl Fold {
                     }
                     None => seen.first.push((counts, entry.timestamp)),
                 }
+                merge_content(&mut self.entries[seen.index], &mut entry);
                 self.entries[seen.index] = entry;
             } else {
                 let first = vec![(counts, entry.timestamp)];
@@ -475,6 +558,45 @@ mod tests {
     /// One `(message.id, requestId)` pair repeated across lines — a retried
     /// request. The later line carries the settled usage, so it must win.
     #[test]
+    fn a_prompt_typed_mid_turn_reads_as_a_user_message() {
+        let row = |uuid: &str, attachment: &str| {
+            format!(
+                r#"{{"type":"attachment","uuid":"{uuid}","timestamp":"2026-01-01T00:00:00Z","attachment":{attachment}}}"# // lint-ok: date-literal
+            )
+        };
+        let typed = r#"{"type":"queued_command","commandMode":"prompt","prompt":"also this"}"#;
+        let lines = [
+            row("a", typed),
+            row(
+                "b",
+                r#"{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"text","text":"and that"},{"type":"image"}]}"#,
+            ),
+            row(
+                "c",
+                r#"{"type":"queued_command","commandMode":"task-notification","prompt":"a task ended"}"#,
+            ),
+            row(
+                "d",
+                r#"{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"isMeta":true,"prompt":"from an agent"}"#,
+            ),
+            row(
+                "e",
+                r#"{"type":"hook_success","content":"\"queued_command\""}"#,
+            ),
+            // The same row logged again.
+            row("a", typed),
+        ];
+        let entries = JsonlParser::parse_entries(lines.join("\n").as_bytes());
+        let said: Vec<String> = entries
+            .iter()
+            .filter(|e| e.entry_type == EntryType::User)
+            .map(|e| e.message.as_ref().unwrap().content.extract_text())
+            .collect();
+        assert_eq!(said, ["also this", "and that"]);
+        assert_eq!(entries.len(), 5, "only the repeated row is dropped");
+    }
+
+    #[test]
     fn dedup_keeps_the_last_line_for_a_repeated_message_and_request_id() {
         let bytes = concat!(
             r#"{"type":"assistant","uuid":"u1","requestId":"r1","message":{"role":"assistant","id":"m1","content":"stale"}}"#,
@@ -490,6 +612,48 @@ mod tests {
             Some("u2"),
             "first-wins would keep the stale usage of a retried request"
         );
+    }
+
+    // Claude Code logs one line per content block, so the lines add up to the
+    // reply; a resume replays lines whole, which adds nothing.
+    #[test]
+    fn a_reply_split_over_lines_keeps_every_block_once() {
+        use crate::domain::{ContentBlock, MessageContent};
+        let line = |block: &str, output: u32| {
+            format!(
+                r#"{{"type":"assistant","message":{{"role":"assistant","id":"msg_1","content":[{block}],"usage":{{"input_tokens":1,"output_tokens":{output}}}}}}}"#
+            )
+        };
+        let text = r#"{"type":"text","text":"on it"}"#;
+        let tool =
+            |id: &str| format!(r#"{{"type":"tool_use","id":"{id}","name":"Read","input":{{}}}}"#);
+        let body = [
+            line(r#"{"type":"thinking","thinking":"hm","signature":"s"}"#, 1),
+            line(text, 1),
+            line(&tool("t1"), 1),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#.to_string(),
+            line(&tool("t2"), 9),
+            line(text, 9),
+            line(&tool("t1"), 9),
+        ]
+        .join("\n");
+        let entries = JsonlParser::parse_entries(body.as_bytes());
+        assert_eq!(entries.len(), 2, "one reply, one result");
+        let message = entries[0].message.as_ref().unwrap();
+        assert_eq!(message.usage.as_ref().unwrap().output_tokens, 9);
+        let MessageContent::Blocks(blocks) = &message.content else {
+            panic!("blocks expected");
+        };
+        let kinds: Vec<&str> = blocks
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Thinking { .. } => "thinking",
+                ContentBlock::Text { text } => text,
+                ContentBlock::ToolUse { id, .. } => id.as_deref().unwrap(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["thinking", "on it", "t1", "t2"]);
     }
 
     #[test]

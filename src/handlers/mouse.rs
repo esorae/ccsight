@@ -58,16 +58,15 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
         return;
     }
 
-    if state.search_mode
-        && !state.search_results.is_empty()
-        && let Some((area, scroll_start, item_height)) = state.layout.search_results_area
-        && in_area(column, row, &area)
-    {
-        // The results block has no top border: the first result starts at `area.y`.
-        let relative_row = (row - area.y) as usize;
-        let clicked_idx = scroll_start + relative_row / item_height;
-        if clicked_idx < state.search_results.len() {
+    if search_on_top(state) {
+        if let Some(clicked_idx) = search_result_row(state, column, row) {
             state.search_selected = clicked_idx;
+        } else if !state
+            .layout
+            .search_popup_area
+            .is_some_and(|a| in_area(column, row, &a))
+        {
+            crate::handlers::dispatch::dismiss_overlay(state);
         }
         return;
     }
@@ -189,7 +188,6 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
 
     // Check if click is on session list title (mode toggle) in conversation view
     if state.show_conversation
-        && state.tab == Tab::Daily
         && let Some((area, _, _)) = state.layout.session_list_area
         && column >= area.x
         && column < area.x + area.width
@@ -346,7 +344,7 @@ pub(crate) fn handle_mouse_click(state: &mut AppState, column: u16, row: u16) {
     // draw records the height: narrow rows wrap to one more line). The panel
     // clicked gives the global `live_selected` index; past view sets only
     // `live_list_area` (single frame, base 0).
-    if state.tab == Tab::Live {
+    if state.tab == Tab::Live && !state.show_conversation {
         let active_count = state.live_active.len();
         // (frame_inner_rect, scroll, row_count, row_height, global_base)
         let frame = if let Some((area, scroll, count, row_h)) = state
@@ -431,9 +429,8 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
     }
 
     if state.show_title_edit() {
-        // Modal text input: a double-click must never fall through to open a
-        // session underneath — absorb it (dismiss, matching Esc).
-        crate::handlers::dispatch::dismiss_overlay(state);
+        // Modal text input: the first click already closed it when it landed
+        // outside, so here it is inside, where the typed title must survive.
         return;
     }
 
@@ -448,11 +445,13 @@ pub(crate) fn handle_double_click(state: &mut AppState, column: u16, row: u16) {
         return;
     }
 
-    if state.search_mode && !state.search_results.is_empty() {
-        crate::handlers::keyboard::open_search_hit(
-            state,
-            crate::handlers::pane::open_conversation_in_pane,
-        );
+    if search_on_top(state) {
+        if search_result_row(state, column, row).is_some() {
+            crate::handlers::keyboard::open_search_hit(
+                state,
+                crate::handlers::pane::open_conversation_in_pane,
+            );
+        }
         return;
     }
 
@@ -611,12 +610,12 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
         if up {
             state.set_summary_scroll(state.summary_scroll().saturating_sub(SCROLL_LINES));
         } else {
-            state.set_summary_scroll(state.summary_scroll() + SCROLL_LINES);
+            state.set_summary_scroll(state.summary_scroll().saturating_add(SCROLL_LINES));
         }
         return;
     }
 
-    if state.search_mode && !state.search_results.is_empty() {
+    if search_on_top(state) {
         let max = state.search_results.len().saturating_sub(1);
         if up {
             state.search_selected = state.search_selected.saturating_sub(1);
@@ -788,11 +787,28 @@ pub(crate) fn handle_mouse_scroll(state: &mut AppState, column: u16, row: u16, u
     }
 }
 
-/// The Daily session list's row under the pointer, `None` off the list. The
-/// Daily tab records its bordered outer chunk, so its first row sits one line
+/// The search popup takes the pointer: it is drawn over the tab, and under
+/// the conversation view and the blocking popups, as key dispatch orders them.
+fn search_on_top(state: &AppState) -> bool {
+    state.search_mode && !state.show_conversation && !crate::has_blocking_popup(state)
+}
+
+/// The search result under the pointer. The results block has no top border:
+/// the first result starts at the area's own first row.
+fn search_result_row(state: &AppState, column: u16, row: u16) -> Option<usize> {
+    let (area, scroll_start, item_height) = state.layout.search_results_area?;
+    if !in_area(column, row, &area) {
+        return None;
+    }
+    let idx = scroll_start + (row - area.y) as usize / item_height;
+    (idx < state.search_results.len()).then_some(idx)
+}
+
+/// The session list's row under the pointer, `None` off the list: the
+/// conversation view's list over any tab, else the Daily tab's. The Daily tab records its bordered outer chunk, so its first row sits one line
 /// below `area.y`; skipping that line keeps a session's second line on it.
 fn session_list_row(state: &AppState, column: u16, row: u16) -> Option<usize> {
-    if state.tab != Tab::Daily {
+    if state.tab != Tab::Daily && !state.show_conversation {
         return None;
     }
     let (area, scroll, item_height) = state.layout.session_list_area?;
@@ -1085,6 +1101,9 @@ mod tests {
         state.search_mode = true;
         state.search_input.set("proj".to_string());
         state.search_results = vec![mk_search_result()];
+        state.layout.search_results_area = Some((Rect::new(0, 5, 40, 10), 0, 2));
+        handle_double_click(&mut state, 5, 4);
+        assert!(!state.search_preview_mode, "the input box opens nothing");
         handle_double_click(&mut state, 5, 5);
         assert!(state.search_preview_mode, "hit not previewed");
         assert!(state.show_conversation);
@@ -1142,6 +1161,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 0,
             started_at: None,
             updated_at: None,

@@ -311,6 +311,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 0,
             started_at: None,
             updated_at: None,

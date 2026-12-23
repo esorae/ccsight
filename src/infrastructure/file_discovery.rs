@@ -77,10 +77,10 @@ impl FileDiscovery {
         // breakage surfaces via per-file parse warnings instead.
         files.extend(super::cowork_source::find_cowork_audit_files());
 
-        files.sort_by(|a, b| {
-            let a_modified = a.metadata().and_then(|m| m.modified()).ok();
-            let b_modified = b.metadata().and_then(|m| m.modified()).ok();
-            b_modified.cmp(&a_modified)
+        // One stat per file: a transcript written mid-sort would otherwise
+        // compare differently each time, which `sort_by` may panic on.
+        files.sort_by_cached_key(|f| {
+            std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok())
         });
 
         if limit > 0 && files.len() > limit {
@@ -89,6 +89,62 @@ impl FileDiscovery {
 
         Ok(files)
     }
+}
+
+/// Folds every file's (mtime, size) into one value: an append, a new file or a
+/// deleted one changes it, so an equal value means nothing to load again.
+pub fn files_signature(files: &[PathBuf]) -> u64 {
+    files.iter().fold(files.len() as u64, |sig, f| {
+        let (mtime, size) = file_stamp(f);
+        sig.wrapping_mul(31)
+            .wrapping_add(mtime)
+            .wrapping_mul(31)
+            .wrapping_add(size)
+    })
+}
+
+/// A file's `(mtime secs, size)`, the version of it a cache entry covers.
+pub fn file_stamp(path: &std::path::Path) -> (u64, u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    (secs, meta.len())
+}
+
+/// Transcript bytes parsed at once. Budgeted in bytes, not files: sizes span
+/// four orders of magnitude, so a file-count batch would still hold most of
+/// the corpus whenever the large transcripts land in one.
+pub const PARSE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Splits `items` into runs whose files sum to at most `budget` bytes; a file
+/// over it alone is a run of its own. One that cannot be read counts as zero:
+/// the budget guards memory, and that is no reason to change batching.
+pub fn byte_budget_chunks<T>(
+    items: &[T],
+    budget: u64,
+    path: impl Fn(&T) -> &std::path::Path,
+) -> Vec<&[T]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0u64;
+    for (i, item) in items.iter().enumerate() {
+        let size = file_stamp(path(item)).1;
+        if i > start && acc.saturating_add(size) > budget {
+            out.push(&items[start..i]);
+            start = i;
+            acc = 0;
+        }
+        acc = acc.saturating_add(size);
+    }
+    if start < items.len() {
+        out.push(&items[start..]);
+    }
+    out
 }
 
 /// Local stub for home directory lookup — avoids pulling in the `dirs` crate.

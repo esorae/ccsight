@@ -5,6 +5,7 @@ use super::{
     format_cost, format_cost_marked, live_glyph, model_color, pin_marks, relative_age, spans_width,
     tab_help_height, theme,
 };
+use crate::infrastructure::live_sessions::{LiveTier, LiveTurn};
 use crate::text::truncate_with_ellipsis;
 use crate::view_model::follow_row;
 use crate::view_model::live::live_session_last_activity;
@@ -126,21 +127,16 @@ pub(super) fn draw_live(frame: &mut Frame, area: Rect, state: &mut AppState) {
     // paused panel otherwise — j/k crosses frames without a jump.
 
     // ---- Active panel body ----
-    // Status breakdown mirrors `render_live_row` glyph precedence
-    // (busy → today → older) so the header counts and row glyphs agree.
+    let mut waiting_n = 0usize;
     let mut busy_n = 0usize;
     let mut today_n = 0usize;
     let mut older_n = 0usize;
     for s in &active_visible {
-        if s.status.as_deref() == Some("busy") {
-            busy_n += 1;
-        } else {
-            let last = live_session_last_activity(state, s, now);
-            if crate::infrastructure::live_sessions::is_today(last, now) {
-                today_n += 1;
-            } else {
-                older_n += 1;
-            }
+        match s.tier(live_session_last_activity(state, s, now), now) {
+            LiveTier::Waiting => waiting_n += 1,
+            LiveTier::Busy => busy_n += 1,
+            LiveTier::Today => today_n += 1,
+            LiveTier::Older => older_n += 1,
         }
     }
     let mut active_lines: Vec<Line> = Vec::new();
@@ -155,10 +151,19 @@ pub(super) fn draw_live(frame: &mut Frame, area: Rect, state: &mut AppState) {
             Style::default().fg(theme::PLACEHOLDER),
         )));
     } else {
-        active_lines.push(Line::from(Span::styled(
-            format!("  🟢 {busy_n} busy · ◉ {today_n} today · ○ {older_n} older"),
+        let mut counts = vec![Span::raw("  ")];
+        if waiting_n > 0 {
+            counts.push(Span::styled(
+                format!("🟡 {waiting_n} waiting for you"),
+                Style::default().fg(theme::WARNING),
+            ));
+            counts.push(Span::styled(" · ", Style::default().fg(theme::META)));
+        }
+        counts.push(Span::styled(
+            format!("🟢 {busy_n} busy · ◉ {today_n} today · ○ {older_n} older"),
             Style::default().fg(theme::META),
-        )));
+        ));
+        active_lines.push(Line::from(counts));
         active_lines.extend(active_rows);
     }
 
@@ -783,8 +788,7 @@ pub(super) fn render_live_row<'a>(
     let age_ref = snapshot_at.unwrap_or(now);
     let secs = (age_ref - last).num_seconds().max(0);
 
-    // Active section: three tiers — busy / today / older. `is_today` is the
-    // single source of truth shared with the sort logic in `discover_live`.
+    // Active section: one glyph per `LiveTier`.
     // Paused section: `⟳` flags rows that were alive when ccsight last saw
     // them (snapshot match), helping post-restart users find the windows
     // they had open before the reboot.
@@ -906,6 +910,12 @@ pub(super) fn render_live_row<'a>(
         format!(" {age:>9}  "),
         Style::default().fg(theme::TIME),
     ));
+    if let (true, None, LiveTurn::Waiting(on)) = (is_active_section, past_diff, s.turn()) {
+        line1_spans.push(Span::styled(
+            format!("{on}  "),
+            Style::default().fg(theme::WARNING).bold(),
+        ));
+    }
     // "Started → last" range. Prefer the JSONL's first entry; for a
     // just-spawned session with no JSONL yet, fall back to pid.json's
     // `started_at` so the row still shows when the session began rather

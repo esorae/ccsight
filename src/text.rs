@@ -207,19 +207,21 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_number(n: u64) -> String {
+    // Each threshold is where the figure rounds up to the next width, so
+    // no unit shows `1000`, nor `100.0` or `10.00`.
     let (divisor, suffix) = match n {
-        n if n >= 1_000_000_000_000 => (1_000_000_000_000.0, "T"),
-        n if n >= 1_000_000_000 => (1_000_000_000.0, "B"),
-        n if n >= 1_000_000 => (1_000_000.0, "M"),
+        n if n >= 999_500_000_000 => (1_000_000_000_000.0, "T"),
+        n if n >= 999_500_000 => (1_000_000_000.0, "B"),
+        n if n >= 999_500 => (1_000_000.0, "M"),
         n if n >= 1_000 => (1_000.0, "K"),
         _ => return n.to_string(),
     };
 
     let v = n as f64 / divisor;
-    if v >= 100.0 {
+    if v >= 99.95 {
         let rounded = v.round() as u64;
         format!("{rounded}{suffix}")
-    } else if v >= 10.0 {
+    } else if v >= 9.995 {
         format!("{v:.1}{suffix}")
     } else {
         format!("{v:.2}{suffix}")

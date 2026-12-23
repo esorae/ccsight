@@ -100,6 +100,31 @@ pub(crate) fn get_conv_session_file(state: &AppState, idx: usize) -> Option<std:
     }
 }
 
+/// The All list's rows in order. A session has one row per day it was active,
+/// so its path alone does not name a row.
+pub(crate) fn all_session_keys(state: &AppState) -> Vec<(chrono::NaiveDate, std::path::PathBuf)> {
+    state
+        .original_daily_groups
+        .iter()
+        .flat_map(|g| g.user_sessions().map(|s| (g.date, s.file_path.clone())))
+        .collect()
+}
+
+/// The day whose slice `session` is: the same transcript has one per day.
+pub(crate) fn slice_date(
+    state: &AppState,
+    session: &crate::aggregator::SessionInfo,
+) -> Option<chrono::NaiveDate> {
+    let is_it = |s: &crate::aggregator::SessionInfo| {
+        s.file_path == session.file_path && s.day_first_timestamp == session.day_first_timestamp
+    };
+    state
+        .original_daily_groups
+        .iter()
+        .find(|g| g.sessions.iter().any(is_it))
+        .map(|g| g.date)
+}
+
 pub(crate) fn get_conv_session_count(state: &AppState) -> usize {
     match state.conv_list_mode {
         ConvListMode::Day => state

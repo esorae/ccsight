@@ -10,6 +10,7 @@ mod pane_search;
 mod popups;
 mod responsive;
 mod session_detail;
+use crate::infrastructure::live_sessions::LiveTier;
 pub use crate::text::{TextSegment, parse_text_with_code_blocks};
 pub(crate) use crate::text::{format_cost, shorten_project};
 use crate::view_model::live::live_session_last_activity;
@@ -114,8 +115,8 @@ pub mod theme {
     pub const MODEL_OPUS: Color = Color::Rgb(170, 120, 200);
     pub const MODEL_SONNET: Color = Color::Rgb(100, 160, 210);
     pub const MODEL_HAIKU: Color = Color::Rgb(130, 190, 160);
-    /// Fable and Mythos, the top tier. Lighter and yellower than `WARNING`'s
-    /// amber so a priced top-tier name never reads as an unpriced one.
+    /// Fable and Mythos, the top tier. Too close to `WARNING` to tell apart in
+    /// text, so a missing price marks the cost and never recolors the name.
     pub const MODEL_FABLE: Color = Color::Rgb(240, 205, 110);
 
     // Special elements
@@ -1189,23 +1190,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
                     .title(Span::styled(" Error ", Style::default().fg(theme::ERROR))),
             );
         frame.render_widget(error, chunks[3]);
-    } else {
-        if !state.show_conversation {
-            draw_tabs(frame, chunks[2], state);
-        }
+    } else if !state.show_conversation {
+        // The conversation view owns the whole screen and clears only its
+        // panes, so a tab drawn beneath would show through its list.
+        draw_tabs(frame, chunks[2], state);
         match state.tab {
             Tab::Dashboard => dashboard::draw_dashboard(frame, chunks[3], state),
-            Tab::Daily => {
-                if !state.show_conversation {
-                    draw_daily(frame, chunks[3], state);
-                }
-            }
+            Tab::Daily => draw_daily(frame, chunks[3], state),
             Tab::Insights => insights::draw_insights(frame, chunks[3], state),
-            Tab::Live => {
-                if !state.show_conversation {
-                    draw_live(frame, chunks[3], state);
-                }
-            }
+            Tab::Live => draw_live(frame, chunks[3], state),
         }
     }
 
@@ -1696,9 +1689,8 @@ fn continued_color(continued: bool) -> Color {
     }
 }
 
-/// A today-view Live row's state glyph, two columns wide: busy / today /
-/// older for active rows; `⟳` (alive at the last snapshot) / `⏸` for paused.
-/// `is_today` is the tier boundary the Live sort also uses.
+/// A today-view Live row's state glyph, two columns wide: its `LiveTier` for
+/// active rows; `⟳` (alive at the last snapshot) / `⏸` for paused.
 fn live_glyph(
     s: &crate::infrastructure::live_sessions::LiveSession,
     is_active: bool,
@@ -1711,12 +1703,13 @@ fn live_glyph(
         } else {
             ("⏸ ", theme::LABEL)
         }
-    } else if s.status.as_deref() == Some("busy") {
-        ("🟢", theme::SUCCESS)
-    } else if crate::infrastructure::live_sessions::is_today(last, now) {
-        ("◉ ", theme::WARNING)
     } else {
-        ("○ ", theme::LABEL)
+        match s.tier(last, now) {
+            LiveTier::Waiting => ("🟡", theme::WARNING),
+            LiveTier::Busy => ("🟢", theme::SUCCESS),
+            LiveTier::Today => ("◉ ", theme::WARNING),
+            LiveTier::Older => ("○ ", theme::LABEL),
+        }
     }
 }
 
@@ -2410,6 +2403,7 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 0,
             started_at: None,
             updated_at: Some(heartbeat),
@@ -2612,6 +2606,26 @@ mod tests {
             !footer(&mut state).contains("H/L:day"),
             "dead key advertised"
         );
+    }
+
+    // The conversation view covers every tab, so none shows through its list.
+    #[test]
+    fn the_conversation_view_reads_the_same_over_every_tab() {
+        let render_over = |tab: Tab| {
+            let mut state = create_test_state();
+            state.tab = tab;
+            state.show_conversation = true;
+            state.panes = vec![crate::ConversationPane::default()];
+            render_to_text(&mut state, 140, 45)
+        };
+        let over_daily = render_over(Tab::Daily);
+        for tab in [Tab::Dashboard, Tab::Insights, Tab::Live] {
+            assert!(
+                render_over(tab) == over_daily,
+                "{} shows through",
+                tab as usize
+            );
+        }
     }
 
     #[test]
@@ -4868,6 +4882,191 @@ mod tests {
         );
     }
 
+    // The title carries the full path the short label stands for.
+    #[test]
+    fn the_project_detail_title_names_the_full_path() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+        let today = chrono::Local::now().date_naive();
+        let s = make_session("~/work/app", None, None);
+        let mut state = make_test_app_state(vec![make_daily_group(today, vec![s])]);
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::ProjectDetail {
+            path: "~/work/app".to_string(),
+            scroll: 0,
+            cursor: 0,
+        };
+        let text = render_popup_text(&mut state, 140, 45);
+        assert!(text.contains("Project · app · ~/work/app"), "{text}");
+    }
+
+    // The totals fold the view: under a period they are not the lifetime.
+    #[test]
+    fn project_totals_name_the_period_they_cover() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+        let today = chrono::Local::now().date_naive();
+        let group = make_daily_group(today, vec![make_session("proj", None, None)]);
+        let mut state = make_test_app_state(vec![group]);
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::ProjectDetail {
+            path: "proj".to_string(),
+            scroll: 0,
+            cursor: 0,
+        };
+        assert!(render_popup_text(&mut state, 140, 45).contains("Lifetime totals"));
+        state.period_filter = crate::PeriodFilter::Last7d;
+        state.apply_filter();
+        let text = render_popup_text(&mut state, 140, 45);
+        assert!(text.contains("Totals · 7d ("), "{text}");
+        assert!(!text.contains("Lifetime"), "{text}");
+    }
+
+    // A long branch gives way; the cost and model beside it stay readable.
+    #[test]
+    fn a_long_branch_leaves_a_session_rows_figures_in_view() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let mut s = make_session_with_tokens("proj", 900_000, 800_000, "claude-opus-5");
+        s.git_branch = Some("a-branch-name-that-goes-on-".repeat(6));
+        let mut state = make_test_app_state(vec![make_daily_group(today, vec![s])]);
+        state.tab = crate::Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::ProjectDetail {
+            path: "proj".to_string(),
+            scroll: 0,
+            cursor: 0,
+        };
+        for width in [140, 100, 40] {
+            let text = render_popup_text(&mut state, width, 60);
+            assert!(text.contains("#a-branch"), "{text}");
+            assert!(text.contains("…"), "{text}");
+            assert!(text.contains("[Opus 5]"), "at {width}\n{text}");
+        }
+    }
+
+    // Before the day's first use the streak stands at yesterday; under a past
+    // period the header speaks of that period's last week, not this one.
+    #[test]
+    fn the_activity_header_follows_the_views_last_day() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session, make_test_app_state};
+        let today = chrono::Local::now().date_naive();
+        let group = |back: i64| {
+            let date = today - chrono::Duration::days(back);
+            let mut s = make_session("proj", None, None);
+            s.day_input_tokens = 100;
+            make_daily_group(date, vec![s])
+        };
+        let mut state = make_test_app_state((1..=20).map(group).collect());
+        let header = |state: &crate::AppState| -> String {
+            let lines = super::dashboard::activity_header_lines(state, today);
+            lines.iter().map(|l| l.to_string() + "\n").collect()
+        };
+        let all = header(&state);
+        assert!(all.contains("Streak 20d · This week "), "{all}");
+        assert!(all.contains("(all-time)"), "{all}");
+        // A period bounds the view, not the streak that runs into it.
+        state.period_filter = crate::PeriodFilter::Last7d;
+        state.apply_filter();
+        assert!(header(&state).contains("Streak 20d"), "{}", header(&state));
+        let end = today - chrono::Duration::days(10);
+        let start = end - chrono::Duration::days(5);
+        state.period_filter = crate::PeriodFilter::Custom(start, Some(end));
+        state.apply_filter();
+        let past = header(&state);
+        assert!(past.contains("Streak 11d · Week of "), "{past}");
+        assert!(!past.contains("This week"), "{past}");
+        assert!(!past.contains("(all-time)"), "{past}");
+        assert!(!past.contains("no activity yet"), "{past}");
+    }
+
+    // Idle months are not in the cost map; counting its keys would stop the
+    // scroll short of the first month used.
+    #[test]
+    fn the_monthly_detail_reaches_back_past_idle_months() {
+        let mut state = create_test_state();
+        let today = chrono::Local::now().date_naive();
+        let first = today - chrono::Duration::days(31 * 30);
+        state.daily_costs.push((first, 12.0));
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Monthly;
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        state.insights_months_back = usize::MAX;
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(
+            text.contains(&first.format("%Y-%m").to_string()[2..]),
+            "{text}"
+        );
+    }
+
+    // Only a view that reaches today has a day and a week still under way.
+    #[test]
+    fn a_past_views_weekly_detail_claims_no_today() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Insights;
+        state.insights_panel = crate::InsightsPanel::Weekly;
+        state.active_popup = crate::ActivePopup::InsightsDetail { scroll: 0 };
+        let live = render_popup_text(&mut state, 140, 60);
+        assert!(live.contains('▶') && live.contains("so far"), "{live}");
+        let today = chrono::Local::now().date_naive();
+        let end = today - chrono::Duration::days(1);
+        state.period_filter =
+            crate::PeriodFilter::Custom(today - chrono::Duration::days(9), Some(end));
+        state.apply_filter();
+        let past = render_popup_text(&mut state, 140, 60);
+        assert!(!past.contains('▶') && !past.contains("so far"), "{past}");
+    }
+
+    // The subagent rule: a model or language only a subagent used was used.
+    #[test]
+    fn last_used_dates_count_subagents() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let mut sub = make_session_with_tokens("proj", 1_000, 10, "claude-opus-5");
+        sub.is_subagent = true;
+        sub.day_language_usage.insert("Rust".to_string(), 1);
+        let state = make_test_app_state(vec![make_daily_group(today, vec![sub])]);
+        assert_eq!(state.model_last_used().get("Opus 5"), Some(&today));
+        assert_eq!(state.language_last_used().get("Rust"), Some(&today));
+    }
+
+    // A model with no price costs $0 here, but the month was not idle.
+    #[test]
+    fn an_unpriced_month_still_names_its_models() {
+        use crate::test_helpers::helpers::{
+            make_daily_group, make_session_with_tokens, make_test_app_state,
+        };
+        let today = chrono::Local::now().date_naive();
+        let s = make_session_with_tokens("proj", 1_000, 10, "claude-not-released-9");
+        let mut state = make_test_app_state(vec![make_daily_group(today, vec![s])]);
+        state.daily_costs = vec![(today, 0.0)];
+        let lines = super::dashboard::costs_header_lines(&state, today, 120);
+        let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        assert!(!text.contains("no spend"), "{text}");
+        assert!(text.contains("claude-not-released-9 $?"), "{text}");
+    }
+
+    // Text cut at the message cap says so; text that just fits does not.
+    #[test]
+    fn a_message_cut_at_the_cap_says_it_continues() {
+        let render = |n: usize| {
+            let body = (0..n).map(|i| format!("row {i}")).collect::<Vec<_>>();
+            let message = conv_msg(
+                "assistant",
+                vec![crate::ConversationBlock::Text(body.join("\n"))],
+            );
+            let (lines, _, _) = render_conversation_lines(&[message], 80, None);
+            lines
+                .iter()
+                .map(|l| l.to_string() + "\n")
+                .collect::<String>()
+        };
+        assert!(!render(100).contains("message continues"));
+        let cut = render(101);
+        assert_eq!(cut.matches("message continues past 100 lines").count(), 1);
+    }
+
     // On a short terminal the chart above the session list fills the popup;
     // picking the first session still brings its row into view.
     #[test]
@@ -6491,9 +6690,13 @@ mod tests {
         state.dashboard_scroll[crate::DashPanel::Activity] = 0;
         state.activity_heatmap_moved = true;
         let text = render_to_text(&mut state, 140, 45);
+        // Rows are Monday weeks, heatmap columns Sunday ones: on a Sunday the
+        // row holding a column's Saturday sits one nearer.
+        let monday = |d: chrono::NaiveDate| d.week(chrono::Weekday::Mon).first_day();
+        let row = (monday(today) - monday(saturday(4))).num_weeks();
         assert_eq!(
-            state.dashboard_scroll[crate::DashPanel::Activity],
-            4,
+            state.dashboard_scroll[crate::DashPanel::Activity] as i64,
+            row,
             "weekly: row per week\n{text}"
         );
         assert_eq!(state.activity_weeks_back, 4);
@@ -7394,9 +7597,13 @@ mod tests {
         for (w, h) in [(120, 35), (140, 45)] {
             let mut state = create_test_state();
             state.tab = crate::Tab::Insights;
+            // The fixture's two days may straddle a month end.
+            let first = state.first_active_day().unwrap();
+            let one = chrono::Datelike::month(&first)
+                == chrono::Datelike::month(&chrono::Local::now().date_naive());
+            let average = if one { "6.00K/mo" } else { "3.00K/mo" };
             let text = render_to_text(&mut state, w, h);
-            // This month's 6.00K tokens averaged over the 12-month window.
-            assert!(text.contains(" 500/mo"), "{w}x{h}:\n{text}");
+            assert!(text.contains(average), "{w}x{h}:\n{text}");
             assert!(
                 text.contains("██ cost  ██ tokens"),
                 "{w}x{h}: legend missing"
@@ -8315,6 +8522,18 @@ mod tests {
         assert!((skip_baseline.unwrap() - sum / 2.0).abs() < f64::EPSILON);
     }
 
+    // Averaging in the time before the first use would sink every baseline.
+    #[test]
+    fn trends_start_at_the_first_active_day() {
+        use super::insights::{DailyTrendValue, MissingDay, metric_per_day};
+        let state = create_test_state();
+        let today = chrono::Local::now().date_naive();
+        let sample = |_: &crate::aggregator::DailyGroup| DailyTrendValue { num: 1.0, den: 1.0 };
+        let zero = metric_per_day(&state, today, 30, MissingDay::Zero, sample);
+        assert_eq!(zero.len(), 30, "the window keeps its shape");
+        assert_eq!(zero.iter().filter(|(_, v)| v.is_some()).count(), 10);
+    }
+
     // A window reaching back past the filter's first day leaves those days
     // out of the series rather than averaging them in as zeros.
     #[test]
@@ -9212,6 +9431,24 @@ mod tests {
     }
 
     #[test]
+    fn a_session_waiting_for_the_user_leads_the_live_tab_and_says_on_what() {
+        let mut state = create_test_state();
+        state.tab = crate::Tab::Live;
+        let mut waiting = live_session_fixture("wait-row", "/p/asks", Some("waiting"), 7200);
+        waiting.waiting_for = Some("permission prompt".to_string());
+        state.live_active = vec![
+            live_session_fixture("busy-row", "/p/works", Some("busy"), 5),
+            waiting,
+        ];
+        crate::view_model::live::sort_active_by_recency(&mut state);
+        let text = render_to_text(&mut state, 140, 45);
+        assert!(text.contains("1 waiting for you"), "{text}");
+        let row = text.lines().find(|l| l.contains("permission prompt"));
+        assert!(row.is_some_and(|l| l.contains('🟡')), "{text}");
+        assert_eq!(state.live_active[0].session_id, "wait-row");
+    }
+
+    #[test]
     fn test_live_tab_renders_with_busy_today_older_glyphs() {
         let mut state = create_test_state();
         state.tab = crate::Tab::Live;
@@ -9883,7 +10120,11 @@ mod tests {
             .expect("meta on line 1");
         // Content-forward: title left of the right-aligned project#branch meta.
         assert!(title_col < meta_col, "title must lead the metadata: {row}");
-        assert!(row.contains("· 2026"), "date present in meta: {row}");
+        let date = state.daily_groups[day]
+            .date
+            .format("· %Y-%m-%d")
+            .to_string();
+        assert!(row.contains(&date), "date present in meta: {row}");
         // Line 2 carries the matched snippet, and the query term inside it
         // renders BOLD (the visual cue for WHY the row matched).
         assert!(

@@ -12,6 +12,7 @@ mod handlers;
 mod infrastructure;
 mod language;
 mod mcp;
+mod mcp_stdio;
 mod search;
 mod search_history;
 mod session_state;
@@ -84,13 +85,13 @@ fn main() -> io::Result<()> {
         match infrastructure::Cache::clear_all() {
             Ok(removed) if !removed.is_empty() => {
                 for path in removed {
-                    println!("Cache cleared: {}", path.display());
+                    eprintln!("Cache cleared: {}", path.display());
                 }
             }
-            _ => println!("No cache file found"),
+            _ => eprintln!("No cache file found"),
         }
         if derived::SearchIndex::clear_index().is_ok() {
-            println!("Search index cleared");
+            eprintln!("Search index cleared");
         }
         if !args.daily
             && !args.weekly
@@ -134,7 +135,7 @@ fn main() -> io::Result<()> {
 
     if args.mcp {
         let rt = tokio::runtime::Runtime::new().map_err(io::Error::other)?;
-        rt.block_on(mcp::run_mcp_server(args.limit))
+        rt.block_on(mcp::run_mcp_server(args.limit, args.mcp_takeover))
             .map_err(io::Error::other)?;
         return Ok(());
     }
@@ -146,7 +147,13 @@ fn main() -> io::Result<()> {
     let quit = quit_on_signals(QUIT_SIGNALS)?;
 
     let original_hook = std::panic::take_hook();
+    let ui_thread = std::thread::current().id();
     std::panic::set_hook(Box::new(move |panic_info| {
+        // A worker's panic reaches the TUI as a closed channel, and the TUI
+        // draws on: leaving its screen or printing would garble it.
+        if std::thread::current().id() != ui_thread {
+            return;
+        }
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
@@ -407,6 +414,7 @@ fn poll_index_build_task(state: &mut AppState) {
                 // Keep polling after an early (head-chunk) handle: the
                 // builder replaces it with the full index, and the ensuing
                 // Disconnected clears the "building" indicator.
+                state.index_behind |= index.behind;
                 state.search_index = Some(index);
                 state.last_index_build = Some(std::time::Instant::now());
                 state.needs_draw = true;
@@ -417,7 +425,9 @@ fn poll_index_build_task(state: &mut AppState) {
                 if state.search_mode && !state.search_preview_mode {
                     let selected_hit = selected_result_path(state);
                     rerun_search(state, start_content_search);
-                    state.search_reselect = selected_hit;
+                    if !reselect_result(state, selected_hit.as_deref()) {
+                        state.search_reselect = selected_hit;
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -427,6 +437,7 @@ fn poll_index_build_task(state: &mut AppState) {
                 // next throttled rebuild (~60s).
                 state.index_build_task = None;
                 state.last_index_build = Some(std::time::Instant::now());
+                state.index_behind = true;
                 state.needs_draw = true;
                 if state.search_index.is_none() {
                     state.toast("Search index build failed; will retry".to_string());
@@ -497,7 +508,10 @@ fn poll_data_reload_task(state: &mut AppState) {
                 // doesn't immediately re-spawn the loader on the next tick
                 // and turn into a thread storm.
                 state.last_data_update = Some(std::time::Instant::now());
-                if let Ok(data) = result {
+                if matches!(result, Ok(None)) && state.index_behind {
+                    start_index_build(state);
+                }
+                if let Ok(Some(data)) = result {
                     // Named by date and path, not position: a new day enters
                     // at the head of the list, and a session written to
                     // re-sorts to the top of its day, so the same indices
@@ -506,6 +520,10 @@ fn poll_data_reload_task(state: &mut AppState) {
                         state.daily_groups.iter().map(|g| g.date).collect();
                     let prev_sessions = day_session_paths(state, state.selected_day);
                     let (prev_day, prev_session) = (state.selected_day, state.selected_session);
+                    let popup_rows = crate::handlers::keyboard::popup_cursor_rows(state);
+                    let list_mode = state.conv_list_mode;
+                    let prev_all = (list_mode == crate::ConvListMode::All)
+                        .then(|| crate::view_model::session::all_session_keys(state));
                     let selected_hit = selected_result_path(state);
                     let saved_day = state
                         .search_saved_state
@@ -540,6 +558,17 @@ fn poll_data_reload_task(state: &mut AppState) {
                             &next_sessions,
                         );
                     }
+                    // The All list renumbers with the days; the Pinned and Live
+                    // lists do not come from this data.
+                    if let Some(prev_all) = prev_all {
+                        state.selected_session = crate::state::follow_selection(
+                            &prev_all,
+                            prev_session,
+                            &crate::view_model::session::all_session_keys(state),
+                        );
+                    }
+
+                    crate::handlers::keyboard::follow_popup_cursor(state, popup_rows);
 
                     // The Recent-conversation preview is keyed by path only,
                     // so without this a reopened detail popup would keep the
@@ -554,11 +583,9 @@ fn poll_data_reload_task(state: &mut AppState) {
                     if state.selected_day >= state.daily_groups.len() {
                         state.selected_day = state.daily_groups.len().saturating_sub(1);
                     }
-                    if let Some(group) = state.daily_groups.get(state.selected_day) {
-                        let session_count = group.user_sessions().count();
-                        if state.selected_session >= session_count {
-                            state.selected_session = session_count.saturating_sub(1);
-                        }
+                    let session_count = crate::view_model::session::get_conv_session_count(state);
+                    if state.selected_session >= session_count {
+                        state.selected_session = session_count.saturating_sub(1);
                     }
                     // The positions point into the replaced groups. A preview
                     // returns to this list, so it is rebuilt then as well.
@@ -999,10 +1026,10 @@ fn run(mut terminal: DefaultTerminal, limit: usize, quit: &AtomicBool) -> io::Re
                 .is_some_and(|last| last.elapsed() > std::time::Duration::from_secs(30));
 
             if should_reload {
-                let limit = state.data_limit;
+                let (limit, last) = (state.data_limit, state.data_signature);
                 let (tx, rx) = mpsc::channel();
                 thread::spawn(move || {
-                    let result = load_data(limit).map_err(|e| e.to_string());
+                    let result = reload_data(limit, last).map_err(|e| e.to_string());
                     let _ = tx.send(result);
                 });
                 state.data_reload_task = Some(rx);
@@ -1154,6 +1181,7 @@ fn run(mut terminal: DefaultTerminal, limit: usize, quit: &AtomicBool) -> io::Re
                                 }
 
                                 if scrolled {
+                                    state.needs_draw = true;
                                     continue;
                                 }
                             }
@@ -1306,10 +1334,28 @@ fn load_data(limit: usize) -> anyhow::Result<LoadedData> {
     load_data_with(limit, cache)
 }
 
+/// `load_data`, or `None` when nothing it reads changed since `last`.
+fn reload_data(limit: usize, last: u64) -> anyhow::Result<Option<LoadedData>> {
+    let files = FileDiscovery::find_jsonl_files_with_limit(limit)?;
+    if load_signature(&files) == last {
+        return Ok(None);
+    }
+    load_data(limit).map(Some)
+}
+
+/// The transcripts' state plus today's date: the period filters are resolved
+/// when data is applied, so a new day needs that even over the same files.
+fn load_signature(files: &[PathBuf]) -> u64 {
+    let today = Local::now().date_naive().to_epoch_days();
+    crate::infrastructure::files_signature(files).wrapping_add(today as u64)
+}
+
 /// `load_data` over a caller-supplied cache: the aggregation saves whatever
 /// cache it is handed, so a test passes one that cannot write back.
 fn load_data_with(limit: usize, cache: crate::infrastructure::Cache) -> anyhow::Result<LoadedData> {
     let files = FileDiscovery::find_jsonl_files_with_limit(limit)?;
+    // Before the walk, so a line written during it shows as a change.
+    let signature = load_signature(&files);
     // One walk: every view, the whole-range figures included, folds the same
     // per-day slices, so no second pass can define a number differently.
     let mut cache = Some(cache);
@@ -1330,6 +1376,7 @@ fn load_data_with(limit: usize, cache: crate::infrastructure::Cache) -> anyhow::
         daily_groups,
         daily_costs: costs.daily,
         cache_stats,
+        signature,
     })
 }
 
@@ -1341,6 +1388,7 @@ fn start_index_build(state: &mut AppState) {
     // committing) and leaves a `Vec<DailyGroup>` clone alive in RAM until
     // it finishes. The data reload path can fire this while the initial
     // build is still running.
+    state.index_behind = true;
     if state.index_build_task.is_some() {
         return;
     }
@@ -1355,6 +1403,7 @@ fn start_index_build(state: &mut AppState) {
     }
 
     // Index unfiltered groups so the manifest covers every session.
+    state.index_behind = false;
     let groups: Vec<DailyGroup> = state.original_daily_groups.clone();
     let (tx, rx) = mpsc::channel();
     state.index_build_task = Some(rx);

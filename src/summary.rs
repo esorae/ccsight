@@ -65,13 +65,11 @@ pub fn regenerate_day_summary(group: &DailyGroup) -> String {
 }
 
 fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String {
-    use crate::infrastructure::Cache;
+    use crate::infrastructure::SummaryKey;
     use std::collections::HashMap;
 
-    if use_cache
-        && let Ok(cache) = Cache::load()
-        && let Some(cached) = cache.get_day_summary(&group.date)
-    {
+    let key = SummaryKey::Day(group.date);
+    if use_cache && let Some(cached) = saved_summary(&key) {
         return format!("(cached)\n\n{cached}");
     }
 
@@ -370,9 +368,7 @@ fn generate_day_summary_internal(group: &DailyGroup, use_cache: bool) -> String 
         ---\n{context}\n---"
     );
 
-    run_and_cache(&prompt, |cache, text| {
-        cache.set_day_summary(&group.date, text)
-    })
+    run_and_save(&prompt, &key)
 }
 
 pub fn extract_session_details(
@@ -393,7 +389,6 @@ pub fn extract_session_details_for_date(
     Vec<String>,
     std::collections::HashMap<String, usize>,
 ) {
-    use crate::domain::Role;
     use crate::parser::JsonlParser;
     use chrono::Local;
     use std::collections::HashMap;
@@ -419,12 +414,10 @@ pub fn extract_session_details_for_date(
         }
 
         if let Some(ref message) = entry.message {
-            if message.role == Role::User {
-                let text = message.content.extract_text();
-                if text.chars().count() > 10 {
-                    let truncated: String = text.chars().take(300).collect();
-                    user_requests.push(truncated);
-                }
+            if let Some(text) = crate::aggregator::human_prompt_text(entry)
+                && text.chars().count() > 10
+            {
+                user_requests.push(text.chars().take(300).collect());
             }
 
             for (tool_name, file_path) in message.content.extract_tool_calls() {
@@ -459,7 +452,7 @@ pub fn regenerate_session_summary(
     generate_session_summary_internal(session, false, filter_date)
 }
 
-fn summary_cache_key(
+fn summary_key_path(
     session: &crate::aggregator::SessionInfo,
     filter_date: Option<chrono::NaiveDate>,
 ) -> std::path::PathBuf {
@@ -483,14 +476,8 @@ fn generate_session_summary_internal(
     use_cache: bool,
     filter_date: Option<chrono::NaiveDate>,
 ) -> String {
-    use crate::infrastructure::Cache;
-
-    let cache_key = summary_cache_key(session, filter_date);
-
-    if use_cache
-        && let Ok(cache) = Cache::load()
-        && let Some(cached) = cache.get_session_summary(&cache_key)
-    {
+    let key = crate::infrastructure::SummaryKey::Session(summary_key_path(session, filter_date));
+    if use_cache && let Some(cached) = saved_summary(&key) {
         return format!("(cached)\n\n{cached}");
     }
 
@@ -566,9 +553,7 @@ fn generate_session_summary_internal(
         ---\n{context}\n---"
     );
 
-    run_and_cache(&prompt, |cache, text| {
-        cache.set_session_summary(&cache_key, text)
-    })
+    run_and_save(&prompt, &key)
 }
 
 // JSONL title regeneration / append.
@@ -678,12 +663,14 @@ fn build_title_context(
     context
 }
 
-/// Runs `claude -p` and caches only a real answer, so a failure is retried
-/// on the next request instead of being served from the cache.
-fn run_and_cache(
-    prompt: &str,
-    store: impl FnOnce(&mut crate::infrastructure::Cache, String),
-) -> String {
+fn saved_summary(key: &crate::infrastructure::SummaryKey) -> Option<String> {
+    crate::infrastructure::Summaries::open().ok()?.get(key)
+}
+
+/// Runs `claude -p` and saves only a real answer, so a failure is retried on
+/// the next request. A failed save still shows the answer, and says so: it
+/// was paid for and will not be there next time.
+fn run_and_save(prompt: &str, key: &crate::infrastructure::SummaryKey) -> String {
     let result = match claude_print(prompt).output() {
         Ok(output) if output.status.success() => {
             let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -695,11 +682,11 @@ fn run_and_cache(
         Ok(output) => return format!("Error: {}", String::from_utf8_lossy(&output.stderr).trim()),
         Err(e) => return format!("Failed to run claude: {e}"),
     };
-    if let Ok(mut cache) = crate::infrastructure::Cache::load() {
-        store(&mut cache, result.clone());
-        let _ = cache.save();
+    let saved = crate::infrastructure::Summaries::open().and_then(|s| s.put(key, result.clone()));
+    match saved {
+        Ok(()) => result,
+        Err(e) => format!("(not saved: {e})\n\n{result}"),
     }
-    result
 }
 
 /// `claude -p` cut off from the user's Claude Code setup: hooks, plugins,
@@ -731,6 +718,12 @@ fn claude_print_args(prompt: &str) -> Vec<&str> {
         "--safe-mode",
         "--disable-slash-commands",
         "--strict-mcp-config",
+        // The prompt quotes transcripts, whose text may be instructions: with
+        // no tools and no approvals, all it can change is the reply.
+        "--tools",
+        "",
+        "--permission-mode",
+        "dontAsk",
     ]
 }
 
@@ -844,7 +837,7 @@ pub(crate) fn update_jsonl_custom_title(
     title: &str,
 ) -> Result<(), String> {
     use std::fs::OpenOptions;
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
 
     let new_entry = serde_json::json!({
         "type": "custom-title",
@@ -853,13 +846,21 @@ pub(crate) fn update_jsonl_custom_title(
     });
 
     let mut file = OpenOptions::new()
+        .read(true)
         .append(true)
         .open(file_path)
         .map_err(|e| format!("Failed to open file for append: {e}"))?;
 
-    let json_str =
-        serde_json::to_string(&new_entry).map_err(|e| format!("JSON serialization error: {e}"))?;
-    writeln!(file, "{json_str}").map_err(|e| format!("Write error: {e}"))?;
+    // A last line without its newline would swallow the row.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(-1)).is_ok() {
+        file.read_exact(&mut last)
+            .map_err(|e| format!("Read error: {e}"))?;
+    }
+    let lead = if last == *b"\n" { "" } else { "\n" };
+    // One write: Claude Code may append to the same file between two.
+    file.write_all(format!("{lead}{new_entry}\n").as_bytes())
+        .map_err(|e| format!("Write error: {e}"))?;
 
     Ok(())
 }
@@ -921,6 +922,10 @@ mod tests {
             "--strict-mcp-config",
         ] {
             assert!(args.contains(&flag), "missing {flag}");
+        }
+        // A transcript is untrusted text: the call reading it gets no tools.
+        for pair in [["--tools", ""], ["--permission-mode", "dontAsk"]] {
+            assert!(args.windows(2).any(|w| w == pair), "missing {pair:?}");
         }
         let cmd = claude_print("PROMPT");
         let dir = crate::infrastructure::state_dir::generated_dir().unwrap();
@@ -1128,6 +1133,43 @@ mod tests {
         assert_eq!(row["sessionId"], "sess-123");
         // Exactly the 3-key shape Claude Code's /rename writes — no extra fields.
         assert_eq!(row.as_object().unwrap().len(), 3);
+    }
+
+    // A transcript cut off mid-write has no final newline; the title row must
+    // not be glued to its last line, which would lose both.
+    #[test]
+    fn a_title_row_starts_its_own_line_after_an_unterminated_one() {
+        let tmp = TempFile::new("ccsight_title_no_newline");
+        std::fs::write(tmp.path(), r#"{"type":"user"}"#).unwrap();
+        update_jsonl_custom_title(tmp.path(), "s", "named").unwrap();
+        let text = std::fs::read_to_string(tmp.path()).unwrap();
+        let rows: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["customTitle"], "named");
+        assert!(text.ends_with('\n'));
+    }
+
+    // Tool output, injected notes and recorded API requests carry the user's
+    // role; a title is written from what the user typed.
+    #[test]
+    fn only_typed_prompts_are_material_for_a_title() {
+        let tmp = TempFile::new("ccsight_title_material");
+        let user = |content: serde_json::Value| serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
+        let mut meta = user("an injected skill body, long enough".into());
+        meta["isMeta"] = true.into();
+        let mut request = user("a recorded request, long enough".into());
+        request["type"] = "api-request-blob".into();
+        tmp.write_jsonl(&[
+            user("please rework the parser".into()),
+            user("<local-command-stdout>Set model</local-command-stdout>".into()),
+            meta,
+            request,
+        ]);
+        let (requests, _, _) = extract_session_details(tmp.path());
+        assert_eq!(requests, ["please rework the parser"]);
     }
 
     #[test]

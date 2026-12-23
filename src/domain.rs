@@ -305,6 +305,20 @@ pub struct Message {
     pub stop_details: StopDetails,
 }
 
+impl Message {
+    pub fn from_user(content: MessageContent) -> Self {
+        Self {
+            role: Role::User,
+            content,
+            usage: None,
+            model: None,
+            id: None,
+            stop_reason: None,
+            stop_details: StopDetails::default(),
+        }
+    }
+}
+
 /// The part of `stop_details` billing reads: a refusal's policy category.
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct StopDetails {

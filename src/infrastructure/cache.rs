@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -10,16 +11,14 @@ use serde::{Deserialize, Serialize};
 
 // Bump on changes to: parser output, aggregator field semantics
 // (`extract_project_name`, `extract_session_model`, `git_branch`, etc.).
-const CACHE_VERSION: u32 = 50;
+const CACHE_VERSION: u32 = 53;
+
+const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheData {
     pub version: u32,
     pub files: HashMap<String, CachedFileStats>,
-    #[serde(default)]
-    pub day_summaries: HashMap<String, String>,
-    #[serde(default)]
-    pub session_summaries: HashMap<String, String>,
 }
 
 pub type CachedTokenStats = crate::tokens::TokenStats;
@@ -68,11 +67,15 @@ pub struct CachedFileStats {
     pub modified_secs: u64,
     #[serde(default)]
     pub file_size: u64,
-    /// `(message.id, requestId)` pairs credited to this file. Pre-loaded
+    /// Response keys (`JsonlParser::entry_hash`) credited to this file. Pre-loaded
     /// into the cross-file dedup set so resume/branch duplicates skip.
     /// Empty for caches predating this field (`serde(default)`).
     #[serde(default)]
     pub unique_hashes: Vec<String>,
+    /// Keys this file holds that another file is credited with. When that file
+    /// is deleted, they say which transcripts can take its replies over.
+    #[serde(default)]
+    pub shared_hashes: Vec<String>,
     pub session_date: Option<NaiveDate>,
     pub project_name: Option<String>,
     /// First cwd in the file whose official slug matches the parent project
@@ -111,8 +114,6 @@ impl Default for CacheData {
         Self {
             version: CACHE_VERSION,
             files: HashMap::new(),
-            day_summaries: HashMap::new(),
-            session_summaries: HashMap::new(),
         }
     }
 }
@@ -195,6 +196,25 @@ impl Cache {
         Ok(())
     }
 
+    /// [`Self::save`], at most every few minutes after this process's first: the
+    /// file is tens of MB, and one growing transcript would rewrite it on every
+    /// reload. What a skipped save lacks is parsed again by the next start.
+    pub fn save_throttled(&self) -> Result<()> {
+        static LAST: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recent = last
+            .as_ref()
+            .is_some_and(|(path, at)| *path == self.cache_path && at.elapsed() < SAVE_EVERY);
+        if recent {
+            return Ok(());
+        }
+        self.save()?;
+        *last = Some((self.cache_path.clone(), Instant::now()));
+        Ok(())
+    }
+
     pub fn get(&self, path: &Path) -> Option<&CachedFileStats> {
         let key = path.to_string_lossy().to_string();
         self.data.files.get(&key)
@@ -216,29 +236,21 @@ impl Cache {
         false
     }
 
+    /// Drops the entries of deleted transcripts and returns the keys they were
+    /// credited with. A file merely left out of this run (`--limit`) stays.
+    pub(crate) fn take_orphaned_keys(&mut self) -> std::collections::HashSet<String> {
+        self.data
+            .files
+            .extract_if(|path, _| {
+                fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .flat_map(|(_, stats)| stats.unique_hashes)
+            .collect()
+    }
+
     pub fn insert(&mut self, path: &Path, stats: CachedFileStats) {
         let key = path.to_string_lossy().to_string();
         self.data.files.insert(key, stats);
-    }
-
-    pub fn get_day_summary(&self, date: &NaiveDate) -> Option<&String> {
-        let key = date.format("%Y-%m-%d").to_string();
-        self.data.day_summaries.get(&key)
-    }
-
-    pub fn set_day_summary(&mut self, date: &NaiveDate, summary: String) {
-        let key = date.format("%Y-%m-%d").to_string();
-        self.data.day_summaries.insert(key, summary);
-    }
-
-    pub fn get_session_summary(&self, path: &Path) -> Option<&String> {
-        let key = path.to_string_lossy().to_string();
-        self.data.session_summaries.get(&key)
-    }
-
-    pub fn set_session_summary(&mut self, path: &Path, summary: String) {
-        let key = path.to_string_lossy().to_string();
-        self.data.session_summaries.insert(key, summary);
     }
 
     /// One file per cache version: a ccsight still running an older build (a
@@ -247,6 +259,7 @@ impl Cache {
     fn cache_file_path() -> Result<PathBuf> {
         let path = super::cache_path()?.with_file_name(format!("cache-v{CACHE_VERSION}.json"));
         if let Some(dir) = path.parent() {
+            hand_over_summaries(dir);
             prune_stale_versions(dir, &path, is_cache_file, STALE_VERSION_AFTER);
         }
         Ok(path)
@@ -258,19 +271,11 @@ impl Cache {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let mut removed = Vec::new();
-        for entry in fs::read_dir(&dir)?.flatten() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(is_cache_file)
-                && fs::remove_file(&path).is_ok()
-            {
-                removed.push(path);
-            }
-        }
-        Ok(removed)
+        hand_over_summaries(&dir);
+        Ok(cache_files(&dir)
+            .into_iter()
+            .filter(|path| fs::remove_file(path).is_ok())
+            .collect())
     }
 }
 
@@ -281,6 +286,28 @@ pub(crate) const STALE_VERSION_AFTER: std::time::Duration =
 
 fn is_cache_file(name: &str) -> bool {
     name == "cache.json" || (name.starts_with("cache-v") && name.ends_with(".json"))
+}
+
+fn cache_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_cache_file))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Caches may hold AI summaries; they move to their own file before any cache
+/// is pruned or cleared. Tests skip it: it writes under the real `~/.ccsight`.
+fn hand_over_summaries(dir: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(summaries) = super::Summaries::open() {
+        let _ = summaries.import_once(&cache_files(dir));
+    }
 }
 
 /// Remove the entries of `dir` that `in_family` claims, other than `keep`,
@@ -452,8 +479,6 @@ mod tests {
                     );
                     map
                 },
-                day_summaries: HashMap::new(),
-                session_summaries: HashMap::new(),
             },
         };
 

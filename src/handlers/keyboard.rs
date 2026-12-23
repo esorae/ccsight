@@ -75,6 +75,7 @@ pub(crate) fn step_live_view_snapshot(state: &mut AppState, delta: i32) {
                         cwd: e.cwd,
                         name: e.name,
                         status: None,
+                        waiting_for: None,
                         pid: 0,
                         started_at: None,
                         updated_at: jsonl_mtime,
@@ -277,7 +278,11 @@ pub(crate) fn open_day_activity_session(state: &mut AppState) {
     // The picked session becomes the list's cursor, so focus follows it.
     state.selected_session = idx;
     state.daily_panel = DailyPanel::Sessions;
+    let Some(date) = state.daily_groups.get(state.selected_day).map(|g| g.date) else {
+        return;
+    };
     let back = crate::state::DetailBack::DayActivity {
+        date,
         scroll: state.day_activity_scroll(),
         cursor: state.day_activity_cursor(),
     };
@@ -465,6 +470,45 @@ pub(crate) fn handle_filter_popup_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
+/// From a tab view the list lands on the session's own day under the cursor,
+/// and closing the conversation reopens the popup the detail came from.
+fn leave_detail_for_conversation(
+    state: &mut AppState,
+    session: &crate::aggregator::SessionInfo,
+    from_tab: bool,
+) {
+    let popup = std::mem::take(&mut state.active_popup);
+    if !from_tab {
+        return;
+    }
+    state.conv_back = match popup {
+        crate::ActivePopup::Detail(d) => d.back,
+        _ => None,
+    };
+    if state.tab == Tab::Live {
+        return;
+    }
+    state.conv_list_mode = ConvListMode::Day;
+    let day = session
+        .day_first_timestamp
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let found = state.daily_groups.iter().enumerate().find_map(|(d, g)| {
+        (g.date == day)
+            .then(|| {
+                g.user_sessions()
+                    .position(|s| s.file_path == session.file_path)
+            })
+            .flatten()
+            .map(|i| (d, i))
+    });
+    // A session the filter hides has no row to land on; the list stays put.
+    if let Some((d, i)) = found {
+        state.selected_day = d;
+        state.selected_session = i;
+    }
+}
+
 /// `ActivePopup::detail(None)` branch — Session detail popup. Esc/q/i close,
 /// Enter opens the conversation, ↑↓/j/k scroll, Space toggles pin, y copies
 /// the resume command, C opens a new pane, s opens the summary, t the title.
@@ -472,9 +516,10 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => state.close_detail(),
         KeyCode::Enter => {
-            let Some(path) = crate::view_model::session::detail_session_path(state) else {
+            let Some(session) = crate::view_model::session::detail_session(state) else {
                 return;
             };
+            let path = session.file_path.clone();
             // From the tab views the list follows the tab (Live, else Day); from
             // an open conversation it keeps its mode. A pane already showing
             // the transcript is focused, not reloaded.
@@ -493,10 +538,7 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
                 crate::handlers::pane::open_path_in_pane(state, &path)
             };
             if opened {
-                if from_tab && state.tab != Tab::Live {
-                    state.conv_list_mode = ConvListMode::Day;
-                }
-                state.active_popup = crate::ActivePopup::None;
+                leave_detail_for_conversation(state, &session, from_tab);
             } else if state.panes.iter().any(|p| p.loading) {
                 state.toast("A conversation is still loading".to_string());
             }
@@ -528,11 +570,9 @@ pub(crate) fn handle_session_detail_key(state: &mut AppState, key: KeyEvent) {
                 if from_tab && state.tab == Tab::Live {
                     state.conv_list_mode = ConvListMode::Live;
                     state.selected_session = state.live_selected;
-                } else if from_tab {
-                    state.conv_list_mode = ConvListMode::Day;
                 }
                 state.show_conversation = true;
-                state.active_popup = crate::ActivePopup::None;
+                leave_detail_for_conversation(state, &session, from_tab);
             }
         }
         // `s` opens the AI summary popup (where `r` regenerates); `t` writes a
@@ -775,6 +815,82 @@ pub(crate) fn open_project_detail(state: &mut AppState, row: usize) {
     }
 }
 
+/// The Models table's rows, by display name.
+fn model_rows(state: &AppState) -> Vec<String> {
+    let mut rows: Vec<(String, u64, ())> = state
+        .aggregated_model_tokens
+        .iter()
+        .map(|(name, ts)| (name.clone(), ts.work_tokens(), ()))
+        .collect();
+    state.sort_models(&mut rows);
+    rows.into_iter().map(|(name, _, ())| name).collect()
+}
+
+/// The open popup's cursor and what each of its rows is, `None` when it has no
+/// cursor. A data reload re-ranks these lists under an unmoved cursor.
+pub(crate) fn popup_cursor_rows(state: &mut AppState) -> Option<(usize, Vec<String>)> {
+    if state.show_project_popup() {
+        let view = state.project_popup_view();
+        let rows = state.project_rows.as_deref().unwrap_or_default();
+        // Row 0 is "All".
+        let mut names = vec![String::new()];
+        names.extend(view.iter().map(|&i| rows[i].name.clone()));
+        return Some((state.project_popup_selected(), names));
+    }
+    if state.show_day_activity() {
+        let group = state.daily_groups.get(state.selected_day)?;
+        let rows = crate::view_model::daily::day_activity_rows(state, group);
+        let paths = rows.iter().map(|(p, ..)| p.display().to_string()).collect();
+        return Some((state.day_activity_cursor(), paths));
+    }
+    if state.show_project_detail() {
+        let path = state.project_detail_path();
+        let rows = crate::view_model::projects::project_session_rows(state, path);
+        let keys = rows
+            .iter()
+            .map(|(g, s)| format!("{} {}", g.date, s.file_path.display()))
+            .collect();
+        return Some((state.project_detail_cursor(), keys));
+    }
+    if !state.show_dashboard_detail() {
+        return None;
+    }
+    let panel = state.dashboard_panel;
+    let rows = match panel {
+        crate::DashPanel::Projects => {
+            let mut projects: Vec<_> = state.stats.project_stats.iter().collect();
+            state.sort_projects(&mut projects);
+            projects.iter().map(|(name, _)| (*name).clone()).collect()
+        }
+        crate::DashPanel::Models => model_rows(state),
+        crate::DashPanel::Ecosystem => {
+            let servers = crate::view_model::dashboard::collect_mcp_servers(state);
+            return Some((state.mcp_selected_server, servers));
+        }
+        _ => return None,
+    };
+    Some((state.dashboard_scroll[panel], rows))
+}
+
+/// Puts the open popup's cursor back on the row it was on before a reload.
+pub(crate) fn follow_popup_cursor(state: &mut AppState, before: Option<(usize, Vec<String>)>) {
+    let (Some((cursor, prev)), Some((_, next))) = (before, popup_cursor_rows(state)) else {
+        return;
+    };
+    let row = crate::state::follow_selection(&prev, cursor, &next);
+    if state.show_project_popup() {
+        state.set_project_popup_selected(row);
+    } else if state.show_day_activity() {
+        state.set_day_activity_cursor(row);
+    } else if state.show_project_detail() {
+        state.set_project_detail_cursor(row);
+    } else if state.dashboard_panel == crate::DashPanel::Ecosystem {
+        state.mcp_selected_server = row;
+    } else {
+        state.dashboard_scroll[state.dashboard_panel] = row;
+    }
+}
+
 /// `s` on a ranked panel: flip recency vs magnitude. A scrolled list restarts
 /// at its top; the Models table's cursor follows its model to its new row.
 fn toggle_panel_sort(state: &mut AppState, panel: crate::DashPanel) {
@@ -783,19 +899,12 @@ fn toggle_panel_sort(state: &mut AppState, panel: crate::DashPanel) {
         Projects => state.dashboard_projects_sort = state.dashboard_projects_sort.toggle(),
         Models => {
             // The Models table has a cursor: it stays on its model.
-            let order = |state: &AppState| -> Vec<String> {
-                let mut rows: Vec<(String, u64, ())> = state
-                    .aggregated_model_tokens
-                    .iter()
-                    .map(|(name, ts)| (name.clone(), ts.work_tokens(), ()))
-                    .collect();
-                state.sort_models(&mut rows);
-                rows.into_iter().map(|(name, _, ())| name).collect()
-            };
-            let current = order(state).get(state.dashboard_scroll[panel]).cloned();
+            let current = model_rows(state)
+                .get(state.dashboard_scroll[panel])
+                .cloned();
             state.dashboard_models_sort = state.dashboard_models_sort.toggle();
             let row = current
-                .and_then(|name| order(state).iter().position(|n| *n == name))
+                .and_then(|name| model_rows(state).iter().position(|n| *n == name))
                 .unwrap_or(0);
             state.dashboard_scroll[panel] = row;
             return;
@@ -969,6 +1078,10 @@ pub(crate) fn handle_title_edit_key(state: &mut AppState, key: KeyEvent) {
                 Some((s, day, sess))
             },
         ) {
+            // A second run would drop the first one's paid-for answer.
+            Some(_) if state.updating_task.is_some() => {
+                state.toast("Still generating the previous title…");
+            }
             Some((session, day, sess)) => {
                 handlers::tasks::start_jsonl_regen(state, session, day, sess);
                 state.toast("Generating title…");
@@ -2304,13 +2417,7 @@ pub(crate) fn handle_project_popup_key(state: &mut AppState, key: KeyEvent) {
         }
         KeyCode::Backspace => edit_project_query(state, crate::state::TextInput::delete_back),
         KeyCode::Enter => choose_project_row(state),
-        KeyCode::Char(c)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            edit_project_query(state, |q| q.insert_char(c));
-        }
+        KeyCode::Char(c) => edit_project_query(state, |q| q.insert_char(c)),
         _ => {}
     }
 }
@@ -2321,6 +2428,11 @@ fn edit_project_query(state: &mut AppState, edit: impl FnOnce(&mut crate::state:
     if let Some(q) = state.project_popup_query_mut() {
         edit(q);
     }
+    on_project_query_edit(state);
+}
+
+/// The cursor after the picker's query changed, typed or pasted.
+pub(crate) fn on_project_query_edit(state: &mut AppState) {
     let has_match = !state.project_popup_view().is_empty();
     let first = usize::from(!state.project_popup_query().is_empty() && has_match);
     state.set_project_popup_selected(first);
@@ -2774,6 +2886,55 @@ mod tests {
             "{:?}",
             state.active_popup
         );
+    }
+
+    // A conversation opened from a project's row lists that row's day with the
+    // cursor on it, and closing the view returns to the project's popup.
+    #[test]
+    fn a_conversation_opened_from_a_project_row_lands_on_its_day_and_returns() {
+        use crate::test_helpers::helpers::{make_daily_group, make_session};
+        let newer = chrono::NaiveDate::from_ymd_opt(2026, 1, 3).unwrap(); // lint-ok: date-literal
+        let older = newer - chrono::Duration::days(1);
+        let at = |d: chrono::NaiveDate| {
+            d.and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let mut other = make_session("other", None, None);
+        other.day_first_timestamp = at(older);
+        let mut picked = make_session("proj", None, None);
+        picked.day_first_timestamp = at(older);
+        let mut state = crate::test_helpers::helpers::make_test_app_state(vec![
+            make_daily_group(newer, vec![make_session("today", None, None)]),
+            make_daily_group(older, vec![other, picked.clone()]),
+        ]);
+        state.tab = Tab::Dashboard;
+        state.active_popup = crate::ActivePopup::Detail(crate::state::DetailPopup {
+            back: Some(crate::state::DetailBack::ProjectDetail {
+                path: "proj".to_string(),
+                scroll: 0,
+                cursor: 3,
+            }),
+            session: Some(Box::new(picked.clone())),
+            ..Default::default()
+        });
+
+        handle_session_detail_key(&mut state, KeyEvent::from(KeyCode::Enter));
+        assert!(state.show_conversation);
+        assert_eq!((state.selected_day, state.selected_session), (1, 1));
+        assert_eq!(
+            crate::view_model::session::get_conv_session_file(&state, state.selected_session),
+            Some(picked.file_path)
+        );
+
+        crate::handlers::dispatch::close_conversation_view(&mut state);
+        assert!(matches!(
+            state.active_popup,
+            crate::ActivePopup::ProjectDetail { cursor: 3, .. }
+        ));
+        assert_eq!(state.conv_back, None, "a later conversation starts clean");
     }
 
     // The Activity popup picks a session row with ↑↓ (kept on the rows);
@@ -3457,6 +3618,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("/tmp"),
                 name: None,
                 status: None,
+                waiting_for: None,
                 pid: 1,
                 started_at: None,
                 updated_at: None,
@@ -3524,6 +3686,7 @@ mod tests {
             cwd: dir.clone(),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 1,
             started_at: None,
             updated_at: None,
@@ -3723,6 +3886,7 @@ mod tests {
             cwd: std::path::PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid: 1,
             started_at: None,
             updated_at: None,
@@ -3776,6 +3940,7 @@ mod tests {
             cwd: std::path::PathBuf::from("/tmp"),
             name: None,
             status: None,
+            waiting_for: None,
             pid,
             started_at: None,
             updated_at: None,
@@ -3806,6 +3971,7 @@ mod tests {
                 cwd: std::path::PathBuf::from("/tmp"),
                 name: None,
                 status: None,
+                waiting_for: None,
                 pid: 1,
                 started_at: None,
                 updated_at: None,

@@ -57,7 +57,7 @@ frame() { tmux capture-pane -t "$SESSION" -p 2>/dev/null || true; }
 wait_for() {
     local needle="$1" timeout="${2:-40}" i=0
     while [ "$i" -lt "$timeout" ]; do
-        if frame | grep -qF "$needle"; then return 0; fi
+        if grep -qF "$needle" < <(frame); then return 0; fi
         sleep 1
         i=$((i + 1))
     done
@@ -70,7 +70,7 @@ fail=0
 # A panic unwinds through the panic hook before the TUI can redraw, so its
 # "thread ... panicked at" text bleeds into the captured pane.
 assert_no_panic() {
-    if frame | grep -q "panicked at"; then
+    if grep -q "panicked at" < <(frame); then
         echo "FAIL: panic detected after step '$1'" >&2
         echo "── frame ──"; frame; echo "───────────"
         fail=1
@@ -110,10 +110,10 @@ else
     assert_no_panic "dashboard-detail-close"
     # 5) Mouse: an SGR press + release on the tab bar's `f:Filter` must open
     #    the filter popup, so click dispatch runs on CI and not only in tests.
-    bar=$(frame | grep -m1 "f:Filter")
+    bar=$(grep -m1 "f:Filter" < <(frame))
     prefix=${bar%%f:Filter*}
     col=$(( ${#prefix} + 2 ))
-    row=$(( $(frame | grep -n -m1 "f:Filter" | cut -d: -f1) ))
+    row=$(( $(grep -n -m1 "f:Filter" < <(frame) | cut -d: -f1) ))
     tmux send-keys -t "$SESSION" -l $'\e[<0;'"$col;$row"'M'
     tmux send-keys -t "$SESSION" -l $'\e[<0;'"$col;$row"'m'
     if ! wait_for "Filter Period"; then fail=1; fi

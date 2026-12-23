@@ -27,7 +27,7 @@ pub mod infrastructure {
     pub mod atomic;
     pub mod state_dir;
 
-    pub use atomic::{atomic_write, atomic_write_with};
+    pub use atomic::{atomic_write, atomic_write_with, set_aside_corrupt, with_file_lock};
     pub use state_dir::{
         cache_path, ensure_private_state_root, index_dir, migrate_legacy_state_dirs, pins_path,
         search_history_path,

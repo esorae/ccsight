@@ -379,6 +379,10 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) mcp: bool,
 
+    /// Set by a running MCP server when it starts a newer build in its place
+    #[arg(long, hide = true)]
+    pub(crate) mcp_takeover: bool,
+
     /// Wait for ONE session (id or unique prefix) to need attention — awaiting
     /// input, stalled, error, exited mid-task — or to end. Prints one
     /// tab-separated line (state, session id, reason) and exits 0; an unknown
@@ -393,7 +397,7 @@ pub(crate) fn cli_help_lines() -> Vec<(String, String)> {
     let cmd = Args::command();
     let mut lines = Vec::new();
     for arg in cmd.get_arguments() {
-        if arg.get_id() == "help" || arg.get_id() == "version" {
+        if arg.is_hide_set() || arg.get_id() == "help" || arg.get_id() == "version" {
             continue;
         }
         let flag = if let Some(short) = arg.get_short() {

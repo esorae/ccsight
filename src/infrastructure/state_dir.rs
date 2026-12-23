@@ -9,6 +9,7 @@
 //!   ~/.ccsight/cache-v*.json — parsed-session JSON cache, one file per version
 //!   ~/.ccsight/index/       — tantivy full-text index segments
 //!   ~/.ccsight/pins.json    — pinned-session list
+//!   ~/.ccsight/summaries.json — AI summaries, kept across cache versions
 //!   ~/.ccsight/generated/   — cwd of ccsight's own `claude -p` calls
 //!   ~/.ccsight/messages/    — text-only mirror of each transcript
 //!
@@ -38,6 +39,10 @@ pub fn index_dir() -> Result<PathBuf> {
 
 pub fn pins_path() -> Result<PathBuf> {
     Ok(state_root()?.join("pins.json"))
+}
+
+pub fn summaries_path() -> Result<PathBuf> {
+    Ok(state_root()?.join("summaries.json"))
 }
 
 pub fn live_diagnostic_path() -> Result<PathBuf> {
@@ -87,8 +92,8 @@ pub fn ensure_private_state_root() {
     }
 }
 
-/// Remove crash-stranded `*.json.tmp.<pid>` files. Atomic writes use
-/// per-process tmp names, so a SIGKILL mid-save (Claude Desktop reaps its MCP
+/// Remove crash-stranded `*.json.tmp.<pid>.<n>` files. Atomic writes use
+/// per-write tmp names, so a SIGKILL mid-save (Claude Desktop reaps its MCP
 /// instances freely) strands a tmp no later writer truncates — a cache tmp is
 /// tens of MB and would otherwise accumulate forever. The mtime guard keeps a
 /// concurrently-writing process's in-flight tmp safe.

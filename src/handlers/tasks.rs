@@ -69,7 +69,7 @@ pub(crate) fn start_session_summary(state: &mut AppState, session: SessionInfo, 
     state.generating_summary = true;
     state.active_popup = crate::ActivePopup::Summary { scroll: 0 };
     state.summary_type = Some(SummaryType::Session(Box::new(session.clone())));
-    let summary_date = state.daily_groups.get(state.selected_day).map(|g| g.date);
+    let summary_date = crate::view_model::session::slice_date(state, &session);
     let (tx, rx) = mpsc::channel();
     state.summary_task = Some(rx);
     thread::spawn(move || {
